@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x1="0.22" y1="0" x2="0.78" y2="1">
+      <stop stop-color="#1875FA"/>
+      <stop offset=".52" stop-color="#3048E6"/>
+      <stop offset="1" stop-color="#3222AD"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#B5FFEB"/>
+      <stop offset=".45" stop-color="#52FFDB"/>
+      <stop offset="1" stop-color="#12DCDA"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#tile)"/>
+  <path d="M22 11H15Q11 11 11 15V22 M42 11H49Q53 11 53 15V22
+           M11 42V49Q11 53 15 53H22 M53 42V49Q53 53 49 53H42"
+        fill="none" stroke="#FFF" stroke-width="5" stroke-linecap="round"/>
+  <g transform="translate(32 32) rotate(45)">
+    <path d="M-2.2 4H2.2L1.2 18.5Q0 24-1.2 18.5Z" fill="#FFF"/>
+    <path d="M-7-17H7A2.8 2.8 0 0 1 7-11.4H6.6L7.4-4
+             Q12-1.8 12 3.6Q12 5.5 10 5.5H-10Q-12 5.5-12 3.6
+             Q-12-1.8-7.4-4L-6.6-11.4H-7A2.8 2.8 0 0 1-7-17Z" fill="url(#pin)"/>
+    <path d="M-6.6-11.4H6.6L6.85-9.1Z" fill="#00798D" opacity=".32"/>
+  </g>
+</svg>

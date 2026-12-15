@@ -1,0 +1,1111 @@
+use crate::{
+    extensions::{self, Entry, entries, matches},
+    output::Format,
+};
+use crate::{icon, pin::Surface, settings::Settings};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Graphics::Gdi::*,
+        UI::{
+            Controls::{
+                DRAWITEMSTRUCT, EM_GETMODIFY, EM_SETLIMITTEXT, EM_SETMODIFY, ODS_FOCUS,
+                ODS_NOFOCUSRECT, ODS_SELECTED,
+            },
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{Error, PCWSTR, Result, w},
+};
+
+mod paint;
+
+pub const WM_SETTINGS_REQUEST: u32 = WM_APP + 8;
+const CLASS: PCWSTR = w!("StSettings");
+const NAV: usize = 100;
+const DIRECTORY: usize = 110;
+const BROWSE: usize = 111;
+const FORMAT: usize = 112;
+const RESTORE: usize = 115;
+const RECORD: usize = 120;
+const DEFAULT_KEY: usize = 122;
+const CLEAR_KEY: usize = 124;
+const HISTORY: usize = 130;
+const LIMIT: usize = 131;
+const DAYS: usize = 132;
+const CAPACITY: usize = 133;
+const CLEAR_HISTORY: usize = 134;
+const CLIPBOARD: usize = 135;
+const DEFAULTS: usize = 140;
+const EDITS: [usize; 5] = [DIRECTORY, LIMIT, DAYS, CAPACITY, SEARCH];
+const SEARCH: usize = 10;
+const TAB: usize = 20;
+const TOGGLE: usize = 30;
+const PIN: usize = 40;
+const RESET: usize = 50;
+const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
+const WIDTH: i32 = 848;
+const HEIGHT: i32 = 600;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Keys,
+    History,
+    Extensions,
+    About,
+}
+const PAGES: [Page; 5] = [
+    Page::General,
+    Page::Keys,
+    Page::History,
+    Page::Extensions,
+    Page::About,
+];
+
+#[derive(Debug, PartialEq)]
+pub enum Request {
+    Close,
+    ClearHistory,
+    Toggle(usize),
+    Pin(usize),
+    Directory(String),
+    Format(Format),
+    Restore,
+    History,
+    Limit(usize, String),
+    Hotkey(usize, String),
+    Defaults,
+}
+
+impl Request {
+    // Each queued edit applies to the latest saved settings, including edits made on another page.
+    pub fn update(self, settings: &mut Settings) -> Result<()> {
+        let check_keys = matches!(
+            self,
+            Self::Hotkey(..) | Self::Toggle(4 | 3) | Self::Defaults
+        );
+        match self {
+            Self::Toggle(id) => {
+                extensions::change(settings, id, false);
+            }
+            Self::Pin(id) => {
+                extensions::change(settings, id, true);
+            }
+            Self::Format(value) => settings.format = value,
+            Self::Directory(path) => settings.save_directory = path,
+            Self::Restore => settings.restore_pins = !settings.restore_pins,
+            Self::History => settings.history_enabled = !settings.history_enabled,
+            Self::Hotkey(i, key) => {
+                if i == 0 {
+                    settings.capture_hotkey = key
+                } else {
+                    settings.pin_hotkey = key
+                }
+            }
+            Self::Defaults => *settings = Settings::default(),
+            Self::Limit(id, text) => {
+                let value = text.parse::<u64>().unwrap_or(0);
+                match id {
+                    LIMIT if (1..=500).contains(&value) => settings.history_limit = value as usize,
+                    DAYS if (1..=3650).contains(&value) => settings.history_days = value,
+                    CAPACITY if (1..=16384).contains(&value) => settings.history_max_mb = value,
+                    _ => {
+                        return Err(Error::new(
+                            E_FAIL,
+                            "请输入范围内的整数。条数 1–500，天数 1–3650，容量 1–16384 MB。",
+                        ));
+                    }
+                }
+            }
+            Self::Close | Self::ClearHistory => unreachable!(),
+        }
+        settings.validate()?;
+        if !check_keys {
+            return Ok(());
+        }
+        for key in settings.hotkeys()?.into_iter().flatten() {
+            if key.modifiers == MOD_ALT | MOD_NOREPEAT
+                && ((key.key == u32::from(b'V') && settings.clipboard_history)
+                    || (key.key == u32::from(b'C')
+                        && cfg!(feature = "legacy-tools")
+                        && settings.extensions.translation))
+            {
+                return Err(Error::new(
+                    E_FAIL,
+                    "快捷键与已启用的扩展冲突，请先更改快捷键。",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn folder(hwnd: HWND, current: &str) -> Result<Option<String>> {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+        UI::Shell::*,
+    };
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetTitle(w!("选择截图保存目录"))?;
+        if !current.is_empty() {
+            let path: Vec<_> = current.encode_utf16().chain(Some(0)).collect();
+            let item: Result<IShellItem> = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None);
+            if let Ok(item) = item {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        if let Err(err) = dialog.Show(Some(hwnd)) {
+            if err.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.as_ptr().cast()));
+        Ok(Some(path.map_err(super::win_error)?))
+    }
+}
+
+fn hotkey_name(key: u32, mods: HOT_KEY_MODIFIERS) -> Option<String> {
+    let mut text = String::new();
+    for (flag, label) in [
+        (MOD_CONTROL, "Ctrl+"),
+        (MOD_ALT, "Alt+"),
+        (MOD_SHIFT, "Shift+"),
+        (MOD_WIN, "Win+"),
+    ] {
+        if mods.contains(flag) {
+            text.push_str(label)
+        }
+    }
+    if (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&key) {
+        text.push_str(&format!("F{}", key - VK_F1.0 as u32 + 1));
+    } else if !text.is_empty() && matches!(key,0x30..=0x39|0x41..=0x5a) {
+        text.push(key as u8 as char)
+    } else {
+        return None;
+    }
+    Some(text)
+}
+
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+
+struct State {
+    hwnd: HWND,
+    owner: HWND,
+    instance: HINSTANCE,
+    controls: Vec<(usize, HWND)>,
+    page: Cell<Page>,
+    usage: Cell<Option<(usize, u64)>>,
+    recording: Cell<Option<usize>>,
+    settings: RefCell<Settings>,
+    font: Cell<HFONT>,
+    items: RefCell<Vec<Entry>>,
+
+    filter: Cell<i32>,
+    requests: RefCell<VecDeque<Request>>,
+    canvas: RefCell<Option<paint::Canvas>>,
+    surface: RefCell<Option<Surface>>,
+}
+
+pub struct Window(Box<State>);
+
+fn frame(area: RECT, dpi: u32) -> Result<RECT> {
+    let mut chrome = RECT::default();
+    unsafe { AdjustWindowRectExForDpi(&mut chrome, STYLE, false, WS_EX_CONTROLPARENT, dpi)? };
+    let w = chrome.right - chrome.left;
+    let h = chrome.bottom - chrome.top;
+    let scale = (dpi as f32 / 96.0)
+        .min((area.right - area.left - w - 16) as f32 / WIDTH as f32)
+        .min((area.bottom - area.top - h - 16) as f32 / HEIGHT as f32);
+    let width = (WIDTH as f32 * scale).round() as i32 + w;
+    let height = (HEIGHT as f32 * scale).round() as i32 + h;
+    let left = (area.left + area.right - width) / 2;
+    let top = (area.top + area.bottom - height) / 2;
+    Ok(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+impl Window {
+    pub fn register(instance: HINSTANCE) -> Result<()> {
+        unsafe {
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: CLASS,
+                lpfnWndProc: Some(proc),
+                hIcon: icon::application(instance)?,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(Error::from_thread());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new(instance: HINSTANCE, owner: HWND) -> Result<Self> {
+        unsafe {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor)?;
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let (mut dpi, mut dy) = (96, 96);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy)?;
+            let r = frame(info.rcWork, dpi)?;
+            let hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                CLASS,
+                w!("ST 设置"),
+                STYLE,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                // The tray host is hidden. Keep this window independent so it can
+                // be restored from the taskbar and selected with Alt+Tab.
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let mut window = Self(Box::new(State {
+                hwnd,
+                owner,
+                instance,
+                controls: Vec::new(),
+                page: Cell::new(Page::General),
+                usage: Cell::new(None),
+                recording: Cell::new(None),
+                settings: RefCell::default(),
+                font: Cell::default(),
+                items: RefCell::default(),
+
+                filter: Cell::new(0),
+                requests: RefCell::default(),
+                canvas: RefCell::default(),
+                surface: RefCell::default(),
+            }));
+            let child = |class, style, id: usize| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!(""),
+                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style),
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(hwnd),
+                    Some(HMENU(id as _)),
+                    Some(instance),
+                    None,
+                )
+            };
+            let mut ids: Vec<_> = (NAV..NAV + PAGES.len())
+                .chain(DIRECTORY..=RESTORE)
+                .chain([
+                    RECORD,
+                    CLEAR_KEY,
+                    DEFAULT_KEY,
+                    RECORD + 1,
+                    CLEAR_KEY + 1,
+                    DEFAULT_KEY + 1,
+                ])
+                .chain(HISTORY..=CLIPBOARD)
+                .chain(TAB..TAB + TABS.len())
+                .chain([SEARCH])
+                .collect();
+            for item in entries(Default::default(), false)
+                .into_iter()
+                .filter(|e| e.installed)
+            {
+                if item.pinnable {
+                    ids.push(PIN + item.id)
+                }
+                ids.push(TOGGLE + item.id);
+            }
+            ids.extend([RESET, DEFAULTS]);
+            for id in ids {
+                let hwnd = if EDITS.contains(&id) {
+                    let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
+                    let edit = child(
+                        w!("EDIT"),
+                        (ES_AUTOHSCROLL | if numeric { ES_NUMBER | ES_CENTER } else { 0 }) as u32,
+                        id,
+                    )?;
+                    if !numeric {
+                        SetWindowSubclass(edit, Some(hint_proc), 1, 0).ok()?;
+                    }
+                    SendMessageW(
+                        edit,
+                        EM_SETLIMITTEXT,
+                        Some(WPARAM(if id == DIRECTORY {
+                            32767
+                        } else if numeric {
+                            9
+                        } else {
+                            255
+                        })),
+                        None,
+                    );
+                    edit
+                } else {
+                    child(w!("BUTTON"), BS_OWNERDRAW as u32, id)?
+                };
+                window.0.controls.push((id, hwnd));
+            }
+            // The box is stable until Drop clears GWLP_USERDATA on this same UI thread.
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*window.0 as *const State) as isize);
+            window.0.resize()?;
+            Ok(window)
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.0.hwnd
+    }
+    pub fn next_request(&self) -> Option<Request> {
+        self.0.requests.borrow_mut().pop_front()
+    }
+    pub fn show(&self, page: Page) -> Result<()> {
+        self.0.recording.set(None);
+        self.0.page.set(page);
+        self.0.refresh()?;
+        unsafe {
+            let hwnd = self.hwnd();
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )?;
+            }
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(self.0.control(if page == Page::Extensions {
+                SEARCH
+            } else {
+                NAV + page as usize
+            })));
+        }
+        Ok(())
+    }
+
+    pub fn sync(&self, s: &Settings, usage: Option<(usize, u64)>) -> Result<()> {
+        self.0.usage.set(usage);
+        self.0.settings.replace(s.clone());
+        self.0
+            .items
+            .replace(entries(s.extensions, s.clipboard_history));
+        for (id, text) in [
+            (DIRECTORY, s.save_directory.clone()),
+            (LIMIT, s.history_limit.to_string()),
+            (DAYS, s.history_days.to_string()),
+            (CAPACITY, s.history_max_mb.to_string()),
+        ] {
+            let edit = self.0.control(id);
+            unsafe {
+                if SendMessageW(edit, EM_GETMODIFY, None, None).0 == 0 && control_text(edit) != text
+                {
+                    let buf: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+                    SetWindowTextW(edit, PCWSTR(buf.as_ptr()))?;
+                }
+            }
+        }
+        self.0.refresh()
+    }
+
+    // Intercept before IsDialogMessageW. Already registered shortcuts arrive as WM_HOTKEY.
+    pub fn handle_key(&self, msg: &MSG) -> bool {
+        let state = &self.0;
+        let result = state.key(msg);
+        match result {
+            Ok(handled) => handled,
+            Err(err) => {
+                crate::report_error(Some(self.hwnd()), "快捷键设置失败", &err);
+                true
+            }
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd(), GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd());
+            let font = self.0.font.get();
+            if !font.is_invalid() {
+                let _ = DeleteObject(font.into());
+            }
+        }
+    }
+}
+
+impl State {
+    fn resize(&self) -> Result<()> {
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(self.hwnd, &mut r)?;
+            let scale = r.right as f32 / WIDTH as f32;
+            let px = |v: f32| (v * scale).round() as i32;
+            let font = CreateFontW(
+                -px(14.),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            if !font.is_invalid() {
+                for id in EDITS {
+                    SendMessageW(
+                        self.control(id),
+                        WM_SETFONT,
+                        Some(WPARAM(font.0 as usize)),
+                        None,
+                    );
+                }
+                let old = self.font.replace(font);
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+            self.surface.replace(Some(Surface::new(SIZE {
+                cx: r.right,
+                cy: r.bottom,
+            })?));
+            self.canvas.replace(None);
+            self.refresh()
+        }
+    }
+
+    fn refresh(&self) -> Result<()> {
+        let query = control_text(self.control(SEARCH));
+        let filter = self.filter.get();
+        let items = self.items.borrow();
+        if items.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<_> = items
+            .iter()
+            .filter(|item| self.page.get() == Page::Extensions && matches(item, filter, &query))
+            .collect();
+        let mut client = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut client)?;
+        }
+        let scale = client.right as f32 / WIDTH as f32;
+        let controls = {
+            let surface = self.surface.borrow();
+            let Some(surface) = surface.as_ref() else {
+                return Ok(());
+            };
+            let mut cache = self.canvas.borrow_mut();
+            if cache.is_none() {
+                *cache = Some(paint::Canvas::new(self.instance, scale)?);
+            }
+            let result =
+                cache
+                    .as_mut()
+                    .unwrap()
+                    .render(self, surface.dc, client, &rows, query.is_empty());
+            if result.is_err() {
+                *cache = None;
+            }
+            result?
+        };
+        // The owner-drawn controls retain native tab navigation, focus and activation.
+        unsafe {
+            for &(id, control) in &self.controls {
+                if let Some((_, r, label)) = controls.iter().find(|(key, _, _)| *key == id) {
+                    if !EDITS.contains(&id) && control_text(control) != *label {
+                        let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
+                        SetWindowTextW(control, PCWSTR(label.as_ptr()))?;
+                    }
+                    MoveWindow(
+                        control,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        false,
+                    )?;
+                    let _ = ShowWindow(control, SW_SHOWNA);
+                } else {
+                    if GetFocus() == control {
+                        let _ = SetFocus(Some(self.control(NAV + self.page.get() as usize)));
+                    }
+                    let _ = ShowWindow(control, SW_HIDE);
+                }
+            }
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+        Ok(())
+    }
+
+    fn control(&self, id: usize) -> HWND {
+        unsafe { GetDlgItem(Some(self.hwnd), id as i32).unwrap_or_default() }
+    }
+    fn send(&self, change: Request) -> Result<()> {
+        unsafe {
+            PostMessageW(
+                Some(self.owner),
+                WM_SETTINGS_REQUEST,
+                WPARAM(0),
+                LPARAM(self.hwnd.0 as isize),
+            )?;
+        }
+        self.requests.borrow_mut().push_back(change);
+        Ok(())
+    }
+    fn commit(&self, id: usize) -> Result<()> {
+        let edit = self.control(id);
+        unsafe {
+            if SendMessageW(edit, EM_GETMODIFY, None, None).0 == 0 {
+                return Ok(());
+            }
+            SendMessageW(edit, EM_SETMODIFY, None, None);
+        }
+        let value = control_text(edit).trim().to_owned();
+        self.send(if id == DIRECTORY {
+            Request::Directory(value)
+        } else {
+            Request::Limit(id, value)
+        })
+    }
+    fn key(&self, msg: &MSG) -> Result<bool> {
+        let code = msg.wParam.0 as u32;
+        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if msg.message == WM_LBUTTONDOWN && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() } {
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    WM_CHANGEUISTATE,
+                    Some(WPARAM((UIS_SET | UISF_HIDEFOCUS << 16) as usize)),
+                    None,
+                );
+            }
+        }
+        if let Some(index) = self.recording.get() {
+            if !(down || msg.message == WM_HOTKEY) {
+                return Ok(false);
+            }
+            let (key, modifiers) = if msg.message == WM_HOTKEY {
+                (
+                    (msg.lParam.0 as u32) >> 16,
+                    HOT_KEY_MODIFIERS(msg.lParam.0 as u32 & 0xffff),
+                )
+            } else {
+                if matches!(code, 0x10..=0x12 | 0x5b | 0x5c) || msg.lParam.0 & (1 << 30) != 0 {
+                    return Ok(true);
+                }
+                let mut flags = HOT_KEY_MODIFIERS(0);
+                for (key, flag) in [
+                    (VK_CONTROL, MOD_CONTROL),
+                    (VK_MENU, MOD_ALT),
+                    (VK_SHIFT, MOD_SHIFT),
+                    (VK_LWIN, MOD_WIN),
+                    (VK_RWIN, MOD_WIN),
+                ] {
+                    if unsafe { GetKeyState(i32::from(key.0)) } < 0 {
+                        flags |= flag;
+                    }
+                }
+                (code, flags)
+            };
+            self.recording.set(None);
+            self.refresh()?;
+            if key == u32::from(VK_ESCAPE.0) {
+                return Ok(true);
+            }
+            if key == u32::from(VK_TAB.0)
+                || (key == u32::from(VK_F4.0) && modifiers.contains(MOD_ALT))
+            {
+                return Ok(false);
+            }
+            let value = if key == u32::from(VK_BACK.0) || key == u32::from(VK_DELETE.0) {
+                String::new()
+            } else {
+                hotkey_name(key, modifiers)
+                    .ok_or_else(|| Error::new(E_FAIL, "请按 F1–F24 或用修饰键搭配字母、数字。"))?
+            };
+            self.send(Request::Hotkey(index, value))?;
+            return Ok(true);
+        }
+        if down
+            && code == u32::from(VK_RETURN.0)
+            && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() }
+        {
+            let id = unsafe { GetDlgCtrlID(msg.hwnd) } as usize;
+            if EDITS.contains(&id) {
+                if id != SEARCH {
+                    self.commit(id)?;
+                }
+            } else if msg.lParam.0 & (1 << 30) == 0 {
+                self.command(id, 0)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn command(&self, id: usize, notification: u32) -> Result<()> {
+        if EDITS.contains(&id) {
+            if id == SEARCH && notification == EN_CHANGE {
+                return self.refresh();
+            }
+            if id != SEARCH && notification == EN_KILLFOCUS {
+                return self.commit(id);
+            }
+            if id == DIRECTORY && notification == EN_CHANGE {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.control(id)), None, false);
+                }
+            }
+            return Ok(());
+        }
+        if notification != 0 {
+            return Ok(());
+        }
+        self.recording.set(None);
+        if let Some(&page) = PAGES.get(id.wrapping_sub(NAV)) {
+            self.page.set(page);
+            return self.refresh();
+        }
+        if (TAB..TAB + TABS.len()).contains(&id) {
+            self.filter.set((id - TAB) as i32);
+            return self.refresh();
+        }
+        if let Some(&format) = Format::ALL.get(id.wrapping_sub(FORMAT)) {
+            return self.send(Request::Format(format));
+        }
+        if (RECORD..RECORD + 2).contains(&id) {
+            self.recording.set(Some(id - RECORD));
+            return self.refresh();
+        }
+        if (DEFAULT_KEY..CLEAR_KEY + 2).contains(&id) {
+            let i = (id - DEFAULT_KEY) % 2;
+            let value = if id >= CLEAR_KEY {
+                String::new()
+            } else if i == 0 {
+                Settings::default().capture_hotkey
+            } else {
+                Settings::default().pin_hotkey
+            };
+            return self.send(Request::Hotkey(i, value));
+        }
+        let request = match id {
+            2 => return self.close(),
+            BROWSE => {
+                let Some(path) = folder(self.hwnd, &control_text(self.control(DIRECTORY)))? else {
+                    return Ok(());
+                };
+                Request::Directory(path)
+            }
+            RESTORE => Request::Restore,
+            CLIPBOARD => Request::Toggle(4),
+            HISTORY => Request::History,
+            CLEAR_HISTORY | DEFAULTS => {
+                let prompt = if id == DEFAULTS {
+                    w!("将所有设置和内置扩展开关恢复为默认值？快捷键和历史保留规则也会恢复默认值。")
+                } else {
+                    w!("清空所有截图历史？此操作无法撤销，不影响单独保存的图片。")
+                };
+                if unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        prompt,
+                        w!("ST 设置"),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                } != IDYES
+                {
+                    return Ok(());
+                }
+                if id == DEFAULTS {
+                    Request::Defaults
+                } else {
+                    Request::ClearHistory
+                }
+            }
+            RESET => {
+                self.filter.set(0);
+                unsafe {
+                    SetWindowTextW(self.control(SEARCH), w!(""))?;
+                }
+                return self.refresh();
+            }
+            TOGGLE..RESET => {
+                let pin = id >= PIN;
+                let key = id - if pin { PIN } else { TOGGLE };
+                if !self
+                    .items
+                    .borrow()
+                    .iter()
+                    .any(|e| e.id == key && e.installed && (!pin || e.active && e.pinnable))
+                {
+                    return Ok(());
+                }
+                if pin {
+                    Request::Pin(key)
+                } else {
+                    Request::Toggle(key)
+                }
+            }
+            _ => return Ok(()),
+        };
+        self.send(request)
+    }
+    fn close(&self) -> Result<()> {
+        for id in [DIRECTORY, LIMIT, DAYS, CAPACITY] {
+            self.commit(id)?;
+        }
+        self.send(Request::Close)
+    }
+
+    fn blit(&self, dc: HDC, area: RECT, child: Option<HWND>) {
+        if let Some(surface) = self.surface.borrow().as_ref() {
+            let mut pt = [POINT {
+                x: area.left,
+                y: area.top,
+            }];
+            unsafe {
+                if let Some(child) = child {
+                    MapWindowPoints(Some(child), Some(self.hwnd), &mut pt);
+                }
+                let _ = BitBlt(
+                    dc,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    Some(surface.dc),
+                    pt[0].x,
+                    pt[0].y,
+                    SRCCOPY,
+                );
+            }
+        }
+    }
+}
+
+// Use the panel's hint when the edit is empty, even without themed common controls.
+fn control_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+unsafe extern "system" fn hint_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_PAINT
+            && GetWindowTextLengthW(hwnd) == 0
+            && let Ok(parent) = GetParent(hwnd)
+            && let Some(state) = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const State).as_ref()
+        {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            state.blit(dc, paint.rcPaint, Some(hwnd));
+            let _ = EndPaint(hwnd, &paint);
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(state) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() else {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        };
+        let result = match msg {
+            WM_SETCURSOR
+                if lp.0 as u32 & 0xffff == HTCLIENT
+                    && state
+                        .controls
+                        .iter()
+                        .any(|(id, child)| child.0 as usize == wp.0 && !EDITS.contains(id)) =>
+            {
+                if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_ACTIVATE if wp.0 & 0xffff == 0 && state.recording.take().is_some() => {
+                state.refresh()
+            }
+            WM_COMMAND => state.command(wp.0 & 0xffff, (wp.0 >> 16) as u32),
+            WM_CLOSE => state.close(),
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                state.resize()
+            }
+            WM_DRAWITEM if lp.0 != 0 => {
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                state.blit(item.hDC, item.rcItem, Some(item.hwndItem));
+                if item.itemState.0 & ODS_SELECTED.0 != 0
+                    || item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0
+                {
+                    let _ = DrawFocusRect(item.hDC, &item.rcItem);
+                }
+                return LRESULT(1);
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                state.blit(dc, paint.rcPaint, None);
+                let _ = EndPaint(hwnd, &paint);
+                Ok(())
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        };
+        if let Err(error) = result {
+            crate::report_error(Some(hwnd), "设置操作失败", &error);
+        }
+        LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    fn export_preview(surface: &Surface, path: std::ffi::OsString) {
+        unsafe {
+            let mut bitmap = DIBSECTION::default();
+            let size = GetObjectW(
+                GetCurrentObject(surface.dc, OBJ_BITMAP),
+                size_of::<DIBSECTION>() as i32,
+                Some((&raw mut bitmap).cast()),
+            );
+            assert_eq!(size, size_of::<DIBSECTION>() as i32);
+            let bm = bitmap.dsBm;
+            assert_eq!(bm.bmWidthBytes, bm.bmWidth * 4);
+            assert!(!bm.bmBits.is_null());
+            let _ = GdiFlush();
+            let mut bytes = std::slice::from_raw_parts(
+                bm.bmBits.cast::<u8>(),
+                bm.bmWidthBytes as usize * bm.bmHeight.unsigned_abs() as usize,
+            )
+            .to_vec();
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            image::save_buffer(
+                path,
+                &bytes,
+                bm.bmWidth as u32,
+                bm.bmHeight.unsigned_abs(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_or_conflicting_edits_are_rejected() {
+        let s = Settings::default();
+        for change in [
+            Request::Limit(LIMIT, "501".into()),
+            Request::Limit(DAYS, "0".into()),
+            Request::Limit(CAPACITY, "18000".into()),
+            Request::Limit(DAYS, "".into()),
+            Request::Hotkey(1, "f1".into()),
+            Request::Hotkey(0, "A".into()),
+        ] {
+            assert!(change.update(&mut s.clone()).is_err())
+        }
+        let mut s = s;
+        s.clipboard_history = true;
+        assert!(Request::Hotkey(0, "Alt+V".into()).update(&mut s).is_err());
+        assert_eq!(
+            hotkey_name(65, MOD_SHIFT | MOD_CONTROL).as_deref(),
+            Some("Ctrl+Shift+A")
+        );
+        assert_eq!(hotkey_name(65, HOT_KEY_MODIFIERS(0)), None);
+    }
+
+    #[test]
+    fn successive_changes_preserve_other_settings() -> Result<()> {
+        let mut s = Settings::default();
+        Request::Limit(LIMIT, "100".into()).update(&mut s)?;
+        Request::Directory("D:\\截图".into()).update(&mut s)?;
+        Request::Format(Format::Jpeg).update(&mut s)?;
+        Request::Pin(0).update(&mut s)?;
+        Request::Restore.update(&mut s)?;
+        Request::Toggle(4).update(&mut s)?;
+        assert_eq!(s.format, Format::Jpeg);
+        assert_eq!(s.history_limit, 100);
+        assert_eq!(s.save_directory, "D:\\截图");
+        assert!(!s.restore_pins && s.clipboard_history && !s.extensions.ocr.pinned);
+        Request::Defaults.update(&mut s)?;
+        assert_eq!(s, Settings::default());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop"]
+    fn render_settings_and_test_controls() -> Result<()> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            Window::register(instance)?;
+            let panel = Window::new(instance, HWND::default())?;
+            let hwnd = panel.hwnd();
+            let mut settings = Settings::default();
+            let control = |id| panel.0.control(id);
+            let visible = |id| GetWindowLongW(control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            let click = |id| {
+                assert!(visible(id), "control {id}");
+                SendMessageW(control(id), BM_CLICK, None, None);
+            };
+            panel.sync(&settings, Some((0, 0)))?;
+            for (i, name) in ["settings", "hotkeys", "history", "extensions", "about"]
+                .iter()
+                .enumerate()
+            {
+                click(NAV + i);
+                assert_eq!(panel.0.page.get() as usize, i);
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        path.into_os_string(),
+                    );
+                }
+            }
+            click(NAV);
+            assert!(visible(DIRECTORY) && !visible(SEARCH));
+            assert!(!visible(FORMAT + 2));
+            click(FORMAT);
+            assert_eq!(panel.next_request(), Some(Request::Format(Format::Png)));
+            click(FORMAT + 1);
+            assert_eq!(panel.next_request(), Some(Request::Format(Format::Jpeg)));
+            click(NAV + 1);
+            click(RECORD + 1);
+            let key = |vk: VIRTUAL_KEY| MSG {
+                message: WM_KEYDOWN,
+                hwnd: control(RECORD + 1),
+                wParam: WPARAM(vk.0 as usize),
+                ..Default::default()
+            };
+            assert!(panel.handle_key(&key(VK_ESCAPE)));
+            assert!(panel.next_request().is_none());
+            click(RECORD + 1);
+            assert!(panel.handle_key(&MSG {
+                message: WM_HOTKEY,
+                lParam: LPARAM((VK_F8.0 as isize) << 16),
+                ..Default::default()
+            }));
+            assert_eq!(panel.next_request(), Some(Request::Hotkey(1, "F8".into())));
+            click(NAV + 2);
+            assert!(visible(DAYS) && !visible(CLEAR_HISTORY));
+            click(HISTORY);
+            panel.next_request().unwrap().update(&mut settings)?;
+            panel.sync(&settings, Some((1, 124)))?;
+            assert!(!visible(DAYS) && visible(CLEAR_HISTORY));
+            click(CLIPBOARD);
+            assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
+            click(NAV + 3);
+            assert!(visible(PIN) && visible(TOGGLE + 4));
+            click(TAB + 3);
+            assert!(!visible(TOGGLE) && !visible(TOGGLE + 4));
+            assert!(GetDlgItem(Some(hwnd), (TOGGLE + 6) as i32).is_err());
+            SetWindowTextW(control(SEARCH), w!("OCR"))?;
+            click(RESET);
+            SetWindowTextW(control(SEARCH), w!("Alt + V"))?;
+            assert!(visible(TOGGLE + 4) && !visible(TOGGLE));
+            click(TOGGLE + 4);
+            assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
+            SetWindowTextW(control(SEARCH), w!("OCR"))?;
+            click(PIN);
+            assert_eq!(panel.next_request(), Some(Request::Pin(0)));
+            settings.extensions.ocr.enabled = false;
+            settings.history_enabled = true;
+            panel.sync(&settings, None)?;
+            assert!(visible(TOGGLE) && !visible(PIN));
+            click(NAV + 2);
+            SetWindowTextW(control(DAYS), w!("90"))?;
+            SendMessageW(control(DAYS), EM_SETMODIFY, Some(WPARAM(1)), None);
+            SendMessageW(hwnd, WM_CLOSE, None, None);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Limit(DAYS, "90".into()))
+            );
+            assert_eq!(panel.next_request(), Some(Request::Close));
+            drop(panel);
+            assert!(!IsWindow(Some(hwnd)).as_bool());
+            let reopened = Window::new(instance, HWND::default())?;
+            reopened.sync(&settings, None)?;
+            assert!(reopened.next_request().is_none());
+        }
+        Ok(())
+    }
+}

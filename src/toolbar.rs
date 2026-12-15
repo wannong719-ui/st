@@ -1,0 +1,1004 @@
+use crate::annotation::{Style, Tool};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::{
+        Direct2D::{Common::*, *},
+        DirectWrite::*,
+    },
+    UI::WindowsAndMessaging::*,
+};
+use windows::core::{PCWSTR, Result, w};
+use windows_numerics::Vector2;
+
+mod palette;
+use palette::Palette;
+pub use palette::{Choice, choose_opacity};
+
+pub fn primary(tool: Tool) -> Tool {
+    match tool {
+        Tool::Line => Tool::Arrow,
+        Tool::Highlighter => Tool::Pen,
+        Tool::MosaicRect => Tool::Mosaic,
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Draw(Tool),
+    Undo,
+    Redo,
+    Clear,
+    Style(Choice),
+    Recognize,
+    Translate,
+    LongCapture,
+    Record,
+    More,
+    Through,
+    Save,
+    Pin,
+    Cancel,
+    Copy,
+}
+
+const ACTIONS: [Action; 15] = [
+    Action::Draw(Tool::Rectangle),
+    Action::Draw(Tool::Ellipse),
+    Action::Draw(Tool::Arrow),
+    Action::Draw(Tool::Pen),
+    Action::Draw(Tool::Mosaic),
+    Action::Draw(Tool::Text),
+    Action::Recognize,
+    Action::Translate,
+    Action::LongCapture,
+    Action::Record,
+    Action::Undo,
+    Action::Save,
+    Action::Pin,
+    Action::Cancel,
+    Action::Copy,
+];
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Draw(Tool::Rectangle) => "矩形",
+            Self::Draw(Tool::Ellipse) => "椭圆",
+            Self::Draw(Tool::Line) => "直线",
+            Self::Draw(Tool::Arrow) => "箭头 / 直线",
+            Self::Draw(Tool::Pen) => "画笔 / 荧光笔",
+            Self::Draw(Tool::Highlighter) => "荧光笔",
+            Self::Draw(Tool::Mosaic | Tool::MosaicRect) => "马赛克 · 画笔 / 矩形",
+            Self::Draw(Tool::Text) => "文字",
+            Self::Undo => "撤销（Ctrl+Z）",
+            Self::Redo => "重做（Ctrl+Y）",
+            Self::Clear => "清空标注",
+            Self::Style(choice) => choice.label(),
+            Self::Recognize => "文字识别（F7）",
+            Self::Translate => "识别并打开翻译",
+            Self::LongCapture => "滚动长截图（F8）",
+            Self::Record => "区域 GIF 录屏（F9）",
+            Self::More => "更多扩展",
+            Self::Through => "鼠标穿透（Ctrl+B，F1 恢复）",
+            Self::Save => "保存图片（Ctrl+S）",
+            Self::Pin => "贴到屏幕",
+            Self::Cancel => "取消（Esc）",
+            Self::Copy => "完成并复制（Enter）",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Actions {
+    visible: [Action; ACTIONS.len()],
+    len: usize,
+    more: [Action; 4],
+    more_len: usize,
+}
+
+impl Actions {
+    pub fn new(prefs: crate::extensions::Preferences, canvas: Option<bool>) -> Self {
+        let mut actions = Self {
+            visible: ACTIONS,
+            len: 0,
+            more: [Action::More; 4],
+            more_len: 0,
+        };
+        for action in ACTIONS {
+            if canvas.is_some()
+                && matches!(
+                    action,
+                    Action::Draw(Tool::Mosaic)
+                        | Action::LongCapture
+                        | Action::Record
+                        | Action::Translate
+                )
+            {
+                continue;
+            }
+            if matches!(action, Action::LongCapture) && !crate::extensions::installed(1)
+                || matches!(action, Action::Record) && !crate::extensions::installed(2)
+                || matches!(action, Action::Translate) && !crate::extensions::installed(3)
+            {
+                continue;
+            }
+            let tool = match action {
+                Action::Recognize => Some(prefs.ocr),
+                Action::Translate => Some(crate::extensions::Tool {
+                    enabled: prefs.translation && prefs.ocr.enabled,
+                    pinned: prefs.translation_pinned,
+                }),
+                Action::LongCapture => Some(prefs.scroll),
+                Action::Record => Some(prefs.recording),
+                _ => None,
+            };
+            if let Some(tool) = tool {
+                if !tool.enabled {
+                    continue;
+                }
+                if !tool.pinned {
+                    actions.more[actions.more_len] = action;
+                    actions.more_len += 1;
+                    continue;
+                }
+            }
+            if action == Action::Undo && actions.more_len != 0 {
+                actions.visible[actions.len] = Action::More;
+                actions.len += 1;
+            }
+            actions.visible[actions.len] = action;
+            actions.len += 1;
+        }
+        if canvas == Some(true) {
+            actions.visible[actions.len] = Action::Through;
+            actions.len += 1;
+        }
+        actions
+    }
+
+    fn visible(&self) -> &[Action] {
+        &self.visible[..self.len]
+    }
+
+    pub fn available(&self, action: Action) -> bool {
+        matches!(action, Action::Redo | Action::Clear | Action::Style(_))
+            || self.visible().contains(&action)
+            || self.more[..self.more_len].contains(&action)
+    }
+
+    pub fn choose_more(&self, hwnd: HWND) -> Result<Option<Action>> {
+        let items = &self.more[..self.more_len];
+        let id = popup_menu(hwnd, |menu| {
+            for (i, item) in items.iter().enumerate() {
+                let text: Vec<_> = item.label().encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr()))?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(id.checked_sub(1).and_then(|i| items.get(i)).copied())
+    }
+}
+
+fn popup_menu(hwnd: HWND, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<usize> {
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            fill(menu)?;
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt)?;
+            Ok(TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            )
+            .0 as usize)
+        })();
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
+
+pub struct Layout {
+    pub bar: RECT,
+    step: i32,
+    padding: i32,
+    scale: f32,
+    actions: Actions,
+    palette: Option<Palette>,
+    work: RECT,
+}
+
+impl Layout {
+    #[cfg(test)]
+    pub fn near(region: RECT, width: i32, height: i32, dpi_scale: f32) -> Self {
+        Self::within(
+            region,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            dpi_scale,
+        )
+    }
+
+    #[cfg(test)]
+    fn within(region: RECT, area: RECT, dpi_scale: f32) -> Self {
+        Self::with_actions(
+            region,
+            area,
+            dpi_scale,
+            Actions::new(Default::default(), None),
+            None,
+        )
+    }
+
+    pub fn with_actions(
+        region: RECT,
+        area: RECT,
+        dpi_scale: f32,
+        actions: Actions,
+        options: Option<(Tool, bool)>,
+    ) -> Self {
+        let scale = dpi_scale.min(
+            ((area.right - area.left).saturating_sub(16) as f32
+                / (actions.len as f32 * 34.0 + 16.0))
+                .max(0.2),
+        );
+        let step = ((34.0 * scale).round() as i32)
+            .min((area.right - area.left - 24) / actions.len as i32)
+            .max(1);
+        let padding = (5.0 * scale).round() as i32;
+        let w = actions.len as i32 * step + padding * 2;
+        let h = (38.0 * scale).round() as i32;
+        let gap = (8.0 * scale).round() as i32;
+        let margin = (6.0 * scale).round() as i32;
+        let left = (region.right - w).clamp(
+            area.left + margin,
+            (area.right - w - margin).max(area.left + margin),
+        );
+        let expanded = h + (38. * scale).round() as i32;
+        let top = if region.bottom + gap + h <= area.bottom - margin
+            && region.bottom + gap >= area.top + margin
+            && (region.bottom + gap + expanded <= area.bottom - margin
+                || region.top - gap - expanded < area.top + margin)
+        {
+            region.bottom + gap
+        } else if region.top - gap - h >= area.top + margin
+            && region.top - gap <= area.bottom - margin
+        {
+            region.top - gap - h
+        } else {
+            (region.bottom - gap - h).clamp(
+                area.top + margin,
+                (area.bottom - h - margin).max(area.top + margin),
+            )
+        };
+        let mut layout = Self {
+            bar: RECT {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            },
+            step,
+            padding,
+            scale,
+            actions,
+            work: area,
+            palette: None,
+        };
+        if let Some((tool, editing)) = options {
+            layout.palette = Palette::new(&layout, region, tool, editing);
+        }
+        layout
+    }
+
+    pub fn covers(&self, point: POINT) -> bool {
+        contains(self.bar, point)
+            || self.palette.as_ref().is_some_and(|p| {
+                // Treat the narrow gap between rows as padding, not a new crop.
+                point.x >= p.rect.left
+                    && point.x < p.rect.right
+                    && point.y >= self.bar.top.min(p.rect.top)
+                    && point.y < self.bar.bottom.max(p.rect.bottom)
+            })
+    }
+
+    pub fn bounds(&self) -> RECT {
+        let mut rect = self.bar;
+        if let Some(p) = &self.palette {
+            rect.top = rect.top.min(p.rect.top);
+            rect.bottom = rect.bottom.max(p.rect.bottom);
+            rect.left = rect.left.min(p.rect.left);
+            rect.right = rect.right.max(p.rect.right);
+        }
+        rect
+    }
+
+    pub fn button_at(&self, point: POINT) -> Option<Action> {
+        if let Some(p) = &self.palette
+            && contains(p.rect, point)
+        {
+            return p.choice_at(point).map(Action::Style);
+        }
+        if !contains(self.bar, point) || point.x < self.bar.left + self.padding {
+            return None;
+        }
+        self.actions
+            .visible()
+            .get(((point.x - self.bar.left - self.padding) / self.step) as usize)
+            .copied()
+    }
+
+    fn button(&self, index: usize) -> D2D_RECT_F {
+        let left = self.bar.left + self.padding + index as i32 * self.step;
+        let pad = self.padding as f32;
+        D2D_RECT_F {
+            left: left as f32 + 2.0 * self.scale,
+            top: self.bar.top as f32 + pad,
+            right: (left + self.step) as f32 - 2.0 * self.scale,
+            bottom: self.bar.bottom as f32 - pad,
+        }
+    }
+}
+
+pub fn contains(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Buttons {
+    pub tool: Option<Tool>,
+    pub hover: Option<Action>,
+    pub pressed: Option<Action>,
+    pub can_undo: bool,
+    pub style: Style,
+}
+
+pub fn draw(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    text: &IDWriteTextFormat,
+    layout: &Layout,
+    buttons: Buttons,
+) {
+    let scale = layout.scale;
+    let dark = color(31, 31, 33);
+    round_fill(target, brush, rect_f(layout.bar), scale * 8.0, dark);
+    let actions = layout.actions.visible();
+    for (index, &action) in actions.iter().enumerate() {
+        let button = layout.button(index);
+        let active =
+            matches!(action, Action::Draw(tool) if buttons.tool.map(primary) == Some(tool));
+        let enabled = action != Action::Undo || buttons.can_undo;
+        if active
+            || buttons.pressed == Some(action)
+            || (enabled && buttons.hover == Some(action))
+            || action == Action::Copy
+        {
+            let fill = if active {
+                color(24, 63, 51)
+            } else if buttons.pressed == Some(action) {
+                color(60, 60, 63)
+            } else {
+                color(45, 45, 47)
+            };
+            round_fill(target, brush, button, scale * 5.0, fill);
+        }
+        if action == Action::Undo
+            || index > 0 && matches!(actions[index - 1], Action::Draw(Tool::Text))
+        {
+            let x = button.left - 2.0 * scale;
+            unsafe {
+                brush.SetColor(&color(55, 55, 58));
+                target.DrawLine(
+                    Vector2 {
+                        X: x,
+                        Y: button.top + 3.0 * scale,
+                    },
+                    Vector2 {
+                        X: x,
+                        Y: button.bottom - 3.0 * scale,
+                    },
+                    brush,
+                    scale,
+                    None,
+                );
+            }
+        }
+        let icon_color = match action {
+            Action::Copy => color(9, 207, 133),
+            Action::Cancel => color(248, 88, 90),
+            _ if active => color(9, 207, 133),
+            _ if !enabled => color(107, 107, 111),
+            _ => color(199, 199, 203),
+        };
+        unsafe { brush.SetColor(&icon_color) };
+        let icon = Icon {
+            target,
+            brush,
+            scale: scale * 0.875,
+            x: (button.left + button.right) * 0.5,
+            y: (button.top + button.bottom) * 0.5,
+        };
+        icon.draw(if active {
+            Action::Draw(buttons.tool.unwrap())
+        } else {
+            action
+        });
+    }
+
+    if let Some(palette) = &layout.palette {
+        palette.draw(target, brush, text, buttons);
+    }
+
+    if let Some(action) = buttons.hover
+        && let Some(button) = match action {
+            Action::Style(choice) => layout.palette.as_ref().and_then(|p| p.button(choice)),
+            _ => actions
+                .iter()
+                .position(|&value| value == action)
+                .map(|index| layout.button(index)),
+        }
+    {
+        let label = action.label();
+        let bounds = layout.bounds();
+        let w = (label
+            .chars()
+            .map(|c| if c.is_ascii() { 8.5 } else { 14.0 })
+            .sum::<f32>()
+            + 16.0)
+            * scale;
+        let w = w.min((bounds.right - bounds.left) as f32);
+        let x = ((button.left + button.right - w) * 0.5).clamp(
+            bounds.left as f32,
+            (bounds.right as f32 - w).max(bounds.left as f32),
+        );
+        let h = 27.0 * scale;
+        let below_palette = matches!(action, Action::Style(_))
+            && bounds.bottom > layout.bar.bottom
+            && (layout.work.bottom - bounds.bottom) as f32 >= h + 5.0 * scale;
+        let y = if !below_palette && (bounds.top - layout.work.top) as f32 >= h + 5.0 * scale {
+            bounds.top as f32 - h - 5.0 * scale
+        } else {
+            bounds.bottom as f32 + 5.0 * scale
+        };
+        let tag = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        round_fill(target, brush, tag, 4.0 * scale, dark);
+        label_text(
+            target,
+            brush,
+            text,
+            label,
+            D2D_RECT_F {
+                left: tag.left + 7.0 * scale,
+                top: tag.top + 3.0 * scale,
+                ..tag
+            },
+        );
+    }
+}
+
+pub fn label_text(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    format: &IDWriteTextFormat,
+    text: &str,
+    bounds: D2D_RECT_F,
+) {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        brush.SetColor(&color(246, 246, 247));
+        target.DrawText(
+            &text,
+            format,
+            &bounds,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+pub fn round_fill(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    rect: D2D_RECT_F,
+    radius: f32,
+    fill: D2D1_COLOR_F,
+) {
+    unsafe {
+        brush.SetColor(&fill);
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            brush,
+        );
+    }
+}
+
+pub fn rect_f(rect: RECT) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: rect.left as f32,
+        top: rect.top as f32,
+        right: rect.right as f32,
+        bottom: rect.bottom as f32,
+    }
+}
+
+pub const fn color(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+struct Icon<'a> {
+    target: &'a ID2D1RenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    scale: f32,
+}
+
+impl Icon<'_> {
+    fn point(&self, (x, y): (f32, f32)) -> Vector2 {
+        Vector2 {
+            X: self.x + x * self.scale,
+            Y: self.y + y * self.scale,
+        }
+    }
+
+    fn path(&self, points: &[(f32, f32)]) {
+        for vertices in points.windows(2) {
+            unsafe {
+                self.target.DrawLine(
+                    self.point(vertices[0]),
+                    self.point(vertices[1]),
+                    self.brush,
+                    1.55 * self.scale,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn outline(&self) {
+        self.path(&[
+            (-7.0, -7.0),
+            (7.0, -7.0),
+            (7.0, 7.0),
+            (-7.0, 7.0),
+            (-7.0, -7.0),
+        ]);
+    }
+
+    fn draw(&self, action: Action) {
+        match action {
+            Action::Draw(Tool::Rectangle) => self.outline(),
+            Action::Draw(Tool::Ellipse) => unsafe {
+                self.target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: self.point((0.0, 0.0)),
+                        radiusX: 8.0 * self.scale,
+                        radiusY: 8.0 * self.scale,
+                    },
+                    self.brush,
+                    1.55 * self.scale,
+                    None,
+                );
+            },
+            Action::Draw(Tool::Arrow) => {
+                self.path(&[(-7.0, 7.0), (7.0, -7.0)]);
+                self.path(&[(-0.5, -7.0), (7.0, -7.0), (7.0, 0.5)]);
+            }
+            Action::Draw(Tool::Line) => self.path(&[(-7.0, 7.0), (7.0, -7.0)]),
+            Action::Draw(Tool::Pen) => self.path(&[
+                (-8.0, 8.0),
+                (-7.0, 3.0),
+                (4.0, -8.0),
+                (8.0, -4.0),
+                (-3.0, 7.0),
+                (-8.0, 8.0),
+            ]),
+            Action::Draw(Tool::Highlighter) => {
+                self.path(&[
+                    (-8.0, 4.0),
+                    (4.0, -8.0),
+                    (9.0, -3.0),
+                    (-2.0, 8.0),
+                    (-5.0, 7.0),
+                    (-8.0, 4.0),
+                ]);
+                self.path(&[(-5.0, 7.0), (-8.0, 10.0), (2.0, 10.0)]);
+            }
+            Action::Draw(Tool::Mosaic | Tool::MosaicRect) => {
+                self.outline();
+                for row in 0..3 {
+                    for column in 0..3 {
+                        if (row + column) % 2 == 0 {
+                            let origin =
+                                self.point((column as f32 * 4.0 - 6.0, row as f32 * 4.0 - 6.0));
+                            unsafe {
+                                self.target.FillRectangle(
+                                    &D2D_RECT_F {
+                                        left: origin.X,
+                                        top: origin.Y,
+                                        right: origin.X + 4.0 * self.scale,
+                                        bottom: origin.Y + 4.0 * self.scale,
+                                    },
+                                    self.brush,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Action::Draw(Tool::Text) => {
+                self.outline();
+                self.path(&[(-4.0, -3.5), (4.0, -3.5)]);
+                self.path(&[(0.0, -3.5), (0.0, 4.0)]);
+            }
+            Action::Undo => {
+                self.path(&[(-3.0, -7.0), (-8.0, -2.0), (-3.0, 3.0)]);
+                self.path(&[
+                    (-8.0, -2.0),
+                    (3.0, -2.0),
+                    (7.0, 0.0),
+                    (7.0, 4.0),
+                    (4.0, 7.0),
+                    (-4.0, 7.0),
+                ]);
+            }
+            Action::Redo | Action::Clear | Action::Style(_) => {}
+            Action::Recognize => {
+                self.path(&[(-8.0, -3.0), (-8.0, -8.0), (-3.0, -8.0)]);
+                self.path(&[(3.0, -8.0), (8.0, -8.0), (8.0, -3.0)]);
+                self.path(&[(-8.0, 3.0), (-8.0, 8.0), (-3.0, 8.0)]);
+                self.path(&[(3.0, 8.0), (8.0, 8.0), (8.0, 3.0)]);
+                self.path(&[(-4.0, -3.0), (4.0, -3.0)]);
+                self.path(&[(0.0, -3.0), (0.0, 4.0)]);
+            }
+            Action::Translate => {
+                self.path(&[(-9., -6.), (2., -6.)]);
+                self.path(&[(-4., -9.), (-4., -6.)]);
+                self.path(&[(-1., -6.), (-3., -1.), (-8., 3.)]);
+                self.path(&[(-7., -4.), (-5., -1.), (-2., 1.)]);
+                self.path(&[(0., 8.), (4.5, -3.), (9., 8.)]);
+                self.path(&[(2., 4.), (7., 4.)]);
+            }
+            Action::LongCapture => {
+                self.path(&[
+                    (-6.0, -8.0),
+                    (6.0, -8.0),
+                    (6.0, 8.0),
+                    (-6.0, 8.0),
+                    (-6.0, -8.0),
+                ]);
+                self.path(&[(0.0, -5.0), (0.0, 5.0), (-3.0, 2.0)]);
+                self.path(&[(0.0, 5.0), (3.0, 2.0)]);
+            }
+            Action::Record => {
+                self.path(&[
+                    (-8.0, -6.0),
+                    (4.0, -6.0),
+                    (4.0, 6.0),
+                    (-8.0, 6.0),
+                    (-8.0, -6.0),
+                ]);
+                self.path(&[(4.0, -3.0), (9.0, -6.0), (9.0, 6.0), (4.0, 3.0)]);
+            }
+            Action::More => {
+                for x in [-6.0, 0.0, 6.0] {
+                    unsafe {
+                        self.target.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: self.point((x, 0.0)),
+                                radiusX: 1.6 * self.scale,
+                                radiusY: 1.6 * self.scale,
+                            },
+                            self.brush,
+                        );
+                    }
+                }
+            }
+            Action::Through => {
+                self.path(&[
+                    (-7.0, -8.0),
+                    (-7.0, 6.0),
+                    (-3.0, 3.0),
+                    (1.0, 8.0),
+                    (3.0, 7.0),
+                    (0.0, 1.0),
+                    (6.0, 1.0),
+                    (-7.0, -8.0),
+                ]);
+            }
+            Action::Save => {
+                self.path(&[(-7.0, -1.0), (-7.0, 7.0), (7.0, 7.0), (7.0, -1.0)]);
+                self.path(&[(0.0, -8.0), (0.0, 3.0)]);
+                self.path(&[(-3.5, -0.5), (0.0, 3.0), (3.5, -0.5)]);
+            }
+            Action::Pin => {
+                self.path(&[
+                    (-4.0, -7.0),
+                    (4.0, -7.0),
+                    (3.0, -2.0),
+                    (6.0, 2.0),
+                    (-6.0, 2.0),
+                    (-3.0, -2.0),
+                    (-4.0, -7.0),
+                ]);
+                self.path(&[(0.0, 2.0), (0.0, 8.0)]);
+            }
+            Action::Cancel => {
+                self.path(&[(-6.0, -6.0), (6.0, 6.0)]);
+                self.path(&[(6.0, -6.0), (-6.0, 6.0)]);
+            }
+            Action::Copy => self.path(&[(-8.0, 0.0), (-2.0, 6.0), (8.0, -6.0)]),
+        }
+    }
+}
+
+pub fn context_menu(
+    hwnd: HWND,
+    can_undo: bool,
+    can_redo: bool,
+    has_marks: bool,
+) -> Result<Option<Action>> {
+    let items = [
+        (Action::Undo, can_undo),
+        (Action::Redo, can_redo),
+        (Action::Clear, has_marks),
+        (Action::Cancel, true),
+    ];
+    let id = popup_menu(hwnd, |menu| unsafe {
+        for (i, (action, enabled)) in items.iter().enumerate() {
+            if *action == Action::Cancel {
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            }
+            let label: Vec<_> = action.label().encode_utf16().chain(Some(0)).collect();
+            let flags = if *enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            AppendMenuW(menu, flags, i + 1, PCWSTR(label.as_ptr()))?;
+        }
+        Ok(())
+    })?;
+    Ok(id
+        .checked_sub(1)
+        .and_then(|i| items.get(i))
+        .map(|item| item.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_toolbar_reserves_only_installed_extensions() {
+        let mut prefs = crate::extensions::Preferences::default();
+        let actions = Actions::new(prefs, None);
+        let installed = cfg!(feature = "legacy-tools");
+        assert_eq!(actions.len, if installed { 15 } else { 12 });
+        assert_eq!(actions.available(Action::Translate), installed);
+        assert!(!actions.visible().contains(&Action::Redo));
+        assert!(!actions.visible().contains(&Action::Clear));
+        assert!(actions.available(Action::Redo) && actions.available(Action::Clear));
+        assert_eq!(
+            actions.visible()[..6],
+            [
+                Tool::Rectangle,
+                Tool::Ellipse,
+                Tool::Arrow,
+                Tool::Pen,
+                Tool::Mosaic,
+                Tool::Text
+            ]
+            .map(Action::Draw)
+        );
+        assert_eq!(
+            actions.visible()[actions.len - 5..],
+            [
+                Action::Undo,
+                Action::Save,
+                Action::Pin,
+                Action::Cancel,
+                Action::Copy,
+            ]
+        );
+        prefs.translation_pinned = false;
+        prefs.ocr.pinned = false;
+        prefs.scroll.pinned = false;
+        prefs.recording.pinned = false;
+        let collapsed = Actions::new(prefs, None);
+        assert_eq!(collapsed.len, 12);
+        assert_eq!(collapsed.more_len, if installed { 4 } else { 1 });
+        assert_eq!(collapsed.available(Action::Translate), installed);
+        prefs.ocr.enabled = false;
+        assert!(!Actions::new(prefs, None).available(Action::Translate));
+    }
+
+    #[test]
+    fn style_rows_stay_on_the_monitor_and_use_their_drawn_hit_targets() {
+        let actions = Actions::new(Default::default(), None);
+        for dpi in [1., 1.25, 1.5, 2.] {
+            for width in [320, 1280] {
+                let work = RECT {
+                    left: 900,
+                    top: 40,
+                    right: 900 + width,
+                    bottom: 720,
+                };
+                for region in [
+                    work,
+                    RECT {
+                        bottom: 190,
+                        ..work
+                    },
+                    RECT { top: 550, ..work },
+                ] {
+                    for tool in [
+                        Tool::Arrow,
+                        Tool::Highlighter,
+                        Tool::Ellipse,
+                        Tool::Text,
+                        Tool::Mosaic,
+                    ] {
+                        let layout =
+                            Layout::with_actions(region, work, dpi, actions, Some((tool, false)));
+                        let panel = layout.palette.as_ref().unwrap();
+                        let r = layout.bounds();
+                        assert!(
+                            r.left >= work.left
+                                && r.right <= work.right
+                                && r.top >= work.top
+                                && r.bottom <= work.bottom
+                        );
+                        assert!(
+                            panel.rect.top >= layout.bar.bottom
+                                || panel.rect.bottom <= layout.bar.top
+                        );
+                        let y = (panel.rect.bottom + panel.rect.top) / 2;
+                        let mut seen = Vec::new();
+                        for x in panel.rect.left..panel.rect.right {
+                            if let Some(Action::Style(choice)) = layout.button_at(POINT { x, y })
+                                && seen.last() != Some(&choice)
+                            {
+                                let slot = panel.button(choice).unwrap();
+                                let p = POINT {
+                                    x: ((slot.left + slot.right) * 0.5) as i32,
+                                    y,
+                                };
+                                assert!(layout.covers(p));
+                                assert_eq!(layout.button_at(p), Some(Action::Style(choice)));
+                                seen.push(choice);
+                            }
+                        }
+                        assert_eq!(
+                            seen.len(),
+                            match tool {
+                                Tool::Mosaic => 6,
+                                Tool::Text => 11,
+                                Tool::Ellipse => 12,
+                                _ => 13,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extension_layout_matches_menu_and_shortcuts() {
+        use crate::extensions::Preferences;
+        let mut prefs = Preferences::default();
+        let initial = Actions::new(prefs, None);
+        assert_eq!(
+            initial.available(Action::LongCapture),
+            cfg!(feature = "legacy-tools")
+        );
+        assert_eq!(
+            initial.available(Action::Record),
+            cfg!(feature = "legacy-tools")
+        );
+        prefs.ocr.pinned = false;
+        prefs.translation = false;
+        prefs.recording.pinned = false;
+        prefs.scroll.enabled = false;
+        let actions = Actions::new(prefs, None);
+        assert_eq!(actions.len, 12);
+        assert_eq!(actions.visible()[6], Action::More);
+        assert!(actions.available(Action::Recognize));
+        assert!(!actions.available(Action::LongCapture));
+        assert_eq!(actions.more[0], Action::Recognize);
+        assert_eq!(
+            actions.more_len,
+            if cfg!(feature = "legacy-tools") { 2 } else { 1 }
+        );
+        let canvas = Actions::new(prefs, Some(true));
+        assert!(canvas.available(Action::Through));
+        assert_eq!(canvas.more_len, 1);
+        prefs.ocr.enabled = false;
+        prefs.recording.enabled = false;
+        let basic = Actions::new(prefs, None);
+        assert_eq!(basic.len, 11);
+        assert!(!basic.available(Action::More));
+        assert_eq!(basic.visible().last(), Some(&Action::Copy));
+    }
+
+    #[test]
+    fn aligns_to_right_and_flips_at_bottom() {
+        let selection = RECT {
+            left: 200,
+            top: 500,
+            right: 950,
+            bottom: 590,
+        };
+        let layout = Layout::near(selection, 1000, 600, 1.0);
+        assert_eq!(layout.bar.right, selection.right);
+        assert!(layout.bar.bottom < selection.top);
+        assert_eq!(
+            layout.button_at(POINT {
+                x: layout.bar.right - 19,
+                y: layout.bar.top + 20
+            }),
+            Some(Action::Copy)
+        );
+        let layout = Layout::near(
+            RECT {
+                top: 100,
+                bottom: 300,
+                ..selection
+            },
+            1000,
+            600,
+            1.0,
+        );
+        assert!(layout.bar.top > 300);
+    }
+
+    #[test]
+    fn toolbar_stays_in_the_secondary_monitors_work_area() {
+        let work = RECT {
+            left: 1920,
+            top: 130,
+            right: 3000,
+            bottom: 1070,
+        };
+        let cross_screen = RECT {
+            left: 1600,
+            top: 175,
+            right: 2070,
+            bottom: 1052,
+        };
+        let toolbar = Layout::within(cross_screen, work, 1.5);
+        assert!(toolbar.bar.left >= work.left);
+        assert!(toolbar.bar.top >= work.top);
+        assert!(toolbar.bar.right <= work.right);
+        assert!(toolbar.bar.bottom <= work.bottom);
+        assert!(toolbar.bar.bottom < cross_screen.top || toolbar.bar.bottom < cross_screen.bottom);
+    }
+}

@@ -1,0 +1,1896 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod annotation;
+mod capture;
+mod clipboard;
+mod clipboard_history;
+mod extensions;
+mod history;
+mod icon;
+mod magnifier;
+mod ocr;
+mod output;
+mod overlay;
+mod pin;
+#[cfg(feature = "legacy-tools")]
+mod recording;
+mod regions;
+#[cfg(feature = "legacy-tools")]
+mod scroll_capture;
+mod settings;
+mod toolbar;
+#[cfg(feature = "legacy-tools")]
+mod translation;
+
+use capture::Frame;
+use overlay::{
+    COPY_SELECTION, OCR_SELECTION, Overlay, PIN_SELECTION, SAVE_SELECTION, THROUGH_CANVAS,
+    WM_SNIP_DONE,
+};
+#[cfg(feature = "legacy-tools")]
+use overlay::{LONG_SELECTION, RECORD_SELECTION};
+use regions::RegionSnapshot;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    rc::Rc,
+    sync::mpsc::{Receiver, channel},
+    thread::JoinHandle,
+};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+    core::{Error, PCWSTR, Result, w},
+};
+
+const HOST_CLASS: PCWSTR = w!("StTrayHost");
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_CAPTURE_READY: u32 = WM_APP + 2;
+const HOTKEY_SNIP: i32 = 1;
+const HOTKEY_PIN: i32 = 2;
+const HOTKEY_CLIPBOARD: i32 = 3;
+#[cfg(feature = "legacy-tools")]
+const HOTKEY_TRANSLATE: i32 = 4;
+const MENU_SNIP: usize = 1;
+const MENU_EXIT: usize = 2;
+const MENU_PIN: usize = 3;
+const MENU_OPEN_IMAGE: usize = 4;
+const MENU_RESTORE_PINS: usize = 5;
+const MENU_FULLSCREEN: usize = 6;
+const MENU_DESKTOP: usize = 7;
+const MENU_SETTINGS: usize = 8;
+const MENU_HISTORY: usize = 9;
+const MENU_PREVIOUS: usize = 10;
+const MENU_REVEAL_PINS: usize = 11;
+const MENU_OCR_IMAGE: usize = 12;
+const MENU_CLIPBOARD: usize = 13;
+#[cfg(feature = "legacy-tools")]
+const MENU_TRANSLATION: usize = 14;
+const MENU_WHITEBOARD: usize = 15;
+const MENU_DESKTOP_CANVAS: usize = 16;
+const MENU_IMAGE_CANVAS: usize = 17;
+const MENU_EXTENSIONS: usize = 18;
+const PIN_BACKUP_TIMER: usize = 1;
+const WM_SHOW_SETTINGS: u32 = WM_APP + 9;
+const WM_START_MODE: u32 = WM_APP + 10;
+const WM_OCR_READY: u32 = WM_APP + 11;
+#[cfg(feature = "legacy-tools")]
+const WM_SCROLL_READY: u32 = WM_APP + 13;
+#[cfg(feature = "legacy-tools")]
+const WM_TRANSLATION_READY: u32 = WM_APP + 18;
+#[cfg(feature = "legacy-tools")]
+const WM_RECORD_READY: u32 = WM_APP + 21;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Region,
+    CurrentMonitor,
+    Desktop,
+    Previous,
+}
+
+enum HostEvent {
+    StartCapture,
+    PastePin,
+    CaptureMode(CaptureMode),
+    ShowSettings,
+    ShowExtensions,
+    SettingsRequest(isize),
+    BackupPins,
+    PinOcr(isize),
+    OcrReady,
+    ClipboardChanged,
+    ShowClipboard,
+    ClipboardCommand {
+        action: usize,
+        window: isize,
+    },
+    #[cfg(feature = "legacy-tools")]
+    TranslateClipboard,
+    #[cfg(feature = "legacy-tools")]
+    TranslateOcr(isize),
+    #[cfg(feature = "legacy-tools")]
+    TranslationCommand {
+        action: usize,
+        window: isize,
+    },
+    #[cfg(feature = "legacy-tools")]
+    TranslationReady(isize),
+    #[cfg(feature = "legacy-tools")]
+    ScrollCommand {
+        action: usize,
+        window: isize,
+    },
+    #[cfg(feature = "legacy-tools")]
+    ScrollReady,
+    #[cfg(feature = "legacy-tools")]
+    RecordingCommand {
+        action: usize,
+        window: isize,
+    },
+    #[cfg(feature = "legacy-tools")]
+    RecordingReady,
+    TrayMenu,
+    CaptureReady,
+    SnipDone {
+        action: usize,
+        window: isize,
+    },
+    RefreshTray {
+        restore: bool,
+    },
+    Quit,
+}
+
+thread_local! {
+    static HOST_EVENTS: RefCell<VecDeque<HostEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        report_error(None, "ST 启动失败", &error);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|argument| argument == "--capture-check") {
+        let start = std::time::Instant::now();
+        let scene = match capture_scene(None, false, None) {
+            Ok(scene) => scene,
+            Err(error) => {
+                eprintln!("Capture check failed: {error}");
+                std::process::exit(1);
+            }
+        };
+        let CaptureScene { frame, regions, .. } = scene;
+        let (window_count, region_count) = regions.counts();
+        println!(
+            "Window snapshot: {window_count} windows, {region_count} inner regions ({} ms)",
+            start.elapsed().as_millis()
+        );
+        println!(
+            "Captured {} x {} ({} bytes)",
+            frame.width,
+            frame.height,
+            frame.pixels.len()
+        );
+        let nonblack = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[..3] != [0, 0, 0])
+            .count();
+        println!(
+            "Non-black pixels: {} / {}",
+            nonblack,
+            frame.width as usize * frame.height as usize
+        );
+        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+        if let Err(error) = Overlay::check_render(instance, frame, regions) {
+            eprintln!("Direct2D render check failed: {error}");
+            std::process::exit(1);
+        }
+        println!("Direct2D and DirectWrite render check passed");
+        return Ok(());
+    }
+
+    let arguments: Vec<_> = std::env::args().collect();
+    let startup = if arguments.iter().any(|arg| arg == "--snip") {
+        1
+    } else if arguments.iter().any(|arg| arg == "--fullscreen") {
+        2
+    } else if arguments.iter().any(|arg| arg == "--desktop") {
+        3
+    } else if arguments.iter().any(|arg| arg == "--pin") {
+        4
+    } else if arguments.iter().any(|arg| arg == "--extensions") {
+        5
+    } else if arguments.iter().any(|arg| arg == "--settings") {
+        6
+    } else {
+        0
+    };
+    let Some(_instance) = settings::SingleInstance::enter()? else {
+        for _ in 0..20 {
+            if let Ok(host) = unsafe { FindWindowW(HOST_CLASS, w!("ST")) } {
+                unsafe {
+                    let mut process = 0;
+                    GetWindowThreadProcessId(host, Some(&mut process));
+                    let _ = AllowSetForegroundWindow(process);
+                    PostMessageW(
+                        Some(host),
+                        if startup == 0 {
+                            WM_SHOW_SETTINGS
+                        } else {
+                            WM_START_MODE
+                        },
+                        WPARAM(startup),
+                        LPARAM(0),
+                    )?;
+                }
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        return Err(Error::new(E_FAIL, "另一个 ST 实例正在启动，请稍后重试"));
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let _apartment = ComApartment;
+    let mut app = App::new()?;
+    match startup {
+        1 => app.start_capture(),
+        2 => app.start_capture_with(CaptureMode::CurrentMonitor),
+        3 => app.start_capture_with(CaptureMode::Desktop),
+        4 => app.pin_from_clipboard(),
+        5 => app.show_settings(settings::Page::Extensions),
+        6 => app.show_settings(settings::Page::General),
+        _ => {}
+    }
+    app.run()
+}
+
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct App {
+    instance: HINSTANCE,
+    hwnd: HWND,
+    tray: NOTIFYICONDATAW,
+    hotkey_registered: [bool; 2],
+    pending: Option<Pending<CaptureScene>>,
+    pending_ocr: Option<Pending<(String, bool)>>,
+    #[cfg(feature = "legacy-tools")]
+    pending_scroll: Option<Pending<Frame>>,
+    #[cfg(feature = "legacy-tools")]
+    scroll: Option<scroll_capture::Session>,
+    #[cfg(feature = "legacy-tools")]
+    recording: Option<recording::Session>,
+    #[cfg(feature = "legacy-tools")]
+    pending_recording: Option<Pending<Option<Vec<u8>>>>,
+    overlay: Option<Overlay>,
+    options: Rc<RefCell<settings::Settings>>,
+    settings_window: Option<settings::Window>,
+
+    history: Option<history::History>,
+    clipboard_history: Option<clipboard_history::History>,
+    clipboard_window: Option<clipboard_history::Window>,
+    #[cfg(feature = "legacy-tools")]
+    translation_window: Option<translation::Window>,
+    #[cfg(feature = "legacy-tools")]
+    pending_translation: Option<Pending<String>>,
+    pin_backup_ready: bool,
+}
+
+struct Pending<T> {
+    receiver: Receiver<Result<T>>,
+    worker: JoinHandle<()>,
+}
+
+struct CaptureScene {
+    frame: Frame,
+    regions: RegionSnapshot,
+    fullscreen: bool,
+    previous: Option<RECT>,
+}
+
+fn capture_scene(
+    monitor: Option<POINT>,
+    fullscreen: bool,
+    previous: Option<RECT>,
+) -> Result<CaptureScene> {
+    let desktop = capture::capture_desktop(monitor)?;
+    let regions = RegionSnapshot::collect(desktop.frame.bounds, &desktop.monitors);
+    Ok(CaptureScene {
+        frame: desktop.frame,
+        regions,
+        fullscreen,
+        previous,
+    })
+}
+
+impl App {
+    fn new() -> Result<Self> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let icon = icon::application(instance)?;
+            let class = WNDCLASSW {
+                hIcon: icon,
+                lpfnWndProc: Some(host_proc),
+                hInstance: instance,
+                lpszClassName: HOST_CLASS,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(Error::from_thread());
+            }
+            Overlay::register(instance)?;
+            pin::register(instance)?;
+            ocr::register(instance)?;
+            #[cfg(feature = "legacy-tools")]
+            scroll_capture::Session::register(instance)?;
+            clipboard_history::Window::register(instance)?;
+            #[cfg(feature = "legacy-tools")]
+            translation::Window::register(instance)?;
+            #[cfg(feature = "legacy-tools")]
+            recording::Session::register(instance)?;
+            settings::Window::register(instance)?;
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                HOST_CLASS,
+                w!("ST"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+
+            let mut tray = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon::tray(instance).unwrap_or(icon),
+                ..Default::default()
+            };
+            let options = match settings::Settings::load() {
+                Ok(options) => options,
+                Err(error) => {
+                    report_error(Some(hwnd), "读取设置失败，已使用默认设置", &error);
+                    settings::Settings::default()
+                }
+            };
+            set_tray_tip(&mut tray, &options);
+            if !Shell_NotifyIconW(NIM_ADD, &tray).as_bool() {
+                let error = Error::from_thread();
+                let _ = DestroyWindow(hwnd);
+                return Err(error);
+            }
+
+            let hotkey_registered = register_startup_hotkeys(hwnd, options.hotkeys()?);
+            let history = match history::History::open().and_then(|mut history| {
+                history.prune(&options)?;
+                Ok(history)
+            }) {
+                Ok(history) => Some(history),
+                Err(error) => {
+                    eprintln!("History unavailable: {error}");
+                    None
+                }
+            };
+            if let Err(error) = AddClipboardFormatListener(hwnd) {
+                eprintln!("Cannot listen for clipboard changes: {error}");
+            }
+            if options.clipboard_history {
+                register_clipboard_hotkey(hwnd);
+            }
+            #[cfg(feature = "legacy-tools")]
+            if options.extensions.translation {
+                register_translation_hotkey(hwnd);
+            }
+            let clipboard_history = options
+                .clipboard_history
+                .then(|| clipboard_history::History::open(&options))
+                .and_then(|result| {
+                    result
+                        .inspect_err(|error| eprintln!("Clipboard history: {error}"))
+                        .ok()
+                });
+            let options = Rc::new(RefCell::new(options));
+            let pins_restored = pin::restore_all(instance, hwnd, options.clone());
+            if let Err(error) = &pins_restored {
+                eprintln!("Pin restore failed: {error}");
+            }
+            Ok(Self {
+                instance,
+                hwnd,
+                tray,
+                hotkey_registered,
+                pending: None,
+                pending_ocr: None,
+                #[cfg(feature = "legacy-tools")]
+                pending_scroll: None,
+                #[cfg(feature = "legacy-tools")]
+                scroll: None,
+                #[cfg(feature = "legacy-tools")]
+                recording: None,
+                #[cfg(feature = "legacy-tools")]
+                pending_recording: None,
+                overlay: None,
+                options,
+                settings_window: None,
+
+                history,
+                clipboard_history,
+                clipboard_window: None,
+                #[cfg(feature = "legacy-tools")]
+                translation_window: None,
+                #[cfg(feature = "legacy-tools")]
+                pending_translation: None,
+                pin_backup_ready: pins_restored.is_ok(),
+            })
+        }
+    }
+
+    fn run(&mut self) -> Result<()> {
+        unsafe {
+            let mut message = MSG::default();
+            loop {
+                match GetMessageW(&mut message, None, 0, 0).0 {
+                    -1 => return Err(Error::from_thread()),
+                    0 => return Ok(()),
+                    _ => {}
+                }
+                let dialogs = [
+                    self.settings_window.as_ref().map(settings::Window::hwnd),
+                    self.clipboard_window
+                        .as_ref()
+                        .map(clipboard_history::Window::hwnd),
+                    #[cfg(feature = "legacy-tools")]
+                    self.scroll.as_ref().map(scroll_capture::Session::hwnd),
+                    #[cfg(feature = "legacy-tools")]
+                    self.translation_window
+                        .as_ref()
+                        .map(translation::Window::hwnd),
+                    #[cfg(feature = "legacy-tools")]
+                    self.recording.as_ref().map(recording::Session::hwnd),
+                ];
+                if !self
+                    .settings_window
+                    .as_ref()
+                    .is_some_and(|window| window.handle_key(&message))
+                    && !dialogs
+                        .into_iter()
+                        .flatten()
+                        .any(|window| IsDialogMessageW(window, &message).as_bool())
+                {
+                    if !self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|overlay| overlay.prepare_shortcut(&mut message))
+                    {
+                        let _ = TranslateMessage(&message);
+                    }
+                    DispatchMessageW(&message);
+                }
+
+                while let Some(event) = HOST_EVENTS.with(|events| events.borrow_mut().pop_front()) {
+                    match event {
+                        HostEvent::StartCapture => self.start_capture(),
+                        HostEvent::PastePin => self.pin_from_clipboard(),
+                        HostEvent::CaptureMode(mode) => self.start_capture_with(mode),
+                        HostEvent::ShowSettings => self.show_settings(settings::Page::General),
+                        HostEvent::ShowExtensions => self.show_settings(settings::Page::Extensions),
+                        HostEvent::SettingsRequest(id) => self.settings_request(id),
+                        HostEvent::BackupPins => self.backup_pins(),
+                        HostEvent::PinOcr(id) => {
+                            let hwnd = HWND(id as *mut _);
+                            if let Some(frame) = pin::with_frame(hwnd, Frame::clone) {
+                                self.start_ocr(frame);
+                            }
+                        }
+                        HostEvent::OcrReady => self.ocr_ready(),
+                        HostEvent::ClipboardChanged => self.clipboard_changed(),
+                        HostEvent::ShowClipboard => self.show_clipboard(),
+                        HostEvent::ClipboardCommand { action, window } => {
+                            self.clipboard_command(action, window)
+                        }
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::TranslateClipboard => self.translate_clipboard(),
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::TranslateOcr(id) => {
+                            let hwnd = HWND(id as *mut _);
+                            if IsWindow(Some(hwnd)).as_bool() {
+                                self.show_translation(ocr::result_text(hwnd));
+                            }
+                        }
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::TranslationCommand { action, window } => {
+                            self.translation_command(action, window)
+                        }
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::TranslationReady(window) => self.translation_ready(window),
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::ScrollCommand { action, window } => {
+                            self.scroll_command(action, window)
+                        }
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::ScrollReady => self.scroll_ready(),
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::RecordingCommand { action, window } => {
+                            self.recording_command(action, window)
+                        }
+                        #[cfg(feature = "legacy-tools")]
+                        HostEvent::RecordingReady => self.recording_ready(),
+                        HostEvent::TrayMenu => {
+                            let action = self.tray_menu()?;
+                            if action == MENU_EXIT {
+                                return Ok(());
+                            }
+                        }
+                        HostEvent::CaptureReady => self.capture_ready(),
+                        HostEvent::SnipDone { action, window } => self.snip_done(action, window),
+                        HostEvent::RefreshTray { restore } => {
+                            let icon = icon::tray(self.instance).unwrap_or(self.tray.hIcon);
+                            if restore || icon != self.tray.hIcon {
+                                let mut tray = self.tray;
+                                tray.hIcon = icon;
+                                let action = if restore { NIM_ADD } else { NIM_MODIFY };
+                                if Shell_NotifyIconW(action, &tray).as_bool() {
+                                    self.tray = tray;
+                                }
+                            }
+                        }
+                        HostEvent::Quit => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_capture(&mut self) {
+        self.start_capture_with(CaptureMode::Region)
+    }
+
+    fn start_capture_with(&mut self, mode: CaptureMode) {
+        #[cfg(feature = "legacy-tools")]
+        if let Some(recording) = &self.recording {
+            recording.show();
+            return;
+        }
+        #[cfg(feature = "legacy-tools")]
+        if self.pending_recording.is_some() {
+            return;
+        }
+        #[cfg(feature = "legacy-tools")]
+        if let Some(scroll) = &self.scroll {
+            if self.pending_scroll.is_none() {
+                scroll.show();
+                unsafe {
+                    let _ = SetForegroundWindow(scroll.hwnd());
+                }
+            }
+            return;
+        }
+        if let Some(overlay) = &self.overlay {
+            if let Err(error) = overlay.focus() {
+                report_error(Some(overlay.hwnd()), "无法恢复截图交互", &error);
+            }
+            return;
+        }
+        if self.pending.is_some() {
+            return;
+        }
+
+        let previous = if mode == CaptureMode::Previous {
+            let Some(previous) = self
+                .history
+                .as_ref()
+                .and_then(history::History::last_region)
+            else {
+                self.notify("暂无可恢复的上次选区");
+                return;
+            };
+            Some(previous)
+        } else {
+            None
+        };
+        let monitor = if mode == CaptureMode::CurrentMonitor {
+            let mut cursor = POINT::default();
+            if let Err(error) = unsafe { GetCursorPos(&mut cursor) } {
+                report_error(Some(self.hwnd), "无法识别当前显示器", &error);
+                return;
+            }
+            Some(cursor)
+        } else {
+            None
+        };
+        let (sender, receiver) = channel();
+        let host = self.hwnd.0 as usize;
+        let worker = std::thread::Builder::new()
+            .name("desktop-capture".into())
+            .spawn(move || {
+                let result = capture_scene(
+                    monitor,
+                    matches!(mode, CaptureMode::CurrentMonitor | CaptureMode::Desktop),
+                    previous,
+                );
+                if sender.send(result).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(host as *mut _)),
+                            WM_CAPTURE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        match worker {
+            Ok(worker) => self.pending = Some(Pending { receiver, worker }),
+            Err(error) => report_error(
+                Some(self.hwnd),
+                "无法启动截图任务",
+                &Error::new(E_FAIL, error.to_string()),
+            ),
+        }
+    }
+
+    fn capture_ready(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let Ok(result) = pending.receiver.recv() else {
+            return;
+        };
+        let _ = pending.worker.join();
+        match result.and_then(|scene| {
+            Overlay::show(
+                self.instance,
+                self.hwnd,
+                scene.frame,
+                scene.regions,
+                scene.fullscreen,
+                scene.previous,
+            )
+        }) {
+            Ok(overlay) => {
+                overlay.set_extensions(self.options.borrow().extensions);
+                self.overlay = Some(overlay);
+            }
+            Err(error) => report_error(Some(self.hwnd), "截图失败", &error),
+        }
+    }
+
+    fn snip_done(&mut self, action: usize, window: isize) {
+        let Some(overlay) = &self.overlay else { return };
+        if overlay.hwnd().0 as isize != window {
+            return;
+        }
+        if action == 0 {
+            self.overlay = None;
+            return;
+        }
+        if action == THROUGH_CANVAS {
+            if let Err(error) = overlay.click_through(true) {
+                report_error(Some(overlay.hwnd()), "无法启用鼠标穿透", &error);
+            }
+            return;
+        }
+        let overlay = self.overlay.take().unwrap();
+        #[cfg(feature = "legacy-tools")]
+        if action == RECORD_SELECTION {
+            let result = overlay.raw_image().and_then(|image| {
+                let Some(image) = image else {
+                    return Ok(None);
+                };
+                let region = image.bounds;
+                let session = recording::Session::new(self.instance, self.hwnd, region)?;
+                let control = session.control.clone();
+                let (sender, receiver) = channel();
+                let host = self.hwnd.0 as usize;
+                let worker = std::thread::Builder::new()
+                    .name("desktop-recording".to_owned())
+                    .spawn(move || {
+                        if sender.send(recording::record(region, &control)).is_ok() {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(host as *mut _)),
+                                    WM_RECORD_READY,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    })
+                    .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+                self.pending_recording = Some(Pending { receiver, worker });
+                Ok(Some(session))
+            });
+            match result {
+                Ok(Some(session)) => {
+                    drop(overlay);
+                    self.recording = Some(session);
+                }
+                Ok(None) => self.overlay = Some(overlay),
+                Err(error) => {
+                    report_error(Some(overlay.hwnd()), "无法开始录屏", &error);
+                    self.overlay = Some(overlay);
+                }
+            }
+            return;
+        }
+        #[cfg(feature = "legacy-tools")]
+        if action == LONG_SELECTION {
+            match overlay.raw_image().and_then(|image| {
+                image
+                    .map(|image| scroll_capture::Session::new(self.instance, self.hwnd, image))
+                    .transpose()
+            }) {
+                Ok(Some(scroll)) => {
+                    drop(overlay);
+                    scroll.show();
+                    self.scroll = Some(scroll);
+                }
+                Ok(None) => self.overlay = Some(overlay),
+                Err(error) => {
+                    report_error(Some(overlay.hwnd()), "无法启动长截图", &error);
+                    self.overlay = Some(overlay);
+                }
+            }
+            return;
+        }
+        let result = overlay.image().and_then(|image| {
+            let Some(image) = image else {
+                return Ok(false);
+            };
+            match action {
+                COPY_SELECTION => {
+                    self.copy_image(&image)?;
+                    self.record_history(&image, "复制");
+                    Ok(true)
+                }
+                SAVE_SELECTION => {
+                    let options = self.options.borrow().clone();
+                    let saved = output::save_image(
+                        overlay.hwnd(),
+                        &image,
+                        options.format,
+                        &options.save_directory,
+                    )?;
+                    if saved {
+                        self.record_history(&image, "保存");
+                    }
+                    Ok(saved)
+                }
+                PIN_SELECTION => {
+                    let pin =
+                        pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
+                    let _ = pin::with_frame(pin, |image| self.record_history(image, "贴图"));
+                    Ok(true)
+                }
+                OCR_SELECTION | overlay::TRANSLATE_SELECTION => {
+                    self.start_ocr_for(image, action == overlay::TRANSLATE_SELECTION);
+                    Ok(false)
+                }
+                _ => Ok(false),
+            }
+        });
+        match result {
+            Ok(true) => {}
+            Ok(false) => self.overlay = Some(overlay),
+            Err(error) => {
+                report_error(Some(overlay.hwnd()), "截图处理失败，请重试", &error);
+                self.overlay = Some(overlay);
+            }
+        }
+    }
+
+    fn copy_image(&self, image: &Frame) -> Result<()> {
+        clipboard::copy_selection(
+            self.hwnd,
+            image,
+            RECT {
+                left: 0,
+                top: 0,
+                right: image.width as i32,
+                bottom: image.height as i32,
+            },
+        )
+    }
+
+    fn show_canvas(&mut self, transparent: bool, image: bool) {
+        let busy = self.overlay.is_some() || self.pending.is_some();
+        #[cfg(feature = "legacy-tools")]
+        let busy = busy
+            || self.scroll.is_some()
+            || self.recording.is_some()
+            || self.pending_recording.is_some();
+        if busy {
+            self.start_capture_with(CaptureMode::Region);
+            return;
+        }
+        let result = (|| {
+            let image = if image {
+                let Some(image) = output::open_image(self.hwnd)? else {
+                    return Ok(None);
+                };
+                Some(image)
+            } else {
+                None
+            };
+            Overlay::show_canvas(self.instance, self.hwnd, transparent, image).map(Some)
+        })();
+        match result {
+            Ok(Some(canvas)) => {
+                canvas.set_extensions(self.options.borrow().extensions);
+                self.overlay = Some(canvas);
+            }
+            Ok(None) => {}
+            Err(error) => report_error(Some(self.hwnd), "打开演示画布失败", &error),
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn scroll_command(&mut self, action: usize, window: isize) {
+        let Some(scroll) = self.scroll.as_ref() else {
+            return;
+        };
+        if scroll.hwnd().0 as isize != window || self.pending_scroll.is_some() {
+            return;
+        }
+        if action == scroll_capture::CLOSE {
+            self.scroll = None;
+            return;
+        }
+        if action == scroll_capture::ADD {
+            let region = scroll.region();
+            let (sender, receiver) = channel();
+            let host = self.hwnd.0 as usize;
+            scroll.hide();
+            match std::thread::Builder::new()
+                .name("scroll-capture".into())
+                .spawn(move || {
+                    let result = scroll_capture::capture_region(region);
+                    if sender.send(result).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(host as *mut _)),
+                                WM_SCROLL_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }) {
+                Ok(worker) => self.pending_scroll = Some(Pending { receiver, worker }),
+                Err(error) => {
+                    scroll.show();
+                    report_error(
+                        Some(scroll.hwnd()),
+                        "无法捕获下一屏",
+                        &Error::new(E_FAIL, error.to_string()),
+                    );
+                }
+            }
+            return;
+        }
+        let image = scroll.image().clone();
+        let result = match action {
+            scroll_capture::COPY => self.copy_image(&image).map(|()| true),
+            scroll_capture::SAVE => {
+                let options = self.options.borrow().clone();
+                output::save_image(
+                    scroll.hwnd(),
+                    &image,
+                    options.format,
+                    &options.save_directory,
+                )
+            }
+            scroll_capture::PIN => pin::show(
+                self.instance,
+                self.hwnd,
+                image.clone(),
+                true,
+                self.options.clone(),
+            )
+            .map(|_| true),
+            _ => Ok(false),
+        };
+        match result {
+            Ok(true) => {
+                self.record_history(&image, "长截图");
+                self.scroll = None;
+            }
+            Ok(false) => {}
+            Err(error) => report_error(Some(scroll.hwnd()), "长截图处理失败", &error),
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn scroll_ready(&mut self) {
+        let Some(pending) = self.pending_scroll.take() else {
+            return;
+        };
+        let result = pending.receiver.recv().ok();
+        let _ = pending.worker.join();
+        let Some(scroll) = self.scroll.as_mut() else {
+            return;
+        };
+        if let Some(result) = result
+            && let Err(error) = result.and_then(|frame| scroll.append(frame))
+        {
+            report_error(Some(scroll.hwnd()), "追加截图失败", &error);
+        }
+        scroll.show();
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn recording_command(&mut self, action: usize, window: isize) {
+        let Some(session) = &mut self.recording else {
+            return;
+        };
+        if session.hwnd().0 as isize != window {
+            return;
+        }
+        match action {
+            recording::TICK => session.update(),
+            recording::PAUSE => session.pause(),
+            recording::STOP => session.stop(),
+            recording::CANCEL => self.recording = None,
+            recording::SAVE => {
+                if let Some(bytes) = &session.bytes {
+                    match output::save_recording(session.hwnd(), bytes) {
+                        Ok(true) => {
+                            self.recording = None;
+                            self.notify("录屏已保存");
+                        }
+                        Ok(false) => {}
+                        Err(error) => report_error(Some(session.hwnd()), "保存录屏失败", &error),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn recording_ready(&mut self) {
+        let Some(pending) = self.pending_recording.take() else {
+            return;
+        };
+        let result = pending.receiver.recv();
+        let _ = pending.worker.join();
+        let Some(session) = &mut self.recording else {
+            return;
+        };
+        match result {
+            Ok(Ok(Some(bytes))) => session.complete(bytes),
+            Ok(Err(error)) => {
+                report_error(Some(session.hwnd()), "录屏失败", &error);
+                self.recording = None;
+            }
+            _ => {
+                self.recording = None;
+            }
+        }
+    }
+
+    fn record_history(&mut self, image: &Frame, source: &str) {
+        let options = self.options.borrow().clone();
+        if let Some(history) = &mut self.history
+            && let Err(error) = history.record(image, source, &options)
+        {
+            eprintln!("History write failed: {error}");
+            self.notify("截图已处理，历史记录保存失败");
+        }
+        self.sync_settings();
+    }
+
+    fn history_menu(&mut self) -> Result<()> {
+        use history::Action;
+        let Some(history) = &mut self.history else {
+            self.notify("截图历史暂不可用");
+            return Ok(());
+        };
+        let options = self.options.borrow().clone();
+        history.prune(&options)?;
+        let Some((action, index)) = history.menu(self.hwnd)? else {
+            return Ok(());
+        };
+        match action {
+            Action::Delete => history.delete(Some(index)),
+            Action::Clear => {
+                if unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        w!("清空所有截图历史？"),
+                        w!("截图历史"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    )
+                } == IDYES
+                {
+                    history.delete(None)?;
+                }
+                Ok(())
+            }
+            action => {
+                let image = history.load(index)?;
+                match action {
+                    Action::Copy => self.copy_image(&image),
+                    Action::Save => output::save_image(
+                        self.hwnd,
+                        &image,
+                        options.format,
+                        &options.save_directory,
+                    )
+                    .map(|_| ()),
+                    Action::Pin => {
+                        self.pin_image(image);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn show_clipboard(&mut self) {
+        if !self.options.borrow().clipboard_history {
+            return;
+        }
+        if let Some(window) = &self.clipboard_window {
+            window.focus();
+            return;
+        }
+        let result = (|| {
+            let options = self.options.borrow();
+            if self.clipboard_history.is_none() {
+                self.clipboard_history = Some(clipboard_history::History::open(&options)?);
+            }
+            let history = self.clipboard_history.as_mut().unwrap();
+            history.prune(&options)?;
+            self.clipboard_window = Some(clipboard_history::Window::show(
+                self.instance,
+                self.hwnd,
+                history,
+            )?);
+            if let Some(window) = &self.clipboard_window {
+                window.set_ocr(options.extensions.ocr.enabled);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            report_error(Some(self.hwnd), "打开剪贴板历史失败", &error);
+        }
+    }
+
+    fn clipboard_changed(&mut self) {
+        let options = self.options.borrow();
+        if !options.clipboard_history {
+            return;
+        }
+        let Some(history) = &mut self.clipboard_history else {
+            return;
+        };
+        let result = history.capture(self.hwnd, &options);
+        match result {
+            Ok(true) => {
+                if let Some(window) = &mut self.clipboard_window {
+                    let _ = window.refresh(history);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("Clipboard history capture failed: {error}"),
+        }
+    }
+
+    fn clipboard_command(&mut self, action: usize, id: isize) {
+        use clipboard_history::{CLEAR, CLOSE, COPY, DELETE, OCR, PIN, SEARCH};
+        let Some(window) = &mut self.clipboard_window else {
+            return;
+        };
+        let hwnd = window.hwnd();
+        if hwnd.0 as isize != id {
+            return;
+        }
+        if action == CLOSE {
+            self.clipboard_window = None;
+            return;
+        }
+        let Some(history) = &mut self.clipboard_history else {
+            return;
+        };
+        let result = (|| {
+            if action == CLEAR {
+                if unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        w!("清空所有剪贴板历史？"),
+                        w!("剪贴板历史"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    )
+                } == IDYES
+                {
+                    history.clear()?;
+                }
+            } else if let Some(index) = window.selected() {
+                match action {
+                    DELETE => history.delete(index)?,
+                    COPY => {
+                        if let Some(content) = history.get(index) {
+                            content.copy(hwnd)?;
+                        }
+                    }
+                    PIN | OCR => {
+                        return history
+                            .get(index)
+                            .map(|content| content.image())
+                            .transpose();
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(action, SEARCH | DELETE | CLEAR) {
+                window.refresh(history)?;
+            }
+            Ok(None)
+        })();
+        match result {
+            Ok(Some(frame)) if action == PIN => self.pin_image(frame),
+            Ok(Some(frame)) => self.start_ocr(frame),
+            Ok(None) => {}
+            Err(error) => report_error(Some(hwnd), "剪贴板历史操作失败", &error),
+        }
+    }
+
+    fn pin_from_clipboard(&self) {
+        match clipboard::read_image(self.hwnd) {
+            Ok(Some(frame)) => self.pin_image(frame),
+            Ok(None) => self.notify("剪贴板中没有可贴出的图片"),
+            Err(error) => report_error(Some(self.hwnd), "无法读取剪贴板图片", &error),
+        }
+    }
+
+    fn start_ocr(&mut self, frame: Frame) {
+        self.start_ocr_for(frame, false);
+    }
+
+    fn start_ocr_for(&mut self, frame: Frame, translate: bool) {
+        if !self.options.borrow().extensions.ocr.enabled {
+            return;
+        }
+        if self.pending_ocr.is_some() {
+            self.notify("正在识别文字");
+            return;
+        }
+        let (sender, receiver) = channel();
+        let owner = self.hwnd.0 as usize;
+        match std::thread::Builder::new()
+            .name("offline-ocr".to_owned())
+            .spawn(move || {
+                let result = ocr::recognize_content(frame).map(|text| (text, translate));
+                if sender.send(result).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner as *mut _)),
+                            WM_OCR_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }) {
+            Ok(worker) => self.pending_ocr = Some(Pending { receiver, worker }),
+            Err(error) => report_error(
+                Some(self.hwnd),
+                "无法启动文字识别",
+                &Error::new(E_FAIL, error.to_string()),
+            ),
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn translate_clipboard(&mut self) {
+        if !self.options.borrow().extensions.translation {
+            return;
+        }
+        self.show_translation(clipboard::read_text(self.hwnd).map(Option::unwrap_or_default));
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn show_translation(&mut self, input: Result<String>) {
+        if !self.options.borrow().extensions.translation {
+            return;
+        }
+        let result = input.and_then(|input| {
+            if let Some(window) = &self.translation_window {
+                window.focus();
+                if self.pending_translation.is_none() && !input.is_empty() {
+                    window.set_input(&input)?;
+                }
+            } else {
+                self.translation_window =
+                    Some(translation::Window::show(self.instance, self.hwnd, &input)?);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            report_error(Some(self.hwnd), "打开翻译失败", &error);
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn translation_command(&mut self, action: usize, id: isize) {
+        let Some(window) = &self.translation_window else {
+            return;
+        };
+        let hwnd = window.hwnd();
+        if hwnd.0 as isize != id {
+            return;
+        }
+        let result = match action {
+            translation::CLOSE => {
+                self.translation_window = None;
+                Ok(())
+            }
+            translation::COPY => window.copy(),
+            translation::RUN if self.pending_translation.is_none() => {
+                window.request().and_then(|request| {
+                    let (sender, receiver) = channel();
+                    let host = self.hwnd.0 as usize;
+                    let worker = std::thread::Builder::new()
+                        .name("text-translation".to_owned())
+                        .spawn(move || {
+                            if sender.send(request.run()).is_ok() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(host as *mut _)),
+                                        WM_TRANSLATION_READY,
+                                        WPARAM(0),
+                                        LPARAM(id),
+                                    );
+                                }
+                            }
+                        })
+                        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+                    self.pending_translation = Some(Pending { receiver, worker });
+                    window.set_output("正在翻译…")
+                })
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            report_error(Some(hwnd), "翻译失败", &error);
+        }
+    }
+
+    #[cfg(feature = "legacy-tools")]
+    fn translation_ready(&mut self, id: isize) {
+        let Some(pending) = self.pending_translation.take() else {
+            return;
+        };
+        let result = pending.receiver.recv();
+        let _ = pending.worker.join();
+        let Some(window) = &self.translation_window else {
+            return;
+        };
+        if window.hwnd().0 as isize != id {
+            return;
+        }
+        if let Ok(result) = result
+            && let Err(error) = result.and_then(|text| window.set_output(&text))
+        {
+            let _ = window.set_output("");
+            report_error(Some(window.hwnd()), "翻译失败", &error);
+        }
+    }
+
+    fn ocr_ready(&mut self) {
+        let Some(pending) = self.pending_ocr.take() else {
+            return;
+        };
+        let Ok(result) = pending.receiver.recv() else {
+            return;
+        };
+        let _ = pending.worker.join();
+        let owner = self.overlay.as_ref().map_or(self.hwnd, Overlay::hwnd);
+        match result {
+            Ok((text, _)) if text.trim().is_empty() => self.notify("没有识别到文字"),
+            #[cfg(feature = "legacy-tools")]
+            Ok((text, true)) if self.options.borrow().extensions.translation => {
+                self.show_translation(Ok(text));
+            }
+            Ok((text, _)) => {
+                let translation =
+                    cfg!(feature = "legacy-tools") && self.options.borrow().extensions.translation;
+                if let Err(error) = ocr::show_result(self.instance, self.hwnd, &text, translation) {
+                    report_error(Some(owner), "无法显示识别结果", &error);
+                }
+            }
+            Err(error) => report_error(Some(owner), "文字识别失败", &error),
+        }
+    }
+
+    fn backup_pins(&self) {
+        if self.pin_backup_ready
+            && let Err(error) = pin::backup_all(self.hwnd, self.options.borrow().restore_pins)
+        {
+            eprintln!("Pin backup failed: {error}");
+        }
+    }
+
+    fn pin_image(&self, frame: Frame) {
+        if let Err(error) = pin::show(self.instance, self.hwnd, frame, true, self.options.clone()) {
+            report_error(Some(self.hwnd), "贴图失败", &error);
+        } else if let Some(overlay) = &self.overlay {
+            unsafe {
+                let _ = SetWindowPos(
+                    overlay.hwnd(),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn show_settings(&mut self, page: settings::Page) {
+        if self.settings_window.is_none() {
+            match settings::Window::new(self.instance, self.hwnd) {
+                Ok(w) => self.settings_window = Some(w),
+                Err(e) => return report_error(Some(self.hwnd), "打开设置失败", &e),
+            }
+        }
+        self.sync_settings();
+        if let Some(window) = &self.settings_window
+            && let Err(e) = window.show(page)
+        {
+            report_error(Some(self.hwnd), "显示设置失败", &e);
+        }
+    }
+
+    fn sync_settings(&self) {
+        if let Some(window) = &self.settings_window
+            && let Err(e) = window.sync(
+                &self.options.borrow(),
+                self.history.as_ref().map(history::History::usage),
+            )
+        {
+            report_error(Some(window.hwnd()), "刷新设置失败", &e);
+        }
+    }
+
+    fn settings_request(&mut self, id: isize) {
+        use settings::Request;
+        let Some(window) = &self.settings_window else {
+            return;
+        };
+        let hwnd = window.hwnd();
+        if hwnd.0 as isize != id {
+            return;
+        }
+        let Some(change) = window.next_request() else {
+            return;
+        };
+        let result = match change {
+            Request::Close => {
+                self.settings_window = None;
+                return;
+            }
+            Request::ClearHistory => self.history.as_mut().map_or(Ok(()), |h| h.delete(None)),
+            change => {
+                let mut updated = self.options.borrow().clone();
+                change
+                    .update(&mut updated)
+                    .and_then(|()| self.apply_settings(updated))
+            }
+        };
+        self.sync_settings();
+        if let Err(err) = result {
+            report_error(Some(hwnd), "更改未保存，已恢复原设置", &err);
+        }
+    }
+
+    fn apply_settings(&mut self, new: settings::Settings) -> Result<()> {
+        let new_keys = new.hotkeys()?;
+        let old = self.options.borrow().clone();
+        if old == new {
+            return Ok(());
+        }
+        let old_keys = old.hotkeys()?;
+        let old_clipboard = old.clipboard_history;
+        let rebind_clipboard = new.clipboard_history != old_clipboard;
+        let limits_changed = old.history_days != new.history_days
+            || old.history_limit != new.history_limit
+            || old.history_max_mb != new.history_max_mb;
+        let backup = old.restore_pins != new.restore_pins;
+        #[cfg(feature = "legacy-tools")]
+        let rebind_translation = old.extensions.translation != new.extensions.translation;
+        let opened_history = if new.clipboard_history && self.clipboard_history.is_none() {
+            Some(clipboard_history::History::open(&new)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "legacy-tools")]
+        if rebind_translation && old.extensions.translation {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TRANSLATE);
+            }
+        }
+        if rebind_clipboard && old_clipboard {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
+            }
+        }
+        let old_registered = self.hotkey_registered;
+        let ids = [HOTKEY_SNIP, HOTKEY_PIN];
+        let changed: [bool; 2] = std::array::from_fn(|i| new_keys[i] != old_keys[i]);
+        for (i, id) in ids.into_iter().enumerate() {
+            if changed[i] && old_registered[i] {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                }
+            }
+        }
+        let mut registered = std::array::from_fn(|i| !changed[i] && old_registered[i]);
+        let result = (|| {
+            for (index, key) in new_keys.into_iter().enumerate() {
+                if changed[index]
+                    && let Some(key) = key
+                {
+                    unsafe {
+                        RegisterHotKey(Some(self.hwnd), ids[index], key.modifiers, key.key)?;
+                    }
+                    registered[index] = true;
+                }
+            }
+            new.write()
+        })();
+        if let Err(error) = result {
+            for (index, id) in ids.into_iter().enumerate() {
+                if changed[index] && registered[index] {
+                    unsafe {
+                        let _ = UnregisterHotKey(Some(self.hwnd), id);
+                    }
+                }
+            }
+            let restored = register_startup_hotkeys(
+                self.hwnd,
+                std::array::from_fn(|i| {
+                    if changed[i] && old_registered[i] {
+                        old_keys[i]
+                    } else {
+                        None
+                    }
+                }),
+            );
+            self.hotkey_registered = std::array::from_fn(|i| {
+                if changed[i] {
+                    restored[i]
+                } else {
+                    old_registered[i]
+                }
+            });
+            if rebind_clipboard && old_clipboard {
+                register_clipboard_hotkey(self.hwnd);
+            }
+            #[cfg(feature = "legacy-tools")]
+            if rebind_translation && old.extensions.translation {
+                register_translation_hotkey(self.hwnd);
+            }
+            return Err(error);
+        }
+        self.hotkey_registered = registered;
+        set_tray_tip(&mut self.tray, &new);
+        if rebind_clipboard {
+            if new.clipboard_history {
+                register_clipboard_hotkey(self.hwnd);
+                self.clipboard_history = opened_history;
+            } else {
+                self.clipboard_window = None;
+                self.clipboard_history = None;
+            }
+        }
+        #[cfg(feature = "legacy-tools")]
+        if rebind_translation && new.extensions.translation {
+            register_translation_hotkey(self.hwnd);
+        }
+        if old.extensions != new.extensions {
+            if let Some(overlay) = &self.overlay {
+                overlay.set_extensions(new.extensions);
+            }
+            if let Some(window) = &self.clipboard_window {
+                window.set_ocr(new.extensions.ocr.enabled);
+            }
+        }
+        if limits_changed && let Some(history) = &mut self.clipboard_history {
+            if let Err(error) = history.prune(&new) {
+                eprintln!("Clipboard history cleanup failed: {error}");
+            }
+            if let Some(window) = &mut self.clipboard_window {
+                let _ = window.refresh(history);
+            }
+        }
+        self.options.replace(new);
+        if backup {
+            self.backup_pins();
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+        }
+        Ok(())
+    }
+
+    fn notify(&self, message: &str) {
+        let mut notice = NOTIFYICONDATAW {
+            uFlags: NIF_INFO,
+            ..self.tray
+        };
+        notice.szInfoTitle[..2].copy_from_slice(&[b'S' as u16, b'T' as u16]);
+        for (cell, unit) in notice
+            .szInfo
+            .iter_mut()
+            .take(255)
+            .zip(message.encode_utf16())
+        {
+            *cell = unit;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &notice);
+        }
+    }
+
+    fn tray_menu(&mut self) -> Result<usize> {
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            let (capture_label, pin_label) = {
+                let options = self.options.borrow();
+                let name = |label: &str, key: &str| {
+                    if key.is_empty() {
+                        label.to_owned()
+                    } else {
+                        format!("{label} ({key})")
+                    }
+                };
+                (
+                    name("截图", &options.capture_hotkey)
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect::<Vec<_>>(),
+                    name("贴出剪贴板图片", &options.pin_hotkey)
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let prefs = self.options.borrow().extensions;
+            let clipboard = self.options.borrow().clipboard_history;
+            let prepared = [
+                (MENU_SNIP, PCWSTR(capture_label.as_ptr())),
+                (MENU_FULLSCREEN, w!("当前显示器全屏截图")),
+                (MENU_DESKTOP, w!("整个虚拟桌面截图")),
+                (MENU_PREVIOUS, w!("恢复上次选区")),
+                (MENU_HISTORY, w!("截图历史…")),
+                (MENU_CLIPBOARD, w!("剪贴板历史…")),
+                #[cfg(feature = "legacy-tools")]
+                (MENU_TRANSLATION, w!("翻译剪贴板文字…")),
+                (MENU_DESKTOP_CANVAS, w!("桌面演示画布")),
+                (MENU_WHITEBOARD, w!("白板")),
+                (MENU_IMAGE_CANVAS, w!("图片画布…")),
+                (MENU_PIN, PCWSTR(pin_label.as_ptr())),
+                (MENU_OPEN_IMAGE, w!("导入图片并贴图…")),
+                (MENU_OCR_IMAGE, w!("打开图片并识别…")),
+                (MENU_RESTORE_PINS, w!("恢复贴图鼠标交互")),
+                (MENU_REVEAL_PINS, w!("显示所有贴图")),
+                (MENU_EXTENSIONS, w!("扩展管理…")),
+                (MENU_SETTINGS, w!("设置…")),
+                (MENU_EXIT, w!("退出")),
+            ]
+            .into_iter()
+            .filter(|(id, _)| match *id {
+                MENU_OCR_IMAGE => prefs.ocr.enabled,
+                MENU_CLIPBOARD => clipboard,
+                #[cfg(feature = "legacy-tools")]
+                MENU_TRANSLATION => prefs.translation,
+                MENU_WHITEBOARD | MENU_IMAGE_CANVAS | MENU_DESKTOP_CANVAS => prefs.canvas,
+                _ => true,
+            })
+            .try_for_each(|(id, name)| AppendMenuW(menu, MF_STRING, id, name));
+            if let Err(error) = prepared {
+                let _ = DestroyMenu(menu);
+                return Err(error);
+            }
+            let mut position = POINT::default();
+            let result = GetCursorPos(&mut position).map(|_| {
+                let _ = SetForegroundWindow(self.hwnd);
+                TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                    position.x,
+                    position.y,
+                    None,
+                    self.hwnd,
+                    None,
+                )
+                .0 as usize
+            });
+            let _ = DestroyMenu(menu);
+            let action = result?;
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            match action {
+                MENU_SNIP => self.start_capture(),
+                MENU_FULLSCREEN => self.start_capture_with(CaptureMode::CurrentMonitor),
+                MENU_DESKTOP => self.start_capture_with(CaptureMode::Desktop),
+                MENU_PREVIOUS => self.start_capture_with(CaptureMode::Previous),
+                MENU_HISTORY => {
+                    if let Err(error) = self.history_menu() {
+                        report_error(Some(self.hwnd), "截图历史操作失败", &error);
+                    }
+                    self.sync_settings();
+                }
+                MENU_CLIPBOARD => self.show_clipboard(),
+                #[cfg(feature = "legacy-tools")]
+                MENU_TRANSLATION => self.translate_clipboard(),
+                MENU_DESKTOP_CANVAS => self.show_canvas(true, false),
+                MENU_WHITEBOARD => self.show_canvas(false, false),
+                MENU_IMAGE_CANVAS => self.show_canvas(false, true),
+                MENU_PIN => self.pin_from_clipboard(),
+                MENU_OPEN_IMAGE => match output::open_image(self.hwnd) {
+                    Ok(Some(frame)) => self.pin_image(frame),
+                    Ok(None) => {}
+                    Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
+                },
+                MENU_OCR_IMAGE => match output::open_image(self.hwnd) {
+                    Ok(Some(frame)) => self.start_ocr(frame),
+                    Ok(None) => {}
+                    Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
+                },
+                MENU_RESTORE_PINS => {
+                    if let Err(error) = pin::restore_interaction(self.hwnd) {
+                        report_error(Some(self.hwnd), "恢复贴图交互失败", &error);
+                    }
+                }
+                MENU_SETTINGS => self.show_settings(settings::Page::General),
+                MENU_EXTENSIONS => self.show_settings(settings::Page::Extensions),
+                MENU_REVEAL_PINS => pin::reveal_all(self.hwnd),
+                _ => {}
+            }
+            Ok(action)
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.backup_pins();
+        self.overlay = None;
+        #[cfg(feature = "legacy-tools")]
+        {
+            self.scroll = None;
+            self.recording = None;
+            self.translation_window = None;
+        }
+        self.clipboard_window = None;
+        self.settings_window = None;
+
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.worker.join();
+        }
+        if let Some(pending) = self.pending_ocr.take() {
+            let _ = pending.worker.join();
+        }
+        #[cfg(feature = "legacy-tools")]
+        if let Some(pending) = self.pending_scroll.take() {
+            let _ = pending.worker.join();
+        }
+        #[cfg(feature = "legacy-tools")]
+        if let Some(pending) = self.pending_recording.take() {
+            let _ = pending.worker.join();
+        }
+        unsafe {
+            let _ = RemoveClipboardFormatListener(self.hwnd);
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
+            #[cfg(feature = "legacy-tools")]
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TRANSLATE);
+            for (id, registered) in [HOTKEY_SNIP, HOTKEY_PIN]
+                .into_iter()
+                .zip(self.hotkey_registered)
+            {
+                if registered {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                }
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn host_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        if message == pin::WM_PINS_CHANGED {
+            SetTimer(Some(hwnd), PIN_BACKUP_TIMER, 250, None);
+            return LRESULT(0);
+        }
+        let event = match message {
+            WM_TIMER if wparam.0 == PIN_BACKUP_TIMER => {
+                let _ = KillTimer(Some(hwnd), PIN_BACKUP_TIMER);
+                HostEvent::BackupPins
+            }
+            pin::WM_PIN_OCR => HostEvent::PinOcr(lparam.0),
+            WM_OCR_READY => HostEvent::OcrReady,
+            #[cfg(feature = "legacy-tools")]
+            ocr::WM_TRANSLATE_OCR => HostEvent::TranslateOcr(lparam.0),
+            #[cfg(feature = "legacy-tools")]
+            translation::WM_COMMAND_TRANSLATION => HostEvent::TranslationCommand {
+                action: wparam.0,
+                window: lparam.0,
+            },
+            #[cfg(feature = "legacy-tools")]
+            WM_TRANSLATION_READY => HostEvent::TranslationReady(lparam.0),
+            WM_CLIPBOARDUPDATE => HostEvent::ClipboardChanged,
+            clipboard_history::WM_HISTORY_COMMAND => HostEvent::ClipboardCommand {
+                action: wparam.0,
+                window: lparam.0,
+            },
+            #[cfg(feature = "legacy-tools")]
+            scroll_capture::WM_SCROLL_COMMAND => HostEvent::ScrollCommand {
+                action: wparam.0,
+                window: lparam.0,
+            },
+            #[cfg(feature = "legacy-tools")]
+            WM_SCROLL_READY => HostEvent::ScrollReady,
+            #[cfg(feature = "legacy-tools")]
+            recording::WM_RECORD_COMMAND => HostEvent::RecordingCommand {
+                action: wparam.0,
+                window: lparam.0,
+            },
+            #[cfg(feature = "legacy-tools")]
+            WM_RECORD_READY => HostEvent::RecordingReady,
+            WM_HOTKEY if wparam.0 == HOTKEY_SNIP as usize => HostEvent::StartCapture,
+            WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PastePin,
+            WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,
+            #[cfg(feature = "legacy-tools")]
+            WM_HOTKEY if wparam.0 == HOTKEY_TRANSLATE as usize => HostEvent::TranslateClipboard,
+            WM_SHOW_SETTINGS => HostEvent::ShowSettings,
+            settings::WM_SETTINGS_REQUEST => HostEvent::SettingsRequest(lparam.0),
+            WM_START_MODE => match wparam.0 {
+                1 => HostEvent::StartCapture,
+                2 => HostEvent::CaptureMode(CaptureMode::CurrentMonitor),
+                3 => HostEvent::CaptureMode(CaptureMode::Desktop),
+                4 => HostEvent::PastePin,
+                5 => HostEvent::ShowExtensions,
+                6 => HostEvent::ShowSettings,
+                _ => return LRESULT(0),
+            },
+            WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => HostEvent::StartCapture,
+            WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => HostEvent::TrayMenu,
+            WM_CAPTURE_READY => HostEvent::CaptureReady,
+            WM_SNIP_DONE => HostEvent::SnipDone {
+                action: wparam.0,
+                window: lparam.0,
+            },
+            WM_CLOSE => HostEvent::Quit,
+            WM_SETTINGCHANGE | WM_THEMECHANGED => HostEvent::RefreshTray { restore: false },
+            _ if message >= 0xc000 && message == RegisterWindowMessageW(w!("TaskbarCreated")) => {
+                HostEvent::RefreshTray { restore: true }
+            }
+            _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+        };
+        // Deferring work also keeps events that arrive inside modal message loops.
+        HOST_EVENTS.with(|events| events.borrow_mut().push_back(event));
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        LRESULT(0)
+    }
+}
+
+fn report_error(owner: Option<HWND>, title: &str, error: &Error) {
+    let text: Vec<u16> = error.to_string().encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            owner,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 2]) -> [bool; 2] {
+    let ids = [HOTKEY_SNIP, HOTKEY_PIN];
+    let names = ["截图", "贴图"];
+    std::array::from_fn(|index| {
+        let Some(key) = keys[index] else {
+            return false;
+        };
+        match unsafe { RegisterHotKey(Some(hwnd), ids[index], key.modifiers, key.key) } {
+            Ok(()) => true,
+            Err(error) => {
+                report_error(
+                    Some(hwnd),
+                    &format!("{}快捷键无法注册，可通过托盘操作", names[index]),
+                    &error,
+                );
+                false
+            }
+        }
+    })
+}
+
+fn register_clipboard_hotkey(hwnd: HWND) {
+    unsafe {
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_CLIPBOARD,
+            MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'V'),
+        );
+    }
+}
+
+#[cfg(feature = "legacy-tools")]
+fn register_translation_hotkey(hwnd: HWND) {
+    unsafe {
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_TRANSLATE,
+            MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'C'),
+        );
+    }
+}
+
+fn set_tray_tip(tray: &mut NOTIFYICONDATAW, options: &settings::Settings) {
+    let mut tip = "ST".to_owned();
+    if !options.capture_hotkey.is_empty() {
+        tip.push_str(&format!(" · {} 截图", options.capture_hotkey));
+    }
+    if !options.pin_hotkey.is_empty() {
+        tip.push_str(&format!(" · {} 贴图", options.pin_hotkey));
+    }
+    tray.szTip.fill(0);
+    for (dst, unit) in tray.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *dst = unit;
+    }
+}

@@ -1,0 +1,399 @@
+use crate::{
+    capture::Frame,
+    output::{decode_image, from_image, image_limits},
+};
+use image::{DynamicImage, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
+use std::io::Cursor;
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL, HWND, RECT},
+        Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER},
+        System::{
+            DataExchange::*,
+            Memory::*,
+            Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
+        },
+        UI::{
+            ColorSystem::LCS_sRGB,
+            Shell::{DROPFILES, DragQueryFileW, HDROP},
+        },
+    },
+    core::{Error, Result, w},
+};
+
+pub fn read_image(owner: HWND) -> Result<Option<Frame>> {
+    read_image_limited(owner, 256 * 1024 * 1024)
+}
+
+pub fn read_image_limited(owner: HWND, maximum: usize) -> Result<Option<Frame>> {
+    let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    let mut failure = None;
+    for format in [png, u32::from(CF_DIBV5.0), u32::from(CF_DIB.0)] {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            continue;
+        }
+        let result = read_bytes(owner, format, maximum).and_then(|bytes| {
+            if format == png {
+                decode_image(&bytes, ImageFormat::Png)
+            } else {
+                decode_dib(&bytes)
+            }
+        });
+        match result {
+            Ok(frame) => return Ok(Some(frame)),
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+fn read_bytes(owner: HWND, format: u32, maximum: usize) -> Result<Vec<u8>> {
+    unsafe {
+        open_clipboard(owner)?;
+        let result = GetClipboardData(format).and_then(|handle| {
+            let memory = HGLOBAL(handle.0);
+            let size = GlobalSize(memory);
+            if size == 0 || size > maximum {
+                return Err(Error::new(E_FAIL, "剪贴板数据大小无效"));
+            }
+            let pointer = GlobalLock(memory).cast::<u8>();
+            if pointer.is_null() {
+                return Err(Error::from_thread());
+            }
+            let bytes = std::slice::from_raw_parts(pointer, size).to_vec();
+            let _ = GlobalUnlock(memory);
+            Ok(bytes)
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+pub fn read_text(owner: HWND) -> Result<Option<String>> {
+    let format = u32::from(CF_UNICODETEXT.0);
+    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return Ok(None);
+    }
+    let bytes = read_bytes(owner, format, 4 * 1024 * 1024)?;
+    let text: Vec<_> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    Ok(Some(String::from_utf16_lossy(&text)))
+}
+
+pub fn history_allowed(owner: HWND) -> bool {
+    let excluded =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    if excluded != 0 && unsafe { IsClipboardFormatAvailable(excluded) }.is_ok() {
+        return false;
+    }
+    let allowed = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+    if allowed != 0 && unsafe { IsClipboardFormatAvailable(allowed) }.is_ok() {
+        return read_bytes(owner, allowed, 64)
+            .is_ok_and(|bytes| bytes.get(..4).is_some_and(|value| value != [0, 0, 0, 0]));
+    }
+    true
+}
+
+pub fn read_files(owner: HWND) -> Result<Option<Vec<String>>> {
+    let format = u32::from(CF_HDROP.0);
+    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return Ok(None);
+    }
+    unsafe {
+        open_clipboard(owner)?;
+        let result = GetClipboardData(format).and_then(|handle| {
+            let drop = HDROP(handle.0);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            if count > 4096 {
+                return Err(Error::new(E_FAIL, "剪贴板文件列表过长"));
+            }
+            let mut paths = Vec::new();
+            let mut units = 0usize;
+            for index in 0..count {
+                let len = DragQueryFileW(drop, index, None);
+                units += len as usize + 1;
+                if len > 32767 || units > 2 * 1024 * 1024 {
+                    return Err(Error::new(E_FAIL, "剪贴板文件列表过长"));
+                }
+                let mut path = vec![0; len as usize + 1];
+                let len = DragQueryFileW(drop, index, Some(&mut path)) as usize;
+                if len > 0 {
+                    paths.push(String::from_utf16_lossy(&path[..len]));
+                }
+            }
+            Ok(Some(paths))
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+pub fn copy_files(owner: HWND, files: &[String]) -> Result<()> {
+    let mut bytes = Vec::new();
+    for file in files {
+        for unit in file.encode_utf16().chain(Some(0)) {
+            bytes.extend(unit.to_le_bytes());
+        }
+    }
+    bytes.extend([0, 0]);
+    let header_size = size_of::<DROPFILES>();
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, header_size + bytes.len())?;
+        let pointer = GlobalLock(memory).cast::<u8>();
+        if pointer.is_null() {
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            return Err(error);
+        }
+        pointer.cast::<DROPFILES>().write(DROPFILES {
+            pFiles: header_size as u32,
+            fWide: true.into(),
+            ..Default::default()
+        });
+        pointer
+            .add(header_size)
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        let _ = GlobalUnlock(memory);
+        let result = open_clipboard(owner).and_then(|_| {
+            let result = EmptyClipboard()
+                .and_then(|_| SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(memory.0))));
+            let _ = CloseClipboard();
+            result
+        });
+        result.map(|_| ()).inspect_err(|_| {
+            let _ = GlobalFree(Some(memory));
+        })
+    }
+}
+
+fn open_clipboard(owner: HWND) -> Result<()> {
+    for _ in 0..3 {
+        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    unsafe { OpenClipboard(Some(owner)) }
+}
+
+pub fn copy_text(owner: HWND, value: &str) -> Result<()> {
+    let text: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
+        let pointer = GlobalLock(memory).cast::<u16>();
+        if pointer.is_null() {
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            return Err(error);
+        }
+        pointer.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        let _ = GlobalUnlock(memory);
+        let result = open_clipboard(owner).and_then(|_| {
+            let result = EmptyClipboard().and_then(|_| {
+                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)))
+            });
+            let _ = CloseClipboard();
+            result
+        });
+        result.map(|_| ()).inspect_err(|_| {
+            let _ = GlobalFree(Some(memory));
+        })
+    }
+}
+
+fn decode_dib(bytes: &[u8]) -> Result<Frame> {
+    // A packed DIB omits BITMAPFILEHEADER. Supply the actual pixel offset so
+    // V4/V5 in-header channel masks are not counted a second time by the decoder.
+    let invalid = || Error::new(E_FAIL, "剪贴板位图标题或调色板不完整");
+    let read_u16 = |offset: usize| -> Result<u16> {
+        Ok(u16::from_le_bytes(
+            bytes
+                .get(offset..offset + 2)
+                .ok_or_else(invalid)?
+                .try_into()
+                .unwrap(),
+        ))
+    };
+    let read_u32 = |offset: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .ok_or_else(invalid)?
+                .try_into()
+                .unwrap(),
+        ))
+    };
+    let header = read_u32(0)? as usize;
+    if !matches!(header, 12 | 40 | 52 | 56 | 108 | 124) || bytes.len() < header {
+        return Err(invalid());
+    }
+    let bits = read_u16(if header == 12 { 10 } else { 14 })?;
+    let default_colors = if bits <= 8 { 1usize << bits } else { 0 };
+    let colors = if header == 12 {
+        default_colors
+    } else {
+        match read_u32(32)? as usize {
+            0 => default_colors,
+            count => count,
+        }
+    };
+    let masks = if header == 40 && read_u32(16)? == 3 {
+        12
+    } else {
+        0
+    };
+    let palette = colors
+        .checked_mul(if header == 12 { 3 } else { 4 })
+        .ok_or_else(invalid)?;
+    let offset = header
+        .checked_add(masks)
+        .and_then(|offset| offset.checked_add(palette))
+        .ok_or_else(invalid)?;
+    if offset >= bytes.len() {
+        return Err(invalid());
+    }
+    let mut file = Vec::with_capacity(bytes.len() + 14);
+    file.extend_from_slice(b"BM");
+    file.extend_from_slice(&((bytes.len() + 14) as u32).to_le_bytes());
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&((offset + 14) as u32).to_le_bytes());
+    file.extend_from_slice(bytes);
+    let decode = || {
+        let mut decoder = BmpDecoder::new(Cursor::new(&file))?;
+        let limits = image_limits();
+        let (width, height) = decoder.dimensions();
+        limits.check_dimensions(width, height)?;
+        let mut budget = limits.clone();
+        budget.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        DynamicImage::from_decoder(decoder)
+    };
+    decode()
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))
+        .and_then(from_image)
+}
+
+pub fn copy_selection(owner: HWND, frame: &Frame, region: RECT) -> Result<()> {
+    let width = region.right - region.left;
+    let height = region.bottom - region.top;
+    if width <= 0
+        || height <= 0
+        || region.left < 0
+        || region.top < 0
+        || region.right > frame.width as i32
+        || region.bottom > frame.height as i32
+    {
+        return Err(Error::new(E_FAIL, "Selection is outside the screenshot"));
+    }
+    let header = BITMAPV5HEADER {
+        bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: width,
+        bV5Height: -height,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: (width as u32) * (height as u32) * 4,
+        bV5RedMask: 0x00ff0000,
+        bV5GreenMask: 0x0000ff00,
+        bV5BlueMask: 0x000000ff,
+        bV5AlphaMask: 0xff000000,
+        bV5CSType: LCS_sRGB.0 as u32,
+        ..Default::default()
+    };
+
+    unsafe {
+        let memory = GlobalAlloc(
+            GMEM_MOVEABLE,
+            size_of::<BITMAPV5HEADER>() + header.bV5SizeImage as usize,
+        )?;
+        let destination = GlobalLock(memory).cast::<u8>();
+        if destination.is_null() {
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            return Err(error);
+        }
+        destination.cast::<BITMAPV5HEADER>().write(header);
+        let row_bytes = width as usize * 4;
+        let destination = destination.add(size_of::<BITMAPV5HEADER>());
+        for row in 0..height as usize {
+            let offset =
+                ((region.top as usize + row) * frame.width as usize + region.left as usize) * 4;
+            frame.pixels[offset..offset + row_bytes]
+                .as_ptr()
+                .copy_to_nonoverlapping(destination.add(row * row_bytes), row_bytes);
+        }
+        let _ = GlobalUnlock(memory);
+
+        let result = open_clipboard(owner).and_then(|_| {
+            let written = EmptyClipboard()
+                .and_then(|_| SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(memory.0))));
+            let _ = CloseClipboard();
+            written
+        });
+        match result {
+            Ok(_) => Ok(()), // Clipboard owns the memory after SetClipboardData succeeds.
+            Err(error) => {
+                let _ = GlobalFree(Some(memory));
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_padded_bottom_up_dib_rows() -> Result<()> {
+        let mut dib = vec![0; 40];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2u32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&[255, 0, 0, 0, 0, 0, 255, 0]);
+        let frame = decode_dib(&dib)?;
+        assert_eq!((frame.width, frame.height), (1, 2));
+        assert_eq!(frame.pixels, [0, 0, 255, 255, 255, 0, 0, 255]);
+        assert!(decode_dib(&dib[..44]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_our_top_down_dibv5_header_and_alpha() -> Result<()> {
+        let header = BITMAPV5HEADER {
+            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: 1,
+            bV5Height: -2,
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5SizeImage: 8,
+            bV5RedMask: 0x00ff0000,
+            bV5GreenMask: 0x0000ff00,
+            bV5BlueMask: 0x000000ff,
+            bV5AlphaMask: 0xff000000,
+            bV5CSType: LCS_sRGB.0 as u32,
+            ..Default::default()
+        };
+        let mut dib = unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const BITMAPV5HEADER).cast::<u8>(),
+                size_of::<BITMAPV5HEADER>(),
+            )
+        }
+        .to_vec();
+        let pixels = [0, 0, 255, 255, 255, 0, 0, 80];
+        dib.extend_from_slice(&pixels);
+        let frame = decode_dib(&dib)?;
+        assert_eq!((frame.width, frame.height), (1, 2));
+        assert_eq!(frame.pixels, pixels);
+        Ok(())
+    }
+}

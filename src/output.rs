@@ -1,0 +1,587 @@
+use crate::{
+    annotation::{Mark, MarkResources, draw_marks},
+    capture::Frame,
+    toolbar::rect_f,
+};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{self, Write},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, HWND, POINT, RECT},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Imaging::*,
+        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Controls::Dialogs::*,
+    },
+    core::{Error, PCWSTR, PWSTR, Result, w},
+};
+
+pub fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits
+}
+
+pub fn from_image(image: image::DynamicImage) -> Result<Frame> {
+    let width = image.width();
+    let height = image.height();
+    if u64::from(width) * u64::from(height) * 4 > 256 * 1024 * 1024 || width == 0 || height == 0 {
+        return Err(Error::new(E_FAIL, "图片尺寸过大或无效"));
+    }
+    let mut pixels = image.into_rgba8().into_raw();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Frame {
+        bounds: RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        },
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Frame> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(image_limits());
+    reader
+        .decode()
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))
+        .and_then(from_image)
+}
+
+pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
+    let mut name = [0u16; 32768];
+    let filter: Vec<u16> = "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrTitle: w!("打开图片"),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetOpenFileNameW(&mut dialog).as_bool() {
+            let code = CommDlgExtendedError();
+            if code.0 == 0 {
+                return Ok(None);
+            }
+            return Err(Error::new(E_FAIL, format!("打开对话框错误 0x{:X}", code.0)));
+        }
+    }
+    let length = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    let path = PathBuf::from(OsString::from_wide(&name[..length]));
+    let mut reader = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    reader.limits(image_limits());
+    let decoded = reader
+        .decode()
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    from_image(decoded).map(Some)
+}
+
+pub fn draw_bitmap(
+    target: &ID2D1RenderTarget,
+    bitmap: &ID2D1Bitmap,
+    destination: RECT,
+    source: RECT,
+) {
+    unsafe {
+        target.DrawBitmap(
+            bitmap,
+            Some(&rect_f(destination)),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&rect_f(source)),
+        );
+    }
+}
+
+pub fn load_bitmap(target: &ID2D1RenderTarget, frame: &Frame) -> Result<ID2D1Bitmap> {
+    let size = D2D_SIZE_U {
+        width: frame.width,
+        height: frame.height,
+    };
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        target.CreateBitmap(
+            size,
+            Some(frame.pixels.as_ptr().cast()),
+            frame.width * 4,
+            &properties,
+        )
+    }
+}
+
+pub fn window_target(hwnd: HWND, width: u32, height: u32) -> Result<ID2D1HwndRenderTarget> {
+    unsafe {
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        factory.CreateHwndRenderTarget(
+            &D2D1_RENDER_TARGET_PROPERTIES {
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            },
+            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U { width, height },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            },
+        )
+    }
+}
+
+pub fn surface_target(width: u32, height: u32) -> Result<(IWICBitmap, ID2D1RenderTarget)> {
+    unsafe {
+        let image_factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let surface = image_factory.CreateBitmap(
+            width,
+            height,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let target = factory.CreateWicBitmapRenderTarget(
+            &surface,
+            &D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            },
+        )?;
+        Ok((surface, target))
+    }
+}
+
+#[cfg(any(test, feature = "legacy-tools"))]
+pub fn compose(frame: &Frame, region: RECT, marks: &[Mark]) -> Result<Frame> {
+    compose_on(frame, region, marks, false)
+}
+
+pub fn compose_on(frame: &Frame, region: RECT, marks: &[Mark], transparent: bool) -> Result<Frame> {
+    if region.left < 0
+        || region.top < 0
+        || region.right > frame.width as i32
+        || region.bottom > frame.height as i32
+        || region.left >= region.right
+        || region.top >= region.bottom
+    {
+        return Err(Error::new(E_FAIL, "截图选区无效"));
+    }
+    let width = (region.right - region.left) as u32;
+    let height = (region.bottom - region.top) as u32;
+    let destination = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    let bounds = RECT {
+        left: frame.bounds.left + region.left,
+        top: frame.bounds.top + region.top,
+        right: frame.bounds.left + region.right,
+        bottom: frame.bounds.top + region.bottom,
+    };
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    if marks.is_empty() {
+        let row_bytes = width as usize * 4;
+        for (row, destination) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+            let offset =
+                ((region.top as usize + row) * frame.width as usize + region.left as usize) * 4;
+            destination.copy_from_slice(&frame.pixels[offset..offset + row_bytes]);
+        }
+    } else {
+        unsafe {
+            let (surface, target) = surface_target(width, height)?;
+            let bitmap = (!transparent)
+                .then(|| load_bitmap(&target, frame))
+                .transpose()?;
+            let resources = MarkResources::new(&target)?;
+            target.BeginDraw();
+            if let Some(bitmap) = bitmap {
+                draw_bitmap(&target, &bitmap, destination, region);
+            } else {
+                target.Clear(Some(&D2D1_COLOR_F::default()));
+            }
+            draw_marks(
+                &target,
+                &resources,
+                frame,
+                region,
+                marks,
+                POINT {
+                    x: region.left,
+                    y: region.top,
+                },
+            );
+            target.EndDraw(None, None)?;
+            surface.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+        }
+        if transparent {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                let alpha = u32::from(pixel[3]);
+                for channel in &mut pixel[..3] {
+                    *channel = (u32::from(*channel) * 255 + alpha / 2)
+                        .checked_div(alpha)
+                        .unwrap_or(0)
+                        .min(255) as u8;
+                }
+            }
+        }
+    }
+    Ok(Frame {
+        bounds,
+        width,
+        height,
+        pixels,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    #[default]
+    // Old settings may still specify BMP. Read those as lossless PNG.
+    #[serde(alias = "bmp")]
+    Png,
+    Jpeg,
+}
+
+impl Format {
+    pub const ALL: [Self; 2] = [Self::Png, Self::Jpeg];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+        }
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Png => 1,
+            Self::Jpeg => 2,
+        }
+    }
+    fn from_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+}
+
+pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) -> Result<bool> {
+    let mut name = [0u16; 32768];
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let prefix: Vec<u16> = format!("Screenshot-{timestamp}").encode_utf16().collect();
+    name[..prefix.len()].copy_from_slice(&prefix);
+    let filter: Vec<u16> = "PNG 图片 (*.png)\0*.png\0JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0\0"
+        .encode_utf16()
+        .collect();
+    let initial: Vec<u16> = directory.encode_utf16().chain(Some(0)).collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrTitle: w!("保存截图"),
+        nFilterIndex: default.index(),
+        lpstrInitialDir: if directory.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(initial.as_ptr())
+        },
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetSaveFileNameW(&mut dialog).as_bool() {
+            let code = CommDlgExtendedError();
+            if code.0 == 0 {
+                return Ok(false);
+            }
+            return Err(Error::new(E_FAIL, format!("保存对话框错误 0x{:X}", code.0)));
+        }
+    }
+    let length = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    let mut path = PathBuf::from(OsString::from_wide(&name[..length]));
+    let explicit = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .and_then(Format::from_extension);
+    let output = explicit.unwrap_or_else(|| {
+        Format::ALL
+            .get(dialog.nFilterIndex.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or(default)
+    });
+    if explicit.is_none() {
+        path.set_extension(output.extension());
+        if path.exists() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+            };
+            if unsafe {
+                MessageBoxW(
+                    Some(owner),
+                    w!("此文件已存在。要替换它吗？"),
+                    w!("保存截图"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            } != IDYES
+            {
+                return Ok(false);
+            }
+        }
+    }
+    write_image(&path, &encode(frame, output)?)
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    Ok(true)
+}
+
+pub fn save_text(owner: HWND, text: &str) -> Result<bool> {
+    save_bytes(
+        owner,
+        text.as_bytes(),
+        w!("保存文字识别结果"),
+        "OCR-result.txt",
+        "文本文件 (*.txt)\0*.txt\0\0",
+        w!("txt"),
+    )
+}
+
+#[cfg(feature = "legacy-tools")]
+pub fn save_recording(owner: HWND, bytes: &[u8]) -> Result<bool> {
+    save_bytes(
+        owner,
+        bytes,
+        w!("保存录屏"),
+        "Recording.gif",
+        "GIF (*.gif)\0*.gif\0\0",
+        w!("gif"),
+    )
+}
+
+fn save_bytes(
+    owner: HWND,
+    bytes: &[u8],
+    title: PCWSTR,
+    suggestion: &str,
+    filter: &str,
+    extension: PCWSTR,
+) -> Result<bool> {
+    let mut name = [0u16; 32768];
+    let suggestion: Vec<u16> = suggestion.encode_utf16().collect();
+    name[..suggestion.len()].copy_from_slice(&suggestion);
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrTitle: title,
+        lpstrDefExt: extension,
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetSaveFileNameW(&mut dialog).as_bool() {
+            let error = CommDlgExtendedError();
+            if error.0 == 0 {
+                return Ok(false);
+            }
+            return Err(Error::new(
+                E_FAIL,
+                format!("保存对话框错误 0x{:X}", error.0),
+            ));
+        }
+    }
+    let count = name
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(name.len());
+    let path = PathBuf::from(OsString::from_wide(&name[..count]));
+    write_image(&path, bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    Ok(true)
+}
+
+pub(crate) fn write_image(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary =
+        path.with_file_name(format!(".st-screenshot-{}-{nonce}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub fn png_bytes(frame: &Frame) -> Result<Vec<u8>> {
+    encode(frame, Format::Png)
+}
+
+fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>> {
+    let mut pixels = frame.pixels.clone();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let mut encoded = Vec::new();
+    use image::ImageEncoder;
+    match format {
+        Format::Png => image::codecs::png::PngEncoder::new(&mut encoded).write_image(
+            &pixels,
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgba8,
+        ),
+        Format::Jpeg => {
+            let rgb: Vec<u8> = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| {
+                    let alpha = u16::from(pixel[3]);
+                    [pixel[0], pixel[1], pixel[2]].map(|channel| {
+                        ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+                    })
+                })
+                .collect();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92).encode(
+                &rgb,
+                frame.width,
+                frame.height,
+                image::ExtendedColorType::Rgb8,
+            )
+        }
+    }
+    .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::{Style, Tool};
+
+    #[test]
+    fn transparent_canvas_exports_straight_alpha_without_chrome() -> Result<()> {
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .ok()?;
+        }
+        let _apartment = crate::ComApartment;
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 80,
+        };
+        let frame = Frame {
+            bounds,
+            width: 100,
+            height: 80,
+            pixels: vec![0; 100 * 80 * 4],
+        };
+        let mut mark = Mark::styled(
+            Tool::Rectangle,
+            POINT { x: 10, y: 10 },
+            Style {
+                rgb: [255, 0, 0],
+                opacity: 128,
+                fill: true,
+                ..Style::default()
+            },
+        );
+        mark.extend(POINT { x: 70, y: 60 });
+        let result = compose_on(&frame, bounds, &[mark], true)?;
+        assert_eq!(&result.pixels[..4], &[0, 0, 0, 0]);
+        let center = (40 * 100 + 30) * 4;
+        assert_eq!(&result.pixels[center..center + 4], &[0, 0, 255, 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn supported_exports_decode_at_original_size() -> Result<()> {
+        assert_eq!(Format::ALL, [Format::Png, Format::Jpeg]);
+        assert_eq!(Format::from_extension("BMP"), None);
+        assert_eq!(Format::from_extension("jpeg"), Some(Format::Jpeg));
+        let frame = Frame {
+            width: 12,
+            height: 14,
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 12,
+                bottom: 14,
+            },
+            pixels: [32, 128, 255, 255].repeat(12 * 14),
+        };
+        for format in Format::ALL {
+            assert_eq!(Format::from_extension(format.extension()), Some(format));
+            assert_eq!(Format::ALL[format.index() as usize - 1], format);
+            let bytes = encode(&frame, format)?;
+            let decoded = image::load_from_memory(&bytes).expect("encoded format should decode");
+            assert_eq!((decoded.width(), decoded.height()), (12, 14));
+        }
+        Ok(())
+    }
+}

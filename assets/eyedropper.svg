@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <!-- The cursor hotspot is the centre of the small cross at (4, 28). -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 25l1-5 9-9 4 4-9 9z M1.5 28.5h6m-3 3v-6" stroke="#121820" stroke-width="3"/>
+    <path d="M7 25l1-5 9-9 4 4-9 9z" fill="#fff" stroke="#fff" stroke-width="1.4"/>
+    <path d="M9 23l1-2.5 5-5 1.5 1.5-5 5z" fill="#00c37a"/>
+    <path d="M13 10l3-3 2 2 5-5a3.55 3.55 0 0 1 5 5l-5 5 2 2-3 3z" fill="#16202a" stroke="#121820" stroke-width="3"/>
+    <path d="M13 10l3-3 2 2 5-5a3.55 3.55 0 0 1 5 5l-5 5 2 2-3 3z" stroke="#fff" stroke-width="1.6"/>
+    <path d="M1.5 28.5h6m-3 3v-6" stroke="#fff" stroke-width="1.3"/>
+  </g>
+</svg>

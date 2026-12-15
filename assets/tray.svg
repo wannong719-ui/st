@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" color="#171717">
+  <path d="M5 1H2.5Q1 1 1 2.5V5 M11 1H13.5Q15 1 15 2.5V5
+           M1 11V13.5Q1 15 2.5 15H5 M15 11V13.5Q15 15 13.5 15H11"
+        fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+  <path transform="translate(8 8) rotate(45)" fill="currentColor"
+        d="M-2.1-5H2.1A.9.9 0 0 1 2.1-3.2V-1.3Q3.7-.5 3.7 1
+           Q3.7 1.6 3.1 1.6H.9L.5 5.6Q0 6.7-.5 5.6L-.9 1.6H-3.1
+           Q-3.7 1.6-3.7 1Q-3.7-.5-2.1-1.3V-3.2A.9.9 0 0 1-2.1-5Z"/>
+</svg>

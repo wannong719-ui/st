@@ -1,0 +1,279 @@
+use crate::output::{self, Format};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, E_FAIL, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        System::Threading::CreateMutexW,
+        UI::Input::KeyboardAndMouse::*,
+    },
+    core::{Error, PCWSTR, Result, w},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Settings {
+    pub capture_hotkey: String,
+    pub pin_hotkey: String,
+    pub save_directory: String,
+    pub format: Format,
+    pub history_enabled: bool,
+    pub history_limit: usize,
+    pub history_days: u64,
+    pub history_max_mb: u64,
+    pub restore_pins: bool,
+    pub clipboard_history: bool,
+    pub extensions: crate::extensions::Preferences,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            capture_hotkey: "F1".to_owned(),
+            pin_hotkey: "F3".to_owned(),
+            save_directory: String::new(),
+            format: Format::Png,
+            history_enabled: true,
+            history_limit: 50,
+            history_days: 30,
+            history_max_mb: 256,
+            restore_pins: true,
+            clipboard_history: false,
+            extensions: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hotkey {
+    pub modifiers: HOT_KEY_MODIFIERS,
+    pub key: u32,
+}
+
+impl Settings {
+    fn validate(&self) -> Result<()> {
+        self.hotkeys()?;
+        if !(1..=500).contains(&self.history_limit)
+            || !(1..=3650).contains(&self.history_days)
+            || !(1..=16384).contains(&self.history_max_mb)
+        {
+            return Err(Error::new(E_FAIL, "截图历史保留数量、天数或容量无效"));
+        }
+        Ok(())
+    }
+    pub fn hotkeys(&self) -> Result<[Option<Hotkey>; 2]> {
+        let capture = parse_hotkey(&self.capture_hotkey)?;
+        let pin = parse_hotkey(&self.pin_hotkey)?;
+        if capture.is_some() && capture == pin {
+            return Err(Error::new(E_FAIL, "截图和贴图不能使用同一个快捷键"));
+        }
+        Ok([capture, pin])
+    }
+
+    pub fn load() -> Result<Self> {
+        Self::read_path(&settings_path()?)
+    }
+
+    fn read_path(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let settings: Self = toml::from_str(&text).map_err(win_error)?;
+                settings.validate()?;
+                Ok(settings)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(win_error(error)),
+        }
+    }
+
+    pub fn write(&self) -> Result<()> {
+        self.write_path(&settings_path()?)
+    }
+
+    fn write_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if !self.save_directory.is_empty() {
+            let directory = Path::new(&self.save_directory);
+            if !directory.is_absolute() || !directory.is_dir() {
+                return Err(Error::new(
+                    E_FAIL,
+                    "请输入存在的绝对目录，或留空使用系统默认位置",
+                ));
+            }
+        }
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory).map_err(win_error)?;
+        }
+        let contents = toml::to_string_pretty(self).map_err(win_error)?;
+        output::write_image(path, contents.as_bytes()).map_err(win_error)
+    }
+}
+
+fn settings_path() -> Result<PathBuf> {
+    let base =
+        std::env::var_os("APPDATA").ok_or_else(|| Error::new(E_FAIL, "找不到 APPDATA 配置目录"))?;
+    Ok(PathBuf::from(base).join("ST").join("settings.toml"))
+}
+
+fn win_error(error: impl std::fmt::Display) -> Error {
+    Error::new(E_FAIL, error.to_string())
+}
+
+fn parse_hotkey(text: &str) -> Result<Option<Hotkey>> {
+    let text = text.trim().to_ascii_uppercase();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || {
+        Error::new(
+            E_FAIL,
+            format!("无法识别快捷键 {text}，可使用 F1 或 Ctrl+Shift+A 这样的格式"),
+        )
+    };
+    let mut parts = text.split('+').map(str::trim);
+    let key = parts.next_back().ok_or_else(invalid)?;
+    let mut modifiers = MOD_NOREPEAT;
+    for part in parts {
+        let modifier = match part {
+            "CTRL" => MOD_CONTROL,
+            "SHIFT" => MOD_SHIFT,
+            "ALT" => MOD_ALT,
+            "WIN" => MOD_WIN,
+            _ => return Err(invalid()),
+        };
+        if modifiers.contains(modifier) {
+            return Err(invalid());
+        }
+        modifiers |= modifier;
+    }
+    let key = if let Some(number) = key
+        .strip_prefix('F')
+        .and_then(|number| number.parse::<u32>().ok())
+        .filter(|number| (1..=24).contains(number))
+    {
+        VK_F1.0 as u32 + number - 1
+    } else if key.len() == 1
+        && key.as_bytes()[0].is_ascii_alphanumeric()
+        && modifiers != MOD_NOREPEAT
+    {
+        u32::from(key.as_bytes()[0])
+    } else {
+        return Err(invalid());
+    };
+    Ok(Some(Hotkey { modifiers, key }))
+}
+
+pub struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    pub fn enter() -> Result<Option<Self>> {
+        Self::enter_named(w!("Local\\ST.Desktop.703eac2d-4fb0-4274-bd50-023f37f4b100"))
+    }
+
+    fn enter_named(name: PCWSTR) -> Result<Option<Self>> {
+        unsafe {
+            let mutex = CreateMutexW(None, false, name)?;
+            let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+            let instance = Self(mutex);
+            Ok((!already_running).then_some(instance))
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+mod window;
+pub use window::{Page, Request, WM_SETTINGS_REQUEST, Window};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_defaults_and_validates_hotkeys() -> Result<()> {
+        let settings: Settings =
+            toml::from_str("capture_hotkey = 'Ctrl+Shift+A'\nformat = 'jpeg'\n")
+                .map_err(win_error)?;
+        let [capture, pin] = settings.hotkeys()?;
+        assert_eq!(
+            capture.unwrap().modifiers,
+            MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT
+        );
+        assert_eq!(pin.unwrap().key, VK_F3.0 as u32);
+        assert_eq!(settings.format, Format::Jpeg);
+        assert!(parse_hotkey("Ctrl+ctrl+F2").is_err());
+        assert!(parse_hotkey("A").is_err());
+        assert_eq!(parse_hotkey(" ")?, None);
+        assert!(
+            Settings {
+                capture_hotkey: "f3".to_owned(),
+                ..Default::default()
+            }
+            .hotkeys()
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_bmp_defaults_to_png_and_preserves_other_settings() -> Result<()> {
+        let settings: Settings =
+            toml::from_str("format = 'bmp'\ncapture_hotkey = 'Alt+F8'\nhistory_limit = 75\n")
+                .map_err(win_error)?;
+        settings.validate()?;
+        assert_eq!(settings.format, Format::Png);
+        assert_eq!(settings.capture_hotkey, "Alt+F8");
+        assert_eq!(settings.history_limit, 75);
+        let saved = toml::to_string(&settings).map_err(win_error)?;
+        assert!(saved.contains("format = \"png\""));
+        Ok(())
+    }
+
+    #[test]
+    fn saves_and_reloads_outputs_and_hotkeys() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "st-settings-test-{}-{nonce}.toml",
+            std::process::id()
+        ));
+        let settings = Settings {
+            capture_hotkey: "Alt+F8".to_owned(),
+            pin_hotkey: String::new(),
+            format: Format::Jpeg,
+            ..Settings::default()
+        };
+        settings.write_path(&path)?;
+        let loaded = Settings::read_path(&path);
+        let _ = fs::remove_file(path);
+        let loaded = loaded?;
+        assert_eq!(loaded.hotkeys()?, settings.hotkeys()?);
+        assert_eq!(loaded.format, Format::Jpeg);
+        Ok(())
+    }
+
+    #[test]
+    fn second_instance_does_not_acquire_the_lease() -> Result<()> {
+        let name: Vec<u16> = format!("Local\\ST.Desktop.Test.{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let name = PCWSTR(name.as_ptr());
+        let lease = SingleInstance::enter_named(name)?.expect("first instance owns the lease");
+        assert!(SingleInstance::enter_named(name)?.is_none());
+        drop(lease);
+        assert!(SingleInstance::enter_named(name)?.is_some());
+        Ok(())
+    }
+}
