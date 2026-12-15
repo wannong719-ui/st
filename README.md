@@ -133,6 +133,8 @@ cargo build --release --locked
 .\target\release\st.exe
 ```
 
+本地构建使用 `Cargo.toml` 中的版本号。GitHub Actions 发布构建从 Git 标签读取版本号，例如 `v0.1.1` 会在「关于」页显示为 `0.1.1`。详见[主程序发布与补打说明](plugin-kit/README.md#主程序发布)。
+
 ST 使用单实例模式。测试新构建前，请从托盘退出已运行的版本。下面的命令包含会打开原生菜单并捕获桌面的测试，请在已登录的 Windows 桌面会话中串行运行。签名插件的端到端测试需要单独运行 [Test-Plugins.ps1](plugin-kit/Test-Plugins.ps1)，详见[插件测试说明](plugin-kit/README.md)。
 
 ```powershell

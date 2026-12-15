@@ -51,4 +51,17 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 
 ## 主程序发布
 
-`.github/workflows/release.yml` 支持手动构建 Windows 产物。推送与 `Cargo.toml` 版本一致的标签（如 `v0.1.0`）会触发检查，并创建含 `st.exe` 和 `SHA256SUMS.txt` 的 GitHub Release 草稿。检查草稿后手动发布。主程序校验和只用于检查文件一致性，此流程不包含 Windows Authenticode 代码签名。
+[Windows release](../.github/workflows/release.yml) 根据标签确定正式版本。推送 `v主版本.次版本.修订号` 格式的标签时，工作流从标签去掉前缀 `v`，仅在构建环境中更新主程序的 `Cargo.toml` 和 `Cargo.lock`。例如 `v0.1.1` 对应客户端版本 `0.1.1`。仓库文件和二维码插件版本保持原样。
+
+| 构建方式 | 使用的源码和版本 | 构建结果 |
+| --- | --- | --- |
+| 推送新的版本标签 | 该标签的源码与版本号 | 上传构建产物并创建 Release 草稿 |
+| 在 `main` 手动运行，留空 `release_tag` | `main` 的源码和 `Cargo.toml` 版本 | 只上传构建产物 |
+| 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 上传构建产物并为该标签创建 Release 草稿 |
+
+### 补打之前失败的标签
+
+1. 确认新版工作流已经推送到 `main`，目标标签已存在，且 GitHub 上没有这个标签对应的草稿或正式版本。
+2. 打开 [Actions → Windows release](https://github.com/wannong719-ui/st/actions/workflows/release.yml)，点击 **Run workflow**，分支选择 `main`。
+3. 在 `release_tag` 中输入完整标签（例如 `v0.1.1`），点击 **Run workflow**。原失败记录的 **Re-run jobs** 会继续使用旧工作流。
+4. 构建完成后，检查草稿的标签、`st.exe` 和 `SHA256SUMS.txt`，确认后手动发布。校验和用于核对文件一致性，当前流程不包含 Windows Authenticode 代码签名。

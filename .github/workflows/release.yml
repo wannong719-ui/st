@@ -3,6 +3,12 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '补打已有标签（如 v0.1.1）并创建发布草稿。留空按所选分支构建'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -10,19 +16,57 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Validate version on release tags
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Select release tag
+        id: release
         shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Expected tag v$version" }
+          $tag = $env:REQUESTED_TAG
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($tag -and $tag -cne $env:GITHUB_REF_NAME) { throw 'Select main to rebuild a different tag.' }
+            $tag = $env:GITHUB_REF_NAME
+          }
+          if (!$tag) { return }
+          if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw 'Expected a release tag such as v0.1.1.'
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        with:
+          # A manual rebuild uses the selected tag's source and this workflow's release steps.
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', steps.release.outputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        shell: pwsh
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Set ST version from release tag
+        if: steps.release.outputs.tag != ''
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:RELEASE_TAG.Substring(1)
+          # Cache the locked dependencies first, then let Cargo update the local package offline.
+          cargo +stable fetch --locked --target x86_64-pc-windows-msvc
+          $path = Join-Path $PWD 'Cargo.toml'
+          $manifest = [IO.File]::ReadAllText($path)
+          $field = [regex]'(?m)^version[ \t]*=[ \t]*"[^"]+"'
+          if ($field.Matches($manifest).Count -ne 1) { throw 'Expected one package version in Cargo.toml' }
+          [IO.File]::WriteAllText($path, $field.Replace($manifest, ('version = "{0}"' -f $version)))
+          cargo +stable fetch --offline --target x86_64-pc-windows-msvc
+          $metadata = cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $actual = ($metadata.packages | Where-Object name -eq 'st').version
+          if ($actual -cne $version) { throw "Expected ST $version, found $actual" }
+          Write-Host "Building ST $actual from $env:RELEASE_TAG"
       - name: Check Windows builds
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
           cargo +stable fmt --all -- --check
           cargo +stable clippy --release --locked --all-targets -- -D warnings
           cargo +stable test --release --locked
@@ -41,7 +85,7 @@ jobs:
 
   draft:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.release_tag != ''
     runs-on: windows-latest
     permissions:
       contents: write
@@ -52,6 +96,7 @@ jobs:
       - name: Create release draft
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
         shell: pwsh
         run: |
-          gh release create $env:GITHUB_REF_NAME st.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes
+          gh release create $env:RELEASE_TAG st.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes
