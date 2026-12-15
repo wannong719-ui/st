@@ -743,30 +743,77 @@ impl Canvas {
         }
     }
 
-    fn about(&mut self) {
+    fn about(&mut self, state: &State) {
         let t = self.theme;
-        self.card(88., 156.);
-        self.link(CHECK_APP, "检查更新", 553., 133., 100.);
-        self.link(RELEASES, "GitHub Releases", 665., 133., 129.);
-        self.text("ST", 2, 234., 131., 400., t.text);
+        self.card(84., 206.);
+        self.text("ST", 2, 234., 117., 48., t.text);
         self.text(
             concat!("版本  ", env!("CARGO_PKG_VERSION")),
             0,
-            235.,
-            166.,
-            460.,
+            277.,
+            119.,
+            310.,
             t.muted,
         );
         self.text(
             "Windows 桌面截图、标注与贴图工具",
             6,
             235.,
-            207.,
+            150.,
             530.,
             t.text,
         );
-        self.text("本地数据", 6, 209., 288., 400., t.muted);
-        self.card(312., 190.);
+        self.link(RELEASES, "GitHub Releases", 660., 121., 133.);
+        self.text("GitHub 仓库", 0, 235., 191., 97., t.muted);
+        self.text(updates::REPOSITORY, 0, 334., 191., 460., t.accent);
+        self.button(REPOSITORY, updates::REPOSITORY, 329., 175., 254., 32.);
+        self.line(219.);
+
+        let status = state.update.borrow();
+        let checking = state.update_pending.borrow().is_some();
+        let action = if checking { None } else { status.action() };
+        let (message, color) = if checking {
+            ("正在检查更新…".to_string(), t.muted)
+        } else {
+            let color = match &*status {
+                updates::Status::Current => t.tone(0x168865, 0x64d8b9),
+                updates::Status::Available { .. } => t.accent,
+                updates::Status::Failed(_) => t.tone(0x995500, 0xf6c576),
+                _ => t.muted,
+            };
+            (status.message(), color)
+        };
+        self.text(
+            &message,
+            0,
+            235.,
+            254.,
+            if action.is_some() { 330. } else { 444. },
+            color,
+        );
+        if checking {
+            self.fill(688., 239., 105., 30., 7., t.hover);
+            self.text("检查中…", 4, 688., 254., 105., t.muted);
+        } else if let Some((label, _)) = action {
+            self.link(CHECK_APP, "重新检查", 582., 254., 96.);
+            self.fill(688., 239., 105., 30., 7., PRIMARY);
+            self.text(label, 4, 688., 254., 105., WHITE);
+            self.button(DOWNLOAD_APP, label, 688., 239., 105., 30.);
+        } else {
+            self.link(
+                CHECK_APP,
+                if matches!(*status, updates::Status::Failed(_)) {
+                    "重试"
+                } else {
+                    "检查更新"
+                },
+                688.,
+                254.,
+                105.,
+            );
+        }
+        self.text("本地数据", 6, 209., 327., 400., t.muted);
+        self.card(352., 190.);
         for (i, (name, path)) in [
             ("配置文件", crate::settings::settings_path()),
             ("截图历史", crate::history::History::directory()),
@@ -776,7 +823,7 @@ impl Canvas {
         .into_iter()
         .enumerate()
         {
-            let y = 338. + 46. * i as f32;
+            let y = 378. + 46. * i as f32;
             if i != 0 {
                 self.line(y - 23.);
             }
@@ -851,7 +898,7 @@ impl Canvas {
             Page::Keys => self.keys(&s, state.recording.get()),
             Page::History => self.history(&s, state.usage.get()),
             Page::Extensions => self.extensions(state, rows, empty),
-            Page::About => self.about(),
+            Page::About => self.about(state),
         }
     }
 

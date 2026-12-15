@@ -9,6 +9,7 @@ mod extensions;
 mod history;
 mod icon;
 mod magnifier;
+mod network;
 mod ocr;
 mod output;
 mod overlay;
@@ -26,6 +27,7 @@ mod toolbar;
 #[cfg(feature = "legacy-tools")]
 mod translation;
 mod tray;
+mod updates;
 
 use capture::Frame;
 use overlay::{
@@ -1577,17 +1579,6 @@ impl App {
                     self.configure_overlay(overlay)
                 }
             }
-            Ok(plugins::Outcome::AppVersion(text)) => {
-                let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-                unsafe {
-                    MessageBoxW(
-                        Some(owner),
-                        PCWSTR(text.as_ptr()),
-                        w!("检查 ST 更新"),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
-            }
             Ok(plugins::Outcome::Text(name, text)) => {
                 if text.trim().is_empty() {
                     self.notify("插件未识别到内容")
@@ -1659,7 +1650,6 @@ impl App {
                 let status = match &cmd {
                     plugins::Command::Refresh => "正在从 GitHub 获取插件目录…",
                     plugins::Command::Download(_) => "正在下载并校验插件…",
-                    plugins::Command::CheckApp => "正在检查主程序版本…",
                     _ => "正在处理插件…",
                 };
                 self.plugin_task(status, move |m| m.execute(cmd));

@@ -7,11 +7,12 @@ use crate::{
     pin::Surface,
     popup::Theme,
     settings::{Appearance, Settings},
-    startup,
+    startup, updates,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    sync::mpsc::{Receiver, channel},
 };
 use windows::{
     Win32::{
@@ -34,6 +35,7 @@ use windows::{
 mod paint;
 
 pub const WM_SETTINGS_REQUEST: u32 = WM_APP + 8;
+const WM_UPDATE_READY: u32 = WM_APP + 25;
 const CLASS: PCWSTR = w!("StSettings");
 const NAV: usize = 100;
 const DIRECTORY: usize = 110;
@@ -66,6 +68,8 @@ const PREVIOUS: usize = 53;
 const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
 const RELEASES: usize = 56;
+const REPOSITORY: usize = 57;
+const DOWNLOAD_APP: usize = 58;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
 const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
@@ -273,6 +277,8 @@ struct State {
     plugin_page: Cell<usize>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
+    update: RefCell<updates::Status>,
+    update_pending: RefCell<Option<Receiver<updates::Status>>>,
     requests: RefCell<VecDeque<Request>>,
     canvas: RefCell<Option<paint::Canvas>>,
     surface: RefCell<Option<Surface>>,
@@ -371,6 +377,8 @@ impl Window {
                 plugin_page: Cell::new(0),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
+                update: RefCell::default(),
+                update_pending: RefCell::default(),
                 requests: RefCell::default(),
                 canvas: RefCell::default(),
                 surface: RefCell::default(),
@@ -417,7 +425,16 @@ impl Window {
                 ids.push(TOGGLE + item.id);
             }
             ids.extend([
-                RESET, DEFAULTS, IMPORT, REFRESH, PREVIOUS, NEXT, CHECK_APP, RELEASES,
+                RESET,
+                DEFAULTS,
+                IMPORT,
+                REFRESH,
+                PREVIOUS,
+                NEXT,
+                REPOSITORY,
+                RELEASES,
+                CHECK_APP,
+                DOWNLOAD_APP,
             ]);
             ids.extend(PLUGIN..PLUGIN + 3 * PER_PAGE);
             for id in ids {
@@ -816,6 +833,80 @@ impl State {
         Ok(false)
     }
 
+    fn check_update(&self) -> Result<()> {
+        if self.update_pending.borrow().is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = channel();
+        let window = self.hwnd.0 as usize;
+        let worker = std::thread::Builder::new()
+            .name("st-update-check".into())
+            .spawn(move || {
+                let result = updates::check();
+                if tx.send(result).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(window as _)),
+                            WM_UPDATE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if worker.is_ok() {
+            self.update_pending.replace(Some(rx));
+        } else {
+            self.update
+                .replace(updates::Status::Failed("无法开始检查，请稍后重试"));
+        }
+        self.refresh()
+    }
+
+    fn update_ready(&self) -> Result<()> {
+        let Some(Ok(status)) = self
+            .update_pending
+            .borrow()
+            .as_ref()
+            .map(Receiver::try_recv)
+        else {
+            return Ok(());
+        };
+        self.update_pending.take();
+        self.update.replace(status);
+        if self.page.get() == Page::About {
+            self.refresh()?
+        }
+        Ok(())
+    }
+
+    fn open_web_page(&self, url: &str) {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        let wide: Vec<_> = url.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let opened = ShellExecuteW(
+                Some(self.hwnd),
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if opened.0 as isize <= 32 {
+                let text: Vec<_> = format!("无法打开默认浏览器，请手动访问以下地址。\n\n{url}")
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                MessageBoxW(
+                    Some(self.hwnd),
+                    PCWSTR(text.as_ptr()),
+                    w!("打开链接"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+        }
+    }
+
     fn command(&self, id: usize, notification: u32) -> Result<()> {
         if EDITS.contains(&id) {
             if id == SEARCH && notification == EN_CHANGE {
@@ -888,23 +979,21 @@ impl State {
                 Request::Plugin(Command::Import(path))
             }
             REFRESH => Request::Plugin(Command::Refresh),
-            CHECK_APP => Request::Plugin(Command::CheckApp),
-            RELEASES => {
-                use windows::Win32::UI::Shell::ShellExecuteW;
-                unsafe {
-                    if ShellExecuteW(
-                        Some(self.hwnd),
-                        w!("open"),
-                        w!("https://github.com/wannong719-ui/st/releases"),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    )
-                    .0 as isize
-                        <= 32
-                    {
-                        return Err(Error::new(E_FAIL, "无法打开 GitHub Releases"));
-                    }
+            CHECK_APP => return self.check_update(),
+            RELEASES | REPOSITORY => {
+                self.open_web_page(if id == RELEASES {
+                    updates::RELEASES
+                } else {
+                    updates::REPOSITORY
+                });
+                return Ok(());
+            }
+            DOWNLOAD_APP => {
+                let action = self.update.borrow().action();
+                if self.update_pending.borrow().is_none()
+                    && let Some((_, url)) = action
+                {
+                    self.open_web_page(&url);
                 }
                 return Ok(());
             }
@@ -1121,6 +1210,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 state.refresh()
             }
             WM_COMMAND => state.command(wp.0 & 0xffff, (wp.0 >> 16) as u32),
+            WM_UPDATE_READY => state.update_ready(),
             WM_CLOSE => state.close(),
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
@@ -1355,8 +1445,87 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(control_text(control(REPOSITORY)), updates::REPOSITORY);
+            assert!(visible(REPOSITORY) && visible(RELEASES) && visible(CHECK_APP));
+            assert!(!visible(DOWNLOAD_APP));
+            let preview = |name: &str| {
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir)
+                            .join(format!("about-{name}.png"))
+                            .into_os_string(),
+                    );
+                }
+            };
+            // Exercise the same completion message as the network worker without requiring GitHub.
+            for (name, status, action) in [
+                ("unpublished", updates::Status::Unpublished, None),
+                (
+                    "available",
+                    updates::Status::Available {
+                        tag: "v0.2.0".into(),
+                        has_exe: true,
+                    },
+                    Some("下载新版"),
+                ),
+                (
+                    "no-asset",
+                    updates::Status::Available {
+                        tag: "v0.2.0".into(),
+                        has_exe: false,
+                    },
+                    Some("查看版本"),
+                ),
+                (
+                    "failed",
+                    updates::Status::Failed("无法连接更新服务器，请检查网络后重试"),
+                    None,
+                ),
+            ] {
+                let (tx, rx) = channel();
+                panel.0.update_pending.replace(Some(rx));
+                panel.0.refresh()?;
+                assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
+                tx.send(status).unwrap();
+                SendMessageW(hwnd, WM_UPDATE_READY, None, None);
+                assert!(visible(CHECK_APP));
+                assert_eq!(visible(DOWNLOAD_APP), action.is_some());
+                if let Some(label) = action {
+                    assert_eq!(control_text(control(DOWNLOAD_APP)), label)
+                }
+                preview(name);
+            }
+            assert_eq!(control_text(control(CHECK_APP)), "重试");
+            if std::env::var_os("ST_TEST_GITHUB").is_some() {
+                click(CHECK_APP);
+                let start = std::time::Instant::now();
+                while panel.0.update_pending.borrow().is_some() {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(45));
+                    let mut msg = MSG::default();
+                    if PeekMessageW(
+                        &mut msg,
+                        Some(hwnd),
+                        WM_UPDATE_READY,
+                        WM_UPDATE_READY,
+                        PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        DispatchMessageW(&msg);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                println!("GitHub check: {}", panel.0.update.borrow().message());
+                assert!(!matches!(
+                    *panel.0.update.borrow(),
+                    updates::Status::Failed(_) | updates::Status::Idle
+                ));
+                preview("live");
+            }
             click(NAV);
-            assert!(visible(DIRECTORY) && !visible(SEARCH));
+            assert!(visible(DIRECTORY) && !visible(SEARCH) && !visible(REPOSITORY));
             click(RESTART_ADMIN);
             assert_eq!(panel.next_request(), Some(Request::RestartAdmin));
             click(ALWAYS_ADMIN);

@@ -1,11 +1,10 @@
-use super::error;
 use std::{
     ffi::c_void,
     ptr,
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::Networking::WinHttp::*,
+    Win32::{Foundation::E_FAIL, Networking::WinHttp::*},
     core::{Error, PCWSTR, Result, w},
 };
 
@@ -27,15 +26,19 @@ impl Drop for Handle {
     }
 }
 
-// WinHTTP follows GitHub's HTTPS release-asset redirects. No credentials or screenshot data.
-pub fn get(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
-    let checking_app = host == "api.github.com";
+pub enum Response {
+    Body(Vec<u8>),
+    Status(u32),
+}
+
+// A GitHub status has different meanings for release checks and package downloads.
+pub fn get(host: &str, path: &str, limit: usize) -> Result<Response> {
     let host: Vec<_> = host.encode_utf16().chain(Some(0)).collect();
     let path: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
     let start = Instant::now();
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("ST/1.0"),
+            w!("ST"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -63,15 +66,8 @@ pub fn get(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
             &mut 4u32,
             &mut 0u32,
         )?;
-        match status {
-            200 => {}
-            404 if checking_app => return Err(error("ST 尚未在 GitHub 发布正式版本（HTTP 404）")),
-            404 => {
-                return Err(error(
-                    "GitHub 尚未发布该文件（HTTP 404），可以离线导入已签名的插件",
-                ));
-            }
-            _ => return Err(error(format!("GitHub 返回 HTTP {status}"))),
+        if status != 200 {
+            return Ok(Response::Status(status));
         }
         let mut output = Vec::new();
         let mut chunk = [0u8; 32768];
@@ -79,13 +75,13 @@ pub fn get(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
             let mut n = 0;
             WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut n)?;
             if n == 0 {
-                return Ok(output);
+                return Ok(Response::Body(output));
             }
             if output.len() + n as usize > limit {
-                return Err(error("下载文件过大"));
+                return Err(Error::new(E_FAIL, "下载文件过大"));
             }
             if start.elapsed() > Duration::from_secs(120) {
-                return Err(error("下载超时"));
+                return Err(Error::new(E_FAIL, "下载超时"));
             }
             output.extend_from_slice(&chunk[..n as usize]);
         }

@@ -1,10 +1,9 @@
-mod network;
 mod package;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
-use crate::{capture::Frame, extensions::Tool, output, settings::Settings};
+use crate::{capture::Frame, extensions::Tool, network, output, settings::Settings};
 use semver::Version;
 use serde::Deserialize;
 use std::{
@@ -105,12 +104,10 @@ pub enum Command {
     Download(String),
     Remove(String),
     Rollback(String),
-    CheckApp,
 }
 pub enum Outcome {
     Updated(Manager, String),
     Text(String, String),
-    AppVersion(String),
 }
 
 #[derive(Clone)]
@@ -249,30 +246,20 @@ impl Manager {
     }
 
     pub fn execute(self, cmd: Command) -> Result<Outcome> {
-        if cmd == Command::CheckApp {
-            #[derive(Deserialize)]
-            struct Latest {
-                tag_name: String,
-            }
-            let body = network::get(
-                "api.github.com",
-                "/repos/wannong719-ui/st/releases/latest",
-                1024 * 1024,
-            )?;
-            let latest: Latest = serde_json::from_slice(&body).map_err(error)?;
-            let version = Version::parse(latest.tag_name.trim_start_matches('v')).map_err(error)?;
-            return Ok(Outcome::AppVersion(
-                if version > Version::parse(env!("CARGO_PKG_VERSION")).unwrap() {
-                    format!("发现新版本 v{version}，可在 GitHub Releases 下载。")
-                } else {
-                    format!("当前已是最新版本（v{}）。", env!("CARGO_PKG_VERSION"))
-                },
-            ));
-        }
         require_normal_user()?;
         let dir = Self::directory()?;
         fs::create_dir_all(&dir)?;
-        self.apply(&dir, cmd, network::get)
+        self.apply(&dir, cmd, |host, path, limit| {
+            match network::get(host, path, limit)? {
+                network::Response::Body(body) => Ok(body),
+                network::Response::Status(404) => {
+                    Err(error("GitHub 尚未发布该文件，可以离线导入已签名的插件"))
+                }
+                network::Response::Status(status) => {
+                    Err(error(format!("GitHub 返回 HTTP {status}")))
+                }
+            }
+        })
     }
 
     fn apply(
@@ -282,7 +269,6 @@ impl Manager {
         get: impl Fn(&str, &str, usize) -> Result<Vec<u8>>,
     ) -> Result<Outcome> {
         let status = match cmd {
-            Command::CheckApp => unreachable!(),
             Command::Refresh => {
                 let fetch = |name: &str, limit| {
                     get(
