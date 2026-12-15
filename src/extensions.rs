@@ -1,6 +1,7 @@
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 pub(crate) struct Entry {
+    pub(crate) plugin: Option<crate::plugins::Row>,
     pub(crate) id: usize,
     pub(crate) label: &'static str,
     pub(crate) description: &'static str,
@@ -97,6 +98,7 @@ pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
     let row = |id, label, description, shortcut, active, pinned: Option<bool>| {
         let installed = installed(id);
         Entry {
+            plugin: None,
             id,
             label,
             description,
@@ -176,6 +178,26 @@ pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
     items
 }
 
+pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Row>) {
+    if rows.iter().any(|r| r.id == "st.qrcode") {
+        entries.retain(|e| e.id != 6)
+    }
+    for row in rows {
+        let e = Entry {
+            id: 7,
+            label: "",
+            description: "",
+            shortcut: "",
+            active: row.installed && row.tool.enabled,
+            pinned: row.tool.pinned,
+            pinnable: true,
+            installed: row.installed,
+            plugin: Some(row),
+        };
+        entries.push(e);
+    }
+}
+
 pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
     if (filter == 1 && !entry.active)
         || (filter == 2 && (!entry.installed || entry.active))
@@ -193,6 +215,11 @@ pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
         "qr",
     ];
     let keyword = query.trim().to_ascii_lowercase().replace(' ', "");
+    if let Some(p) = &entry.plugin {
+        return [&p.name, &p.description, &p.id]
+            .iter()
+            .any(|s| s.to_ascii_lowercase().replace(' ', "").contains(&keyword));
+    }
     [
         entry.label,
         entry.description,

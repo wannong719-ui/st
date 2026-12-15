@@ -50,6 +50,8 @@ pub struct Settings {
     pub run_as_admin: bool,
     pub clipboard_history: bool,
     pub extensions: crate::extensions::Preferences,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugins: std::collections::BTreeMap<String, crate::extensions::Tool>,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             run_as_admin: false,
             clipboard_history: false,
             extensions: Default::default(),
+            plugins: Default::default(),
         }
     }
 }
@@ -283,6 +286,23 @@ mod tests {
         let saved = toml::to_string(&settings).map_err(win_error)?;
         assert!(saved.contains("format = \"png\""));
         Ok(())
+    }
+
+    #[test]
+    fn readme_settings_preserve_windows_paths_and_dotted_plugin_ids() {
+        let example = include_str!("../README.md")
+            .split_once("```toml")
+            .expect("README settings example")
+            .1
+            .split_once("```")
+            .expect("closed TOML block")
+            .0;
+        let settings: Settings = toml::from_str(example).unwrap();
+        assert_eq!(settings.save_directory, r"D:\图片\截图");
+        let tool = settings.plugins["st.qrcode"];
+        assert!(tool.enabled && !tool.pinned);
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
     }
 
     #[test]

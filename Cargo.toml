@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [features]
 # Previous in-process tools, for regression testing only.
-legacy-tools = ["dep:rqrr", "dep:serde_json", "image/gif", "windows/Win32_Networking_WinHttp"]
+legacy-tools = ["dep:rqrr", "image/gif"]
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
@@ -14,7 +14,10 @@ winresource = { version = "0.1.34", default-features = false }
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
+semver = { version = "1", features = ["serde"] }
+tempfile = "3"
+zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 toml = "1"
 rqrr = { version = "0.11", optional = true }
 windows-numerics = "0.3.1"
@@ -25,6 +28,7 @@ windows = { version = "0.62.2", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",

@@ -1,0 +1,5 @@
+/qrcode/target/
+/out/
+*.dpapi
+*.pfx
+*.pem

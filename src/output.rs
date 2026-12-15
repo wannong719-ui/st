@@ -66,17 +66,42 @@ pub fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Frame> {
 }
 
 pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
+    let Some(path) = open_path(
+        owner,
+        w!("打开图片"),
+        "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0",
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut reader = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    reader.limits(image_limits());
+    let decoded = reader
+        .decode()
+        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    from_image(decoded).map(Some)
+}
+
+pub fn open_plugin(owner: HWND) -> Result<Option<PathBuf>> {
+    open_path(
+        owner,
+        w!("导入官方签名插件"),
+        "ST 插件 (*.stplugin)\0*.stplugin\0\0",
+    )
+}
+
+fn open_path(owner: HWND, title: PCWSTR, filter: &str) -> Result<Option<PathBuf>> {
     let mut name = [0u16; 32768];
-    let filter: Vec<u16> = "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(name.as_mut_ptr()),
         nMaxFile: name.len() as u32,
-        lpstrTitle: w!("打开图片"),
+        lpstrTitle: title,
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -93,15 +118,7 @@ pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
-    let path = PathBuf::from(OsString::from_wide(&name[..length]));
-    let mut reader = image::ImageReader::open(path)
-        .and_then(|reader| reader.with_guessed_format())
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    reader.limits(image_limits());
-    let decoded = reader
-        .decode()
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    from_image(decoded).map(Some)
+    Ok(Some(PathBuf::from(OsString::from_wide(&name[..length]))))
 }
 
 pub fn draw_bitmap(

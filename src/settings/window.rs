@@ -60,6 +60,14 @@ const TAB: usize = 20;
 const TOGGLE: usize = 30;
 const PIN: usize = 40;
 const RESET: usize = 50;
+const IMPORT: usize = 51;
+const REFRESH: usize = 52;
+const PREVIOUS: usize = 53;
+const NEXT: usize = 54;
+const CHECK_APP: usize = 55;
+const RELEASES: usize = 56;
+const PLUGIN: usize = 200;
+const PER_PAGE: usize = 7;
 const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
 const WIDTH: i32 = 848;
 const HEIGHT: i32 = 600;
@@ -84,6 +92,9 @@ const PAGES: [Page; 5] = [
 pub enum Request {
     Close,
     ClearHistory,
+    Plugin(crate::plugins::Command),
+    PluginImage(String),
+    PluginToggle(String, bool),
     Toggle(usize),
     Pin(usize),
     Directory(String),
@@ -107,6 +118,15 @@ impl Request {
             Self::Hotkey(..) | Self::Toggle(4 | 3) | Self::Defaults
         );
         match self {
+            Self::PluginToggle(id, pin) => {
+                let tool = settings.plugins.entry(id).or_default();
+                if pin {
+                    tool.pinned = !tool.pinned;
+                } else {
+                    tool.enabled = !tool.enabled;
+                }
+            }
+            Self::Plugin(_) | Self::PluginImage(_) => unreachable!(),
             Self::Toggle(id) => {
                 extensions::change(settings, id, false);
             }
@@ -126,7 +146,13 @@ impl Request {
                     settings.pin_hotkey = key
                 }
             }
-            Self::Defaults => *settings = Settings::default(),
+            Self::Defaults => {
+                // Reset built-in tools without re-enabling external programs.
+                *settings = Settings {
+                    plugins: std::mem::take(&mut settings.plugins),
+                    ..Settings::default()
+                };
+            }
             Self::Limit(id, text) => {
                 let value = text.parse::<u64>().unwrap_or(0);
                 match id {
@@ -244,6 +270,9 @@ struct State {
     items: RefCell<Vec<Entry>>,
 
     filter: Cell<i32>,
+    plugin_page: Cell<usize>,
+    plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
+    plugin_status: RefCell<String>,
     requests: RefCell<VecDeque<Request>>,
     canvas: RefCell<Option<paint::Canvas>>,
     surface: RefCell<Option<Surface>>,
@@ -339,6 +368,9 @@ impl Window {
                 items: RefCell::default(),
 
                 filter: Cell::new(0),
+                plugin_page: Cell::new(0),
+                plugin_rows: RefCell::default(),
+                plugin_status: RefCell::default(),
                 requests: RefCell::default(),
                 canvas: RefCell::default(),
                 surface: RefCell::default(),
@@ -384,7 +416,10 @@ impl Window {
                 }
                 ids.push(TOGGLE + item.id);
             }
-            ids.extend([RESET, DEFAULTS]);
+            ids.extend([
+                RESET, DEFAULTS, IMPORT, REFRESH, PREVIOUS, NEXT, CHECK_APP, RELEASES,
+            ]);
+            ids.extend(PLUGIN..PLUGIN + 3 * PER_PAGE);
             for id in ids {
                 let hwnd = if EDITS.contains(&id) {
                     let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
@@ -458,7 +493,18 @@ impl Window {
         Ok(())
     }
 
-    pub fn sync(&self, s: &Settings, usage: Option<(usize, u64)>) -> Result<()> {
+    #[cfg(test)]
+    fn sync(&self, s: &Settings, usage: Option<(usize, u64)>) -> Result<()> {
+        self.sync_with_plugins(s, usage, vec![], "")
+    }
+
+    pub fn sync_with_plugins(
+        &self,
+        s: &Settings,
+        usage: Option<(usize, u64)>,
+        plugins: Vec<crate::plugins::Row>,
+        status: &str,
+    ) -> Result<()> {
         let theme = Theme::new(s.appearance.light());
         if self.0.theme.replace(theme) != theme {
             use windows::Win32::Graphics::Dwm::*;
@@ -475,9 +521,10 @@ impl Window {
         self.0.startup.set(startup::status().ok());
         self.0.usage.set(usage);
         self.0.settings.replace(s.clone());
-        self.0
-            .items
-            .replace(entries(s.extensions, s.clipboard_history));
+        let mut items = entries(s.extensions, s.clipboard_history);
+        extensions::add_plugins(&mut items, plugins);
+        self.0.items.replace(items);
+        self.0.plugin_status.replace(status.to_string());
         for (id, text) in [
             (DIRECTORY, s.save_directory.clone()),
             (LIMIT, s.history_limit.to_string()),
@@ -772,6 +819,7 @@ impl State {
     fn command(&self, id: usize, notification: u32) -> Result<()> {
         if EDITS.contains(&id) {
             if id == SEARCH && notification == EN_CHANGE {
+                self.plugin_page.set(0);
                 return self.refresh();
             }
             if id != SEARCH && notification == EN_KILLFOCUS {
@@ -793,6 +841,7 @@ impl State {
             return self.refresh();
         }
         if (TAB..TAB + TABS.len()).contains(&id) {
+            self.plugin_page.set(0);
             self.filter.set((id - TAB) as i32);
             return self.refresh();
         }
@@ -817,8 +866,97 @@ impl State {
             };
             return self.send(Request::Hotkey(i, value));
         }
+        use crate::plugins::Command;
         let request = match id {
             2 => return self.close(),
+            PREVIOUS | NEXT => {
+                let page = self.plugin_page.get();
+                self.plugin_page.set(if id == NEXT {
+                    page + 1
+                } else {
+                    page.saturating_sub(1)
+                });
+                return self.refresh();
+            }
+            IMPORT | REFRESH if self.elevated => {
+                return Err(Error::new(E_FAIL, "请以普通权限启动 ST 后管理插件"));
+            }
+            IMPORT => {
+                let Some(path) = crate::output::open_plugin(self.hwnd)? else {
+                    return Ok(());
+                };
+                Request::Plugin(Command::Import(path))
+            }
+            REFRESH => Request::Plugin(Command::Refresh),
+            CHECK_APP => Request::Plugin(Command::CheckApp),
+            RELEASES => {
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                unsafe {
+                    if ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        w!("https://github.com/wannong719-ui/st/releases"),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                    .0 as isize
+                        <= 32
+                    {
+                        return Err(Error::new(E_FAIL, "无法打开 GitHub Releases"));
+                    }
+                }
+                return Ok(());
+            }
+            n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
+                let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
+                    return Ok(());
+                };
+                match (n - PLUGIN) % 3 {
+                    0 if !p.installed => Request::Plugin(Command::Download(p.id)),
+                    0 => {
+                        let choice = crate::toolbar::popup_menu(self.hwnd, |menu| unsafe {
+                            if p.tool.enabled {
+                                AppendMenuW(menu, MF_STRING, 1, w!("从图片运行…"))?
+                            }
+                            if p.update {
+                                AppendMenuW(menu, MF_STRING, 2, w!("下载更新"))?
+                            }
+                            if p.rollback {
+                                AppendMenuW(menu, MF_STRING, 3, w!("切换到备份版本"))?
+                            }
+                            AppendMenuW(menu, MF_STRING, 4, w!("卸载…"))
+                        })?;
+                        match choice {
+                            1 => Request::PluginImage(p.id),
+                            2 => Request::Plugin(Command::Download(p.id)),
+                            3 => Request::Plugin(Command::Rollback(p.id)),
+                            4 => {
+                                let text: Vec<u16> = format!("卸载「{}」并删除备份版本？", p.name)
+                                    .encode_utf16()
+                                    .chain(Some(0))
+                                    .collect();
+                                if unsafe {
+                                    MessageBoxW(
+                                        Some(self.hwnd),
+                                        PCWSTR(text.as_ptr()),
+                                        w!("卸载插件"),
+                                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                                    )
+                                } != IDYES
+                                {
+                                    return Ok(());
+                                }
+                                Request::Plugin(Command::Remove(p.id))
+                            }
+                            _ => return Ok(()),
+                        }
+                    }
+                    1 if p.installed && p.tool.enabled => Request::PluginToggle(p.id, true),
+                    2 if p.installed => Request::PluginToggle(p.id, false),
+                    _ => return Ok(()),
+                }
+            }
             BROWSE => {
                 let Some(path) = folder(self.hwnd, &control_text(self.control(DIRECTORY)))? else {
                     return Ok(());
@@ -857,6 +995,7 @@ impl State {
                 }
             }
             RESET => {
+                self.plugin_page.set(0);
                 self.filter.set(0);
                 unsafe {
                     SetWindowTextW(self.control(SEARCH), w!(""))?;
@@ -1277,6 +1416,63 @@ mod tests {
             settings.history_enabled = true;
             panel.sync(&settings, None)?;
             assert!(visible(TOGGLE) && !visible(PIN));
+            click(REFRESH);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Plugin(crate::plugins::Command::Refresh))
+            );
+            let row = crate::plugins::Row {
+                id: "st.qrcode".into(),
+                name: "二维码识别".into(),
+                description: "在本机读取截图中的二维码".into(),
+                version: semver::Version::new(1, 0, 0),
+                installed: true,
+                update: false,
+                rollback: false,
+                tool: Default::default(),
+            };
+            SetWindowTextW(control(SEARCH), w!(""))?;
+            panel.sync_with_plugins(
+                &settings,
+                None,
+                vec![row.clone()],
+                "已安装 二维码识别 v1.0.0",
+            )?;
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    panel.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("plugins.png")
+                        .into_os_string(),
+                );
+            }
+            SetWindowTextW(control(SEARCH), w!("qr"))?;
+            click(PLUGIN + 1);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::PluginToggle(row.id.clone(), true))
+            );
+            click(PLUGIN + 2);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::PluginToggle(row.id.clone(), false))
+            );
+            panel.sync_with_plugins(
+                &settings,
+                None,
+                vec![crate::plugins::Row {
+                    installed: false,
+                    ..row
+                }],
+                "",
+            )?;
+            click(PLUGIN);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Plugin(crate::plugins::Command::Download(
+                    "st.qrcode".into()
+                )))
+            );
             click(NAV + 2);
             SetWindowTextW(control(DAYS), w!("90"))?;
             SendMessageW(control(DAYS), EM_SETMODIFY, Some(WPARAM(1)), None);

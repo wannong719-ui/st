@@ -31,6 +31,7 @@ pub enum Action {
     Clear,
     Style(Choice),
     Recognize,
+    Plugin(usize),
     Translate,
     LongCapture,
     Record,
@@ -75,6 +76,7 @@ impl Action {
             Self::Redo => "重做（Ctrl+Y）",
             Self::Clear => "清空标注",
             Self::Style(choice) => choice.label(),
+            Self::Plugin(_) => "图片插件",
             Self::Recognize => "文字识别（F7）",
             Self::Translate => "识别并打开翻译",
             Self::LongCapture => "滚动长截图（F8）",
@@ -89,21 +91,27 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Actions {
-    visible: [Action; ACTIONS.len()],
-    len: usize,
-    more: [Action; 4],
-    more_len: usize,
+    visible: Vec<Action>,
+    more: Vec<Action>,
+    plugins: Vec<crate::plugins::Shortcut>,
 }
 
 impl Actions {
     pub fn new(prefs: crate::extensions::Preferences, canvas: Option<bool>) -> Self {
+        Self::with_plugins(prefs, canvas, vec![])
+    }
+
+    pub fn with_plugins(
+        prefs: crate::extensions::Preferences,
+        canvas: Option<bool>,
+        plugins: Vec<crate::plugins::Shortcut>,
+    ) -> Self {
         let mut actions = Self {
-            visible: ACTIONS,
-            len: 0,
-            more: [Action::More; 4],
-            more_len: 0,
+            visible: Vec::with_capacity(ACTIONS.len() + 4),
+            more: Vec::new(),
+            plugins,
         };
         for action in ACTIONS {
             if canvas.is_some()
@@ -138,40 +146,66 @@ impl Actions {
                     continue;
                 }
                 if !tool.pinned {
-                    actions.more[actions.more_len] = action;
-                    actions.more_len += 1;
+                    actions.more.push(action);
                     continue;
                 }
             }
-            if action == Action::Undo && actions.more_len != 0 {
-                actions.visible[actions.len] = Action::More;
-                actions.len += 1;
+            if action == Action::Undo {
+                if canvas.is_none() {
+                    for (index, p) in actions.plugins.iter().enumerate() {
+                        // Keep the selection controls usable even with a large catalog.
+                        if p.pinned && actions.visible.len() < 15 {
+                            actions.visible.push(Action::Plugin(index))
+                        } else {
+                            actions.more.push(Action::Plugin(index))
+                        }
+                    }
+                }
+                if !actions.more.is_empty() {
+                    actions.visible.push(Action::More);
+                }
             }
-            actions.visible[actions.len] = action;
-            actions.len += 1;
+            actions.visible.push(action);
         }
         if canvas == Some(true) {
-            actions.visible[actions.len] = Action::Through;
-            actions.len += 1;
+            actions.visible.push(Action::Through);
         }
         actions
     }
 
     fn visible(&self) -> &[Action] {
-        &self.visible[..self.len]
+        &self.visible
     }
 
     pub fn available(&self, action: Action) -> bool {
         matches!(action, Action::Redo | Action::Clear | Action::Style(_))
-            || self.visible().contains(&action)
-            || self.more[..self.more_len].contains(&action)
+            || self.visible.contains(&action)
+            || self.more.contains(&action)
+    }
+
+    pub fn plugin_id(&self, index: usize) -> Option<&str> {
+        self.plugins.get(index).map(|p| p.id.as_str())
+    }
+
+    fn label(&self, a: Action) -> &str {
+        if let Action::Plugin(index) = a
+            && let Some(plugin) = self.plugins.get(index)
+        {
+            return &plugin.name;
+        }
+        a.label()
     }
 
     pub fn choose_more(&self, hwnd: HWND) -> Result<Option<Action>> {
-        let items = &self.more[..self.more_len];
+        let items = &self.more;
         let id = popup_menu(hwnd, |menu| {
             for (i, item) in items.iter().enumerate() {
-                let text: Vec<_> = item.label().encode_utf16().chain(Some(0)).collect();
+                let text: Vec<_> = self
+                    .label(*item)
+                    .replace('&', "&&")
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
                 unsafe {
                     AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr()))?;
                 }
@@ -182,7 +216,7 @@ impl Actions {
     }
 }
 
-fn popup_menu(hwnd: HWND, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<usize> {
+pub(crate) fn popup_menu(hwnd: HWND, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<usize> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let result = (|| {
@@ -210,7 +244,7 @@ pub struct Layout {
     step: i32,
     padding: i32,
     scale: f32,
-    actions: Actions,
+    actions: std::rc::Rc<Actions>,
     palette: Option<Palette>,
     work: RECT,
 }
@@ -236,7 +270,7 @@ impl Layout {
             region,
             area,
             dpi_scale,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
             None,
         )
     }
@@ -245,19 +279,19 @@ impl Layout {
         region: RECT,
         area: RECT,
         dpi_scale: f32,
-        actions: Actions,
+        actions: std::rc::Rc<Actions>,
         options: Option<(Tool, bool)>,
     ) -> Self {
         let scale = dpi_scale.min(
             ((area.right - area.left).saturating_sub(16) as f32
-                / (actions.len as f32 * 34.0 + 16.0))
+                / (actions.visible.len() as f32 * 34.0 + 16.0))
                 .max(0.2),
         );
         let step = ((34.0 * scale).round() as i32)
-            .min((area.right - area.left - 24) / actions.len as i32)
+            .min((area.right - area.left - 24) / actions.visible.len() as i32)
             .max(1);
         let padding = (5.0 * scale).round() as i32;
-        let w = actions.len as i32 * step + padding * 2;
+        let w = actions.visible.len() as i32 * step + padding * 2;
         let h = (38.0 * scale).round() as i32;
         let gap = (8.0 * scale).round() as i32;
         let margin = (6.0 * scale).round() as i32;
@@ -450,7 +484,7 @@ pub fn draw(
                 .map(|index| layout.button(index)),
         }
     {
-        let label = action.label();
+        let label = layout.actions.label(action);
         let bounds = layout.bounds();
         let w = (label
             .chars()
@@ -670,6 +704,13 @@ impl Icon<'_> {
                 ]);
             }
             Action::Redo | Action::Clear | Action::Style(_) => {}
+            Action::Plugin(_) => {
+                for (x, y) in [(-8., -8.), (2., -8.), (-8., 2.)] {
+                    self.path(&[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.), (x, y)]);
+                }
+                self.path(&[(2., 2.), (2., 5.), (5., 5.), (5., 8.), (8., 8.)]);
+                self.path(&[(8., 2.), (8., 3.)]);
+            }
             Action::Recognize => {
                 self.path(&[(-8.0, -3.0), (-8.0, -8.0), (-3.0, -8.0)]);
                 self.path(&[(3.0, -8.0), (8.0, -8.0), (8.0, -3.0)]);
@@ -797,11 +838,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugin_actions_keep_identity_across_pin_states() {
+        let tools = vec![
+            crate::plugins::Shortcut {
+                id: "st.a".into(),
+                name: "插件 A".into(),
+                pinned: false,
+            },
+            crate::plugins::Shortcut {
+                id: "st.b".into(),
+                name: "插件 B".into(),
+                pinned: true,
+            },
+        ];
+        let actions = Actions::with_plugins(Default::default(), None, tools.clone());
+        assert!(actions.visible().contains(&Action::Plugin(1)));
+        assert!(actions.more.contains(&Action::Plugin(0)));
+        assert_eq!(actions.label(Action::Plugin(0)), "插件 A");
+        assert_eq!(actions.plugin_id(1), Some("st.b"));
+        assert!(
+            !Actions::with_plugins(Default::default(), Some(true), tools)
+                .available(Action::Plugin(1))
+        );
+    }
+
+    #[test]
     fn compact_toolbar_reserves_only_installed_extensions() {
         let mut prefs = crate::extensions::Preferences::default();
         let actions = Actions::new(prefs, None);
         let installed = cfg!(feature = "legacy-tools");
-        assert_eq!(actions.len, if installed { 15 } else { 12 });
+        assert_eq!(actions.visible.len(), if installed { 15 } else { 12 });
         assert_eq!(actions.available(Action::Translate), installed);
         assert!(!actions.visible().contains(&Action::Redo));
         assert!(!actions.visible().contains(&Action::Clear));
@@ -819,7 +885,7 @@ mod tests {
             .map(Action::Draw)
         );
         assert_eq!(
-            actions.visible()[actions.len - 5..],
+            actions.visible()[actions.visible.len() - 5..],
             [
                 Action::Undo,
                 Action::Save,
@@ -833,8 +899,8 @@ mod tests {
         prefs.scroll.pinned = false;
         prefs.recording.pinned = false;
         let collapsed = Actions::new(prefs, None);
-        assert_eq!(collapsed.len, 12);
-        assert_eq!(collapsed.more_len, if installed { 4 } else { 1 });
+        assert_eq!(collapsed.visible.len(), 12);
+        assert_eq!(collapsed.more.len(), if installed { 4 } else { 1 });
         assert_eq!(collapsed.available(Action::Translate), installed);
         prefs.ocr.enabled = false;
         assert!(!Actions::new(prefs, None).available(Action::Translate));
@@ -866,8 +932,13 @@ mod tests {
                         Tool::Text,
                         Tool::Mosaic,
                     ] {
-                        let layout =
-                            Layout::with_actions(region, work, dpi, actions, Some((tool, false)));
+                        let layout = Layout::with_actions(
+                            region,
+                            work,
+                            dpi,
+                            actions.clone().into(),
+                            Some((tool, false)),
+                        );
                         let panel = layout.palette.as_ref().unwrap();
                         let r = layout.bounds();
                         assert!(
@@ -929,22 +1000,22 @@ mod tests {
         prefs.recording.pinned = false;
         prefs.scroll.enabled = false;
         let actions = Actions::new(prefs, None);
-        assert_eq!(actions.len, 12);
+        assert_eq!(actions.visible.len(), 12);
         assert_eq!(actions.visible()[6], Action::More);
         assert!(actions.available(Action::Recognize));
         assert!(!actions.available(Action::LongCapture));
         assert_eq!(actions.more[0], Action::Recognize);
         assert_eq!(
-            actions.more_len,
+            actions.more.len(),
             if cfg!(feature = "legacy-tools") { 2 } else { 1 }
         );
         let canvas = Actions::new(prefs, Some(true));
         assert!(canvas.available(Action::Through));
-        assert_eq!(canvas.more_len, 1);
+        assert_eq!(canvas.more.len(), 1);
         prefs.ocr.enabled = false;
         prefs.recording.enabled = false;
         let basic = Actions::new(prefs, None);
-        assert_eq!(basic.len, 11);
+        assert_eq!(basic.visible.len(), 11);
         assert!(!basic.available(Action::More));
         assert_eq!(basic.visible().last(), Some(&Action::Copy));
     }

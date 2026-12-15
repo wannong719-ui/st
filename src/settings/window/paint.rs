@@ -114,7 +114,14 @@ impl Canvas {
         ));
     }
 
-    fn row(&mut self, item: &Entry, y: f32) {
+    fn link(&mut self, id: usize, label: &str, x: f32, y: f32, w: f32) {
+        let t = self.theme;
+        self.fill(x, y - 15., w, 30., 7., t.tint);
+        self.text(label, 4, x, y, w, t.accent);
+        self.button(id, label, x, y - 15., w, 30.);
+    }
+
+    fn row(&mut self, item: &Entry, y: f32, index: usize) {
         let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         let (glyph, tint, fg) = match item.id {
@@ -173,6 +180,38 @@ impl Canvas {
             },
         );
         self.text(glyph, 5, 226., y, 36., fg);
+        if let Some(p) = &item.plugin {
+            let base = PLUGIN + index * 3;
+            self.text(
+                &format!("{}  v{}", p.name, p.version),
+                1,
+                276.,
+                y - 10.,
+                272.,
+                t.text,
+            );
+            self.text(&p.description, 0, 276., y + 11., 272., t.muted);
+            if p.installed {
+                self.link(base, if p.update { "有更新" } else { "管理" }, 553., y, 72.);
+                if p.tool.enabled {
+                    self.link(
+                        base + 1,
+                        if p.tool.pinned {
+                            "已固定"
+                        } else {
+                            "更多菜单"
+                        },
+                        636.,
+                        y,
+                        92.,
+                    );
+                }
+                self.switch(base + 2, &p.name, y, p.tool.enabled);
+            } else {
+                self.link(base, "下载安装", 705., y, 93.);
+            }
+            return;
+        }
         self.text(item.label, 1, 276., y - 10., 140., t.text);
         if !item.shortcut.is_empty() {
             let x = if item.id == 4 { 364. } else { 354. };
@@ -202,7 +241,7 @@ impl Canvas {
         } else {
             self.fill(718., y - 14., 81., 28., 7., t.hover);
             self.text("\u{e896}", 5, 724., y, 22., t.muted);
-            self.text("待下载", 0, 750., y, 46., t.muted);
+            self.text("待发布", 0, 750., y, 46., t.muted);
         }
     }
 
@@ -625,13 +664,15 @@ impl Canvas {
         let enabled = items.iter().filter(|e| e.active).count();
         let installed = items.iter().filter(|e| e.installed).count();
         self.text(
-            &format!("已启用 {enabled} / {installed} 项内置工具"),
+            &format!("已启用 {enabled} / {installed} 项"),
             0,
             326.,
             45.,
             240.,
             t.muted,
         );
+        self.link(IMPORT, "导入插件", 605., 44., 99.);
+        self.link(REFRESH, "刷新目录", 715., 44., 103.);
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
         self.fill(587., 81., 231., 38., 9., t.line);
         self.fill(588., 82., 229., 36., 8., t.bg);
@@ -648,12 +689,19 @@ impl Canvas {
         }
         self.button(SEARCH, "搜索扩展或快捷键", 627., 90., 180., 22.);
         self.card(135., 412.);
+        let pages = rows.len().div_ceil(PER_PAGE).max(1);
+        let page = state.plugin_page.get().min(pages - 1);
+        state.plugin_page.set(page);
+        let rows = &rows[page * PER_PAGE..rows.len().min((page + 1) * PER_PAGE)];
+        state
+            .plugin_rows
+            .replace(rows.iter().map(|e| e.plugin.clone()).collect());
         for (i, item) in rows.iter().enumerate() {
             let y = 167. + 58. * i as f32;
             if i > 0 {
                 self.line(y - 29.);
             }
-            self.row(item, y)
+            self.row(item, y, i)
         }
         if rows.is_empty() {
             self.text("没有符合条件的扩展", 3, 208., 312., 610., t.muted);
@@ -661,19 +709,45 @@ impl Canvas {
             self.text("查看全部扩展", 3, 455., 356., 116., t.accent);
             self.button(RESET, "查看全部扩展", 455., 339., 116., 34.);
         }
+        let status = state.plugin_status.borrow();
+        let hint = if state.elevated {
+            "请以普通权限启动 ST 后使用外部插件"
+        } else if status.is_empty() {
+            "刷新目录可检查更新，也可以导入已签名的 .stplugin 文件"
+        } else {
+            status.as_str()
+        };
         self.text(
-            "待下载扩展需要联网安装，下载服务暂未开放。",
+            hint,
             0,
             210.,
             573.,
-            605.,
+            if pages > 1 { 414. } else { 605. },
             t.muted,
         );
+        if pages > 1 {
+            if page > 0 {
+                self.link(PREVIOUS, "上一页", 630., 573., 62.)
+            }
+            self.text(
+                &format!("{} / {}", page + 1, pages),
+                4,
+                694.,
+                573.,
+                58.,
+                t.text,
+            );
+            if page + 1 < pages {
+                self.link(NEXT, "下一页", 755., 573., 62.)
+            }
+        }
     }
 
-    fn about(&self) {
+    fn about(&mut self) {
         let t = self.theme;
         self.card(88., 156.);
+        self.link(CHECK_APP, "检查更新", 553., 133., 100.);
+        self.link(RELEASES, "GitHub Releases", 665., 133., 129.);
         self.text("ST", 2, 234., 131., 400., t.text);
         self.text(
             concat!("版本  ", env!("CARGO_PKG_VERSION")),
@@ -768,7 +842,7 @@ impl Canvas {
         }
         self.fill(21., 513., 135., 1., 0., t.tone(0xeaeef5, 0x353943));
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
-        if page != Page::About {
+        if !matches!(page, Page::About | Page::Extensions) {
             self.text("\u{e73e}", 5, 704., 44., 24., t.tone(0x168865, 0x64d8b9));
             self.text("更改自动保存", 0, 734., 44., 89., t.muted);
         }

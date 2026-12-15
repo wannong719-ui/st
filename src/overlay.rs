@@ -45,6 +45,7 @@ pub const LONG_SELECTION: usize = 5;
 pub const RECORD_SELECTION: usize = 6;
 pub const THROUGH_CANVAS: usize = 7;
 pub const TRANSLATE_SELECTION: usize = 8;
+pub const PLUGIN_SELECTION: usize = 9;
 const OVERLAY_CLASS: windows::core::PCWSTR = w!("StSnipOverlay");
 const CARET_TIMER: usize = 1;
 const WM_CONTROLS_READY: u32 = WM_APP + 22;
@@ -71,7 +72,8 @@ struct OverlayState {
     selection: RefCell<Selection>,
     editor: RefCell<Editor>,
     renderer: Renderer,
-    actions: std::cell::Cell<Actions>,
+    actions: RefCell<std::rc::Rc<Actions>>,
+    plugin: RefCell<Option<String>>,
     presentation: Option<bool>,
     layer: Option<crate::pin::Surface>,
 }
@@ -168,9 +170,19 @@ impl Overlay {
         unsafe { self.state.as_ref().presentation.is_some() }
     }
 
-    pub fn set_extensions(&self, prefs: crate::extensions::Preferences) {
+    pub fn take_plugin(&self) -> Option<String> {
+        unsafe { self.state.as_ref() }.plugin.take()
+    }
+
+    pub fn set_extensions(
+        &self,
+        prefs: crate::extensions::Preferences,
+        plugins: Vec<crate::plugins::Shortcut>,
+    ) {
         let state = unsafe { self.state.as_ref() };
-        state.actions.set(Actions::new(prefs, state.presentation));
+        state
+            .actions
+            .replace(Actions::with_plugins(prefs, state.presentation, plugins).into());
         state.repaint();
     }
 
@@ -258,7 +270,8 @@ impl Overlay {
                 selection: RefCell::new(selection),
                 editor: RefCell::new(editor),
                 renderer,
-                actions: std::cell::Cell::new(Actions::new(Default::default(), presentation)),
+                actions: RefCell::new(Actions::new(Default::default(), presentation).into()),
+                plugin: RefCell::default(),
                 presentation,
                 layer,
             });
@@ -347,7 +360,7 @@ impl Overlay {
             &state.editor.borrow(),
             &state.regions,
             None,
-            state.actions.get(),
+            state.actions.borrow().clone(),
         )
     }
 }
@@ -477,7 +490,7 @@ impl OverlayState {
             &self.editor.borrow(),
             &self.regions,
             self.presentation,
-            self.actions.get(),
+            self.actions.borrow().clone(),
         )?;
         if let Some(layer) = &self.layer {
             layer.present(
@@ -499,7 +512,7 @@ impl OverlayState {
                 region.bounds,
                 monitor.work,
                 monitor.dpi as f32 / 96.0,
-                self.actions.get(),
+                self.actions.borrow().clone(),
                 editor.palette_tool(),
             )
         })
@@ -785,7 +798,7 @@ impl OverlayState {
     }
 
     fn activate(&self, action: Action) {
-        let actions = self.actions.get();
+        let actions = self.actions.borrow().clone();
         if !actions.available(action) {
             return;
         }
@@ -836,6 +849,11 @@ impl OverlayState {
                     self.finish(match action {
                         Action::Save => SAVE_SELECTION,
                         Action::Pin => PIN_SELECTION,
+                        Action::Plugin(index) => {
+                            self.plugin
+                                .replace(actions.plugin_id(index).map(String::from));
+                            PLUGIN_SELECTION
+                        }
                         Action::Recognize => OCR_SELECTION,
                         Action::Translate => TRANSLATE_SELECTION,
                         Action::LongCapture => LONG_SELECTION,
@@ -1982,7 +2000,7 @@ impl Renderer {
         editor: &Editor,
         regions: &RegionSnapshot,
         presentation: Option<bool>,
-        actions: Actions,
+        actions: std::rc::Rc<Actions>,
     ) -> Result<()> {
         let canvas = RECT {
             left: 0,
@@ -2452,7 +2470,7 @@ mod tests {
                     &editor,
                     &regions,
                     None,
-                    Actions::new(Default::default(), None),
+                    Actions::new(Default::default(), None).into(),
                 )?;
                 unsafe {
                     surface.CopyPixels(std::ptr::null(), preview.width * 4, &mut preview.pixels)?;
@@ -2517,7 +2535,7 @@ mod tests {
             &editor,
             &regions,
             None,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
         )?;
         let mut preview = Frame {
             pixels: vec![0; frame.pixels.len()],
@@ -2622,7 +2640,7 @@ mod tests {
                 &editor,
                 &regions,
                 mode,
-                Actions::new(Default::default(), mode),
+                Actions::new(Default::default(), mode).into(),
             )?;
             let mut preview = Frame {
                 pixels: vec![0; frame.pixels.len()],
@@ -2704,7 +2722,7 @@ mod tests {
                 editor,
                 &RegionSnapshot::empty(bounds),
                 None,
-                Actions::new(Default::default(), None),
+                Actions::new(Default::default(), None).into(),
             )?;
             let mut image = Frame {
                 pixels: vec![0; frame.pixels.len()],
@@ -2885,7 +2903,7 @@ mod tests {
             &editor,
             &RegionSnapshot::empty(bounds),
             None,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
         )?;
         let mut preview = vec![0; frame.pixels.len()];
         unsafe {
@@ -2973,7 +2991,7 @@ mod tests {
             &editor,
             &RegionSnapshot::empty(frame.bounds),
             None,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
         )?;
         let mut preview = Frame {
             pixels: vec![0; frame.pixels.len()],
@@ -3016,7 +3034,7 @@ mod tests {
                 &editor,
                 &regions,
                 None,
-                Actions::new(Default::default(), None),
+                Actions::new(Default::default(), None).into(),
             )?;
             unsafe {
                 surface.CopyPixels(std::ptr::null(), preview.width * 4, &mut preview.pixels)?;
@@ -3042,7 +3060,7 @@ mod tests {
             &editor,
             &regions,
             None,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
         )?;
         unsafe {
             surface.CopyPixels(std::ptr::null(), preview.width * 4, &mut preview.pixels)?;
@@ -3051,7 +3069,7 @@ mod tests {
             crop,
             bounds,
             1.,
-            Actions::new(Default::default(), None),
+            Actions::new(Default::default(), None).into(),
             editor.palette_tool(),
         );
         assert!(palette.bounds().bottom > palette.bar.bottom);
@@ -3107,7 +3125,7 @@ mod tests {
                 &editor,
                 &regions,
                 None,
-                Actions::new(Default::default(), None),
+                Actions::new(Default::default(), None).into(),
             )?;
             let rings = crate::icon::MosaicCursors::default();
             let cursor = rings.get(editor.style().width).unwrap();

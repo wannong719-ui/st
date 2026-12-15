@@ -1,0 +1,57 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version on release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Expected tag v$version" }
+      - name: Check Windows builds
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --release --locked --all-targets -- -D warnings
+          cargo +stable test --release --locked
+          cargo +stable check --release --locked --all-features --all-targets
+          cargo +stable test --release --manifest-path plugin-kit/qrcode/Cargo.toml --locked
+          cargo +stable build --release --locked
+          $hash = (Get-FileHash target/release/st.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -Path target/release/SHA256SUMS.txt -Value "$hash  st.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: st-windows-x64
+          path: |
+            target/release/st.exe
+            target/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: st-windows-x64
+      - name: Create release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create $env:GITHUB_REF_NAME st.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes

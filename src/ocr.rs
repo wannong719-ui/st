@@ -142,12 +142,19 @@ pub fn register(instance: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
-pub fn show_result(instance: HINSTANCE, owner: HWND, text: &str, translation: bool) -> Result<()> {
+pub fn show_result(
+    instance: HINSTANCE,
+    owner: HWND,
+    text: &str,
+    translation: bool,
+    title: &str,
+) -> Result<()> {
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
             CLASS,
-            w!("离线文字识别"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

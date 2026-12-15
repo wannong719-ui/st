@@ -13,6 +13,7 @@ mod ocr;
 mod output;
 mod overlay;
 mod pin;
+mod plugins;
 mod popup;
 #[cfg(feature = "legacy-tools")]
 mod recording;
@@ -93,6 +94,7 @@ const START_MODES: [&str; 6] = [
     "--settings",
 ];
 const WM_OCR_READY: u32 = WM_APP + 11;
+const WM_PLUGIN_READY: u32 = WM_APP + 24;
 #[cfg(feature = "legacy-tools")]
 const WM_SCROLL_READY: u32 = WM_APP + 13;
 #[cfg(feature = "legacy-tools")]
@@ -118,6 +120,7 @@ enum HostEvent {
     BackupPins,
     PinOcr(isize),
     OcrReady,
+    PluginReady,
     ClipboardChanged,
     ShowClipboard,
     History {
@@ -315,6 +318,9 @@ struct App {
     hotkey_registered: [bool; 2],
     pending: Option<Pending<CaptureScene>>,
     pending_ocr: Option<Pending<(String, bool)>>,
+    plugins: plugins::Manager,
+    pending_plugin: Option<Pending<plugins::Outcome>>,
+    plugin_status: String,
     #[cfg(feature = "legacy-tools")]
     pending_scroll: Option<Pending<Frame>>,
     #[cfg(feature = "legacy-tools")]
@@ -498,6 +504,9 @@ impl App {
                 hotkey_registered,
                 pending: None,
                 pending_ocr: None,
+                plugins: plugins::Manager::load(),
+                pending_plugin: None,
+                plugin_status: String::new(),
                 #[cfg(feature = "legacy-tools")]
                 pending_scroll: None,
                 #[cfg(feature = "legacy-tools")]
@@ -581,6 +590,7 @@ impl App {
                             }
                         }
                         HostEvent::OcrReady => self.ocr_ready(),
+                        HostEvent::PluginReady => self.plugin_ready(),
                         HostEvent::ClipboardChanged => self.clipboard_changed(),
                         HostEvent::ShowClipboard => self.show_clipboard(),
                         HostEvent::History { window, action, id } => {
@@ -741,7 +751,7 @@ impl App {
             )
         }) {
             Ok(overlay) => {
-                overlay.set_extensions(self.options.borrow().extensions);
+                self.configure_overlay(&overlay);
                 self.overlay = Some(overlay);
             }
             Err(error) => report_error(Some(self.hwnd), "截图失败", &error),
@@ -855,6 +865,12 @@ impl App {
                     let _ = pin::with_frame(pin, |image| self.record_history(image, "贴图"));
                     Ok(true)
                 }
+                overlay::PLUGIN_SELECTION => {
+                    if let Some(id) = overlay.take_plugin() {
+                        self.run_plugin(id, image)
+                    }
+                    Ok(false)
+                }
                 OCR_SELECTION | overlay::TRANSLATE_SELECTION => {
                     self.start_ocr_for(image, action == overlay::TRANSLATE_SELECTION);
                     Ok(false)
@@ -913,7 +929,7 @@ impl App {
         })();
         match result {
             Ok(Some(canvas)) => {
-                canvas.set_extensions(self.options.borrow().extensions);
+                self.configure_overlay(&canvas);
                 self.overlay = Some(canvas);
             }
             Ok(None) => {}
@@ -1429,7 +1445,9 @@ impl App {
             Ok((text, _)) => {
                 let translation =
                     cfg!(feature = "legacy-tools") && self.options.borrow().extensions.translation;
-                if let Err(error) = ocr::show_result(self.instance, self.hwnd, &text, translation) {
+                if let Err(error) =
+                    ocr::show_result(self.instance, self.hwnd, &text, translation, "离线文字识别")
+                {
                     report_error(Some(owner), "无法显示识别结果", &error);
                 }
             }
@@ -1478,11 +1496,119 @@ impl App {
         }
     }
 
+    fn configure_overlay(&self, overlay: &Overlay) {
+        let s = self.options.borrow();
+        overlay.set_extensions(s.extensions, self.plugins.shortcuts(&s));
+    }
+
+    fn run_plugin(&mut self, id: String, frame: Frame) {
+        if self
+            .options
+            .borrow()
+            .plugins
+            .get(&id)
+            .is_some_and(|t| !t.enabled)
+        {
+            return;
+        }
+        self.plugin_task("正在处理图片…", move |manager| {
+            manager.run(&id, frame)
+        })
+    }
+
+    fn plugin_task(
+        &mut self,
+        status: &str,
+        job: impl FnOnce(plugins::Manager) -> Result<plugins::Outcome> + Send + 'static,
+    ) {
+        if self.pending_plugin.is_some() {
+            self.notify("已有插件任务正在运行");
+            return;
+        }
+        let (sender, receiver) = channel();
+        let host = self.hwnd.0 as usize;
+        let manager = self.plugins.clone();
+        match std::thread::Builder::new()
+            .name("st-plugin".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(manager)))
+                        .unwrap_or_else(|_| Err(Error::new(E_FAIL, "插件任务意外中止")));
+                if sender.send(result).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(host as _)),
+                            WM_PLUGIN_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }) {
+            Ok(worker) => {
+                self.pending_plugin = Some(Pending { receiver, worker });
+                self.plugin_status = status.to_owned();
+                self.sync_settings();
+            }
+            Err(e) => self.notify(&e.to_string()),
+        }
+    }
+
+    fn plugin_ready(&mut self) {
+        let Some(pending) = self.pending_plugin.as_ref() else {
+            return;
+        };
+        let Ok(outcome) = pending.receiver.try_recv() else {
+            return;
+        };
+        self.pending_plugin = None;
+        self.plugin_status.clear();
+        let owner = self
+            .overlay
+            .as_ref()
+            .map(Overlay::hwnd)
+            .or_else(|| self.settings_window.as_ref().map(settings::Window::hwnd))
+            .unwrap_or(self.hwnd);
+        match outcome {
+            Ok(plugins::Outcome::Updated(manager, msg)) => {
+                self.plugins = manager;
+                self.plugin_status = msg;
+                if let Some(overlay) = &self.overlay {
+                    self.configure_overlay(overlay)
+                }
+            }
+            Ok(plugins::Outcome::AppVersion(text)) => {
+                let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    MessageBoxW(
+                        Some(owner),
+                        PCWSTR(text.as_ptr()),
+                        w!("检查 ST 更新"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
+            Ok(plugins::Outcome::Text(name, text)) => {
+                if text.trim().is_empty() {
+                    self.notify("插件未识别到内容")
+                } else if let Err(e) =
+                    ocr::show_result(self.instance, self.hwnd, &text, false, &name)
+                {
+                    report_error(Some(owner), "无法显示插件结果", &e)
+                }
+            }
+            Err(e) => report_error(Some(owner), "ST 操作失败", &e),
+        }
+        self.sync_settings();
+    }
+
     fn sync_settings(&self) {
         if let Some(window) = &self.settings_window
-            && let Err(e) = window.sync(
+            && let Err(e) = window.sync_with_plugins(
                 &self.options.borrow(),
                 self.history.as_ref().map(history::History::usage),
+                self.plugins.rows(&self.options.borrow()),
+                &self.plugin_status,
             )
         {
             report_error(Some(window.hwnd()), "刷新设置失败", &e);
@@ -1507,9 +1633,52 @@ impl App {
                 self.settings_window = None;
                 return;
             }
+            Request::Plugin(cmd) => {
+                let prompt = match &cmd {
+                    plugins::Command::Download(id) => self.plugins.download_prompt(id),
+                    plugins::Command::Import(path) => Some(format!(
+                        "导入「{}」？\n\n只接受 ST 签名的 Windows x64 插件。调用时，插件会收到选区或所选图片，并以当前用户权限运行，未使用沙箱。",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                    _ => None,
+                };
+                if let Some(prompt) = prompt {
+                    let text: Vec<_> = prompt.encode_utf16().chain(Some(0)).collect();
+                    if unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(text.as_ptr()),
+                            w!("安装插件"),
+                            MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+                        )
+                    } != IDYES
+                    {
+                        return;
+                    }
+                }
+                let status = match &cmd {
+                    plugins::Command::Refresh => "正在从 GitHub 获取插件目录…",
+                    plugins::Command::Download(_) => "正在下载并校验插件…",
+                    plugins::Command::CheckApp => "正在检查主程序版本…",
+                    _ => "正在处理插件…",
+                };
+                self.plugin_task(status, move |m| m.execute(cmd));
+                return;
+            }
+            Request::PluginImage(id) => {
+                match output::open_image(hwnd) {
+                    Ok(Some(frame)) => self.run_plugin(id, frame),
+                    Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
+                    Ok(None) => {}
+                }
+                return;
+            }
             Request::RestartAdmin => {
-                if self.capture_busy() || self.pending_ocr.is_some() {
-                    self.notify("请先结束截图、画布或识别任务，再重新启动 ST");
+                if self.capture_busy()
+                    || self.pending_ocr.is_some()
+                    || self.pending_plugin.is_some()
+                {
+                    self.notify("请先结束截图、画布、插件或识别任务，再重新启动 ST");
                 } else if !admin::elevated() {
                     if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
                         && pin::has_open_pins(self.hwnd)
@@ -1659,9 +1828,9 @@ impl App {
         if rebind_translation && new.extensions.translation {
             register_translation_hotkey(self.hwnd);
         }
-        if old.extensions != new.extensions {
+        if old.extensions != new.extensions || old.plugins != new.plugins {
             if let Some(overlay) = &self.overlay {
-                overlay.set_extensions(new.extensions);
+                overlay.set_extensions(new.extensions, self.plugins.shortcuts(&new));
             }
             if let Some(window) = &self.clipboard_window {
                 window.set_ocr(new.extensions.ocr.enabled);
@@ -1852,6 +2021,7 @@ unsafe extern "system" fn host_proc(
             }
             pin::WM_PIN_OCR => HostEvent::PinOcr(lparam.0),
             WM_OCR_READY => HostEvent::OcrReady,
+            WM_PLUGIN_READY => HostEvent::PluginReady,
             #[cfg(feature = "legacy-tools")]
             ocr::WM_TRANSLATE_OCR => HostEvent::TranslateOcr(lparam.0),
             #[cfg(feature = "legacy-tools")]
