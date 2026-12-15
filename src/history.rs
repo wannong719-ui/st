@@ -1,3 +1,6 @@
+mod panel;
+pub use panel::Window;
+
 use crate::{capture::Frame, output, settings::Settings};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,11 +10,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{E_FAIL, RECT},
         System::SystemInformation::GetLocalTime,
-        UI::WindowsAndMessaging::*,
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{Error, Result},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,13 +56,19 @@ pub enum Action {
     Pin,
     Delete,
     Clear,
+    Manage,
+    Close,
 }
 
 impl History {
-    pub fn open() -> Result<Self> {
+    pub(crate) fn directory() -> Result<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| Error::new(E_FAIL, "无法定位历史数据目录"))?;
-        Self::at(PathBuf::from(base).join("ST").join("history"))
+        Ok(PathBuf::from(base).join("ST").join("history"))
+    }
+
+    pub fn open() -> Result<Self> {
+        Self::at(Self::directory()?)
     }
 
     fn at(directory: PathBuf) -> Result<Self> {
@@ -201,65 +209,8 @@ impl History {
         Ok(())
     }
 
-    pub fn menu(&self, owner: HWND) -> Result<Option<(Action, usize)>> {
-        unsafe {
-            let menu = CreatePopupMenu()?;
-            let result = (|| {
-                if self.index.entries.is_empty() {
-                    AppendMenuW(menu, MF_GRAYED | MF_STRING, 0, w!("暂无截图记录"))?;
-                }
-                for (index, entry) in self.index.entries.iter().enumerate() {
-                    let label: Vec<u16> = entry.label.encode_utf16().chain(Some(0)).collect();
-                    let sub = CreatePopupMenu()?;
-                    if let Err(reason) =
-                        AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()))
-                    {
-                        let _ = DestroyMenu(sub);
-                        return Err(reason);
-                    }
-                    for (operation, label) in [
-                        w!("复制"),
-                        w!("保存图片…"),
-                        w!("预览并贴图"),
-                        w!("删除记录"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        AppendMenuW(sub, MF_STRING, 100 + index * 4 + operation, label)?;
-                    }
-                }
-                if !self.index.entries.is_empty() {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                    AppendMenuW(menu, MF_STRING, 1, w!("清空截图历史"))?;
-                }
-                let mut point = POINT::default();
-                GetCursorPos(&mut point)?;
-                let _ = SetForegroundWindow(owner);
-                let selection = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    point.x,
-                    point.y,
-                    None,
-                    owner,
-                    None,
-                )
-                .0 as usize;
-                let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-                if selection == 1 {
-                    return Ok(Some((Action::Clear, 0)));
-                }
-                if selection < 100 {
-                    return Ok(None);
-                }
-                let value = selection - 100;
-                let action = [Action::Copy, Action::Save, Action::Pin, Action::Delete][value % 4];
-                Ok(Some((action, value / 4)))
-            })();
-            let _ = DestroyMenu(menu);
-            result
-        }
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.index.entries.iter().position(|entry| entry.id == id)
     }
 }
 
@@ -291,6 +242,7 @@ fn error(reason: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn history_retention_and_reopen_with_last_region() -> Result<()> {
         let nonce = SystemTime::now()
@@ -321,7 +273,10 @@ mod tests {
         assert_eq!(reopened.index.entries.len(), 1);
         assert_eq!(reopened.last_region(), Some(frame.bounds));
         assert_eq!(reopened.load(0)?.pixels, frame.pixels);
+        let id = reopened.index.entries[0].id.clone();
+        assert_eq!(reopened.index_of(&id), Some(0));
         reopened.delete(None)?;
+        assert_eq!(reopened.index_of(&id), None);
         assert!(reopened.index.entries.is_empty());
         let _ = fs::remove_file(dir.join("index.toml"));
         let _ = fs::remove_dir(dir);

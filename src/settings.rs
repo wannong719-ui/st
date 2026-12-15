@@ -7,15 +7,37 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{CloseHandle, E_FAIL, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
-        System::Threading::CreateMutexW,
+        System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
         UI::Input::KeyboardAndMouse::*,
     },
     core::{Error, PCWSTR, Result, w},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+impl Appearance {
+    const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    pub fn light(self) -> bool {
+        match self {
+            Self::Light => true,
+            Self::Dark => false,
+            Self::System => crate::icon::light_apps(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub appearance: Appearance,
     pub capture_hotkey: String,
     pub pin_hotkey: String,
     pub save_directory: String,
@@ -25,6 +47,7 @@ pub struct Settings {
     pub history_days: u64,
     pub history_max_mb: u64,
     pub restore_pins: bool,
+    pub run_as_admin: bool,
     pub clipboard_history: bool,
     pub extensions: crate::extensions::Preferences,
 }
@@ -32,6 +55,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            appearance: Appearance::default(),
             capture_hotkey: "F1".to_owned(),
             pin_hotkey: "F3".to_owned(),
             save_directory: String::new(),
@@ -41,6 +65,7 @@ impl Default for Settings {
             history_days: 30,
             history_max_mb: 256,
             restore_pins: true,
+            run_as_admin: false,
             clipboard_history: false,
             extensions: Default::default(),
         }
@@ -169,13 +194,33 @@ fn parse_hotkey(text: &str) -> Result<Option<Hotkey>> {
 pub struct SingleInstance(HANDLE);
 
 impl SingleInstance {
-    pub fn enter() -> Result<Option<Self>> {
-        Self::enter_named(w!("Local\\ST.Desktop.703eac2d-4fb0-4274-bd50-023f37f4b100"))
+    pub fn enter(restarting: bool) -> Result<Option<Self>> {
+        Self::acquire(
+            w!("Local\\ST.Desktop.703eac2d-4fb0-4274-bd50-023f37f4b100"),
+            restarting,
+        )
+    }
+
+    fn acquire(name: PCWSTR, restarting: bool) -> Result<Option<Self>> {
+        use std::time::{Duration, Instant};
+        // The old process keeps its lease until pins are saved and hotkeys released.
+        let start = Instant::now();
+        loop {
+            let lease = Self::enter_named(name)?;
+            if lease.is_some() || !restarting {
+                return Ok(lease);
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                return Err(Error::new(E_FAIL, "等待 ST 退出超时，请稍后重试"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn enter_named(name: PCWSTR) -> Result<Option<Self>> {
         unsafe {
-            let mutex = CreateMutexW(None, false, name)?;
+            // A normal launch only needs to detect an existing elevated instance.
+            let mutex = CreateMutexExW(None, name, 0, SYNCHRONIZATION_SYNCHRONIZE.0)?;
             let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
             let instance = Self(mutex);
             Ok((!already_running).then_some(instance))
@@ -210,6 +255,8 @@ mod tests {
         );
         assert_eq!(pin.unwrap().key, VK_F3.0 as u32);
         assert_eq!(settings.format, Format::Jpeg);
+        assert!(!settings.run_as_admin);
+        assert_eq!(settings.appearance, Appearance::Light);
         assert!(parse_hotkey("Ctrl+ctrl+F2").is_err());
         assert!(parse_hotkey("A").is_err());
         assert_eq!(parse_hotkey(" ")?, None);
@@ -251,6 +298,8 @@ mod tests {
         let settings = Settings {
             capture_hotkey: "Alt+F8".to_owned(),
             pin_hotkey: String::new(),
+            run_as_admin: true,
+            appearance: Appearance::System,
             format: Format::Jpeg,
             ..Settings::default()
         };
@@ -260,6 +309,8 @@ mod tests {
         let loaded = loaded?;
         assert_eq!(loaded.hotkeys()?, settings.hotkeys()?);
         assert_eq!(loaded.format, Format::Jpeg);
+        assert!(loaded.run_as_admin);
+        assert_eq!(loaded.appearance, Appearance::System);
         Ok(())
     }
 
@@ -269,11 +320,18 @@ mod tests {
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let name = PCWSTR(name.as_ptr());
-        let lease = SingleInstance::enter_named(name)?.expect("first instance owns the lease");
-        assert!(SingleInstance::enter_named(name)?.is_none());
+        let key = PCWSTR(name.as_ptr());
+        let lease = SingleInstance::enter_named(key)?.expect("first instance owns the lease");
+        assert!(SingleInstance::acquire(key, false)?.is_none());
+        let restart = std::thread::spawn(move || {
+            SingleInstance::acquire(PCWSTR(name.as_ptr()), true)
+                .unwrap()
+                .is_some()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!restart.is_finished());
         drop(lease);
-        assert!(SingleInstance::enter_named(name)?.is_some());
+        assert!(restart.join().unwrap());
         Ok(())
     }
 }

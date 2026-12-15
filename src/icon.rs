@@ -92,22 +92,30 @@ impl Drop for Ring {
     }
 }
 
+// Windows allows the taskbar and application colors to differ.
 fn light_taskbar() -> bool {
-    // Windows allows the taskbar and app theme to differ.
+    light_theme(w!("SystemUsesLightTheme")).unwrap_or(false)
+}
+
+pub(crate) fn light_apps() -> bool {
+    light_theme(w!("AppsUseLightTheme")).unwrap_or(true)
+}
+
+fn light_theme(name: PCWSTR) -> Option<bool> {
     let mut light = 0u32;
     let mut size = size_of::<u32>() as u32;
     unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("SystemUsesLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&raw mut light).cast()),
             Some(&mut size),
         )
         .is_ok()
-            && light != 0
+        .then_some(light != 0)
     }
 }
 

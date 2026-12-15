@@ -2,7 +2,13 @@ use crate::{
     extensions::{self, Entry, entries, matches},
     output::Format,
 };
-use crate::{icon, pin::Surface, settings::Settings};
+use crate::{
+    icon,
+    pin::Surface,
+    popup::Theme,
+    settings::{Appearance, Settings},
+    startup,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -14,7 +20,7 @@ use windows::{
         UI::{
             Controls::{
                 DRAWITEMSTRUCT, EM_GETMODIFY, EM_SETLIMITTEXT, EM_SETMODIFY, ODS_FOCUS,
-                ODS_NOFOCUSRECT, ODS_SELECTED,
+                ODS_NOFOCUSRECT,
             },
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::*,
@@ -34,6 +40,9 @@ const DIRECTORY: usize = 110;
 const BROWSE: usize = 111;
 const FORMAT: usize = 112;
 const RESTORE: usize = 115;
+const RESTART_ADMIN: usize = 116;
+const ALWAYS_ADMIN: usize = 117;
+const AUTO_START: usize = 118;
 const RECORD: usize = 120;
 const DEFAULT_KEY: usize = 122;
 const CLEAR_KEY: usize = 124;
@@ -44,6 +53,7 @@ const CAPACITY: usize = 133;
 const CLEAR_HISTORY: usize = 134;
 const CLIPBOARD: usize = 135;
 const DEFAULTS: usize = 140;
+const APPEARANCE: usize = 150;
 const EDITS: [usize; 5] = [DIRECTORY, LIMIT, DAYS, CAPACITY, SEARCH];
 const SEARCH: usize = 10;
 const TAB: usize = 20;
@@ -78,7 +88,11 @@ pub enum Request {
     Pin(usize),
     Directory(String),
     Format(Format),
+    Appearance(Appearance),
     Restore,
+    RestartAdmin,
+    AlwaysAdmin,
+    AutoStart(bool),
     History,
     Limit(usize, String),
     Hotkey(usize, String),
@@ -100,8 +114,10 @@ impl Request {
                 extensions::change(settings, id, true);
             }
             Self::Format(value) => settings.format = value,
+            Self::Appearance(value) => settings.appearance = value,
             Self::Directory(path) => settings.save_directory = path,
             Self::Restore => settings.restore_pins = !settings.restore_pins,
+            Self::AlwaysAdmin => settings.run_as_admin = !settings.run_as_admin,
             Self::History => settings.history_enabled = !settings.history_enabled,
             Self::Hotkey(i, key) => {
                 if i == 0 {
@@ -125,7 +141,9 @@ impl Request {
                     }
                 }
             }
-            Self::Close | Self::ClearHistory => unreachable!(),
+            Self::Close | Self::ClearHistory | Self::RestartAdmin | Self::AutoStart(_) => {
+                unreachable!()
+            }
         }
         settings.validate()?;
         if !check_keys {
@@ -215,9 +233,13 @@ struct State {
     instance: HINSTANCE,
     controls: Vec<(usize, HWND)>,
     page: Cell<Page>,
+    pointer_at_tab: Cell<Option<POINT>>,
+    elevated: bool,
+    startup: Cell<Option<startup::Status>>,
     usage: Cell<Option<(usize, u64)>>,
     recording: Cell<Option<usize>>,
     settings: RefCell<Settings>,
+    theme: Cell<Theme>,
     font: Cell<HFONT>,
     items: RefCell<Vec<Entry>>,
 
@@ -268,6 +290,10 @@ impl Window {
     }
 
     pub fn new(instance: HINSTANCE, owner: HWND) -> Result<Self> {
+        Self::new_with_role(instance, owner, crate::admin::elevated())
+    }
+
+    fn new_with_role(instance: HINSTANCE, owner: HWND, elevated: bool) -> Result<Self> {
         unsafe {
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor)?;
@@ -302,9 +328,13 @@ impl Window {
                 instance,
                 controls: Vec::new(),
                 page: Cell::new(Page::General),
+                pointer_at_tab: Cell::default(),
+                elevated,
+                startup: Cell::default(),
                 usage: Cell::new(None),
                 recording: Cell::new(None),
                 settings: RefCell::default(),
+                theme: Cell::new(Theme::new(true)),
                 font: Cell::default(),
                 items: RefCell::default(),
 
@@ -330,7 +360,9 @@ impl Window {
                 )
             };
             let mut ids: Vec<_> = (NAV..NAV + PAGES.len())
-                .chain(DIRECTORY..=RESTORE)
+                .chain(APPEARANCE..APPEARANCE + Appearance::ALL.len())
+                .chain(DIRECTORY..FORMAT + Format::ALL.len())
+                .chain([AUTO_START, RESTORE, RESTART_ADMIN, ALWAYS_ADMIN])
                 .chain([
                     RECORD,
                     CLEAR_KEY,
@@ -396,6 +428,8 @@ impl Window {
         self.0.requests.borrow_mut().pop_front()
     }
     pub fn show(&self, page: Page) -> Result<()> {
+        // Keep the initial tab stop without showing a keyboard focus cue.
+        self.0.focus_cues(None);
         self.0.recording.set(None);
         self.0.page.set(page);
         self.0.refresh()?;
@@ -425,6 +459,20 @@ impl Window {
     }
 
     pub fn sync(&self, s: &Settings, usage: Option<(usize, u64)>) -> Result<()> {
+        let theme = Theme::new(s.appearance.light());
+        if self.0.theme.replace(theme) != theme {
+            use windows::Win32::Graphics::Dwm::*;
+            let dark = i32::from(!theme.light);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd(),
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark).cast(),
+                    size_of_val(&dark) as u32,
+                );
+            }
+        }
+        self.0.startup.set(startup::status().ok());
         self.0.usage.set(usage);
         self.0.settings.replace(s.clone());
         self.0
@@ -620,18 +668,43 @@ impl State {
             Request::Limit(id, value)
         })
     }
+
+    fn focus_cues(&self, pointer_at_tab: Option<POINT>) {
+        self.pointer_at_tab.set(pointer_at_tab);
+        let action = if pointer_at_tab.is_some() {
+            UIS_CLEAR
+        } else {
+            UIS_SET
+        };
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_CHANGEUISTATE,
+                Some(WPARAM((action | UISF_HIDEFOCUS << 16) as usize)),
+                None,
+            );
+        }
+    }
+
     fn key(&self, msg: &MSG) -> Result<bool> {
         let code = msg.wParam.0 as u32;
         let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if msg.message == WM_LBUTTONDOWN && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() } {
-            unsafe {
-                SendMessageW(
-                    self.hwnd,
-                    WM_CHANGEUISTATE,
-                    Some(WPARAM((UIS_SET | UISF_HIDEFOCUS << 16) as usize)),
-                    None,
-                );
-            }
+        let tab = msg.message == WM_KEYDOWN && code == u32::from(VK_TAB.0);
+        // Windows can post WM_MOUSEMOVE after a layout change with a stationary pointer.
+        let moved = msg.message == WM_MOUSEMOVE
+            && self
+                .pointer_at_tab
+                .get()
+                .is_some_and(|point| point != msg.pt);
+        if (tab
+            || moved
+            || matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            ))
+            && (msg.hwnd == self.hwnd || unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() })
+        {
+            self.focus_cues(tab.then_some(msg.pt));
         }
         if let Some(index) = self.recording.get() {
             if !(down || msg.message == WM_HOTKEY) {
@@ -726,6 +799,9 @@ impl State {
         if let Some(&format) = Format::ALL.get(id.wrapping_sub(FORMAT)) {
             return self.send(Request::Format(format));
         }
+        if let Some(&appearance) = Appearance::ALL.get(id.wrapping_sub(APPEARANCE)) {
+            return self.send(Request::Appearance(appearance));
+        }
         if (RECORD..RECORD + 2).contains(&id) {
             self.recording.set(Some(id - RECORD));
             return self.refresh();
@@ -750,11 +826,16 @@ impl State {
                 Request::Directory(path)
             }
             RESTORE => Request::Restore,
+            AUTO_START => Request::AutoStart(self.startup.get() != Some(startup::Status::On)),
+            RESTART_ADMIN if !self.elevated => Request::RestartAdmin,
+            ALWAYS_ADMIN => Request::AlwaysAdmin,
             CLIPBOARD => Request::Toggle(4),
             HISTORY => Request::History,
             CLEAR_HISTORY | DEFAULTS => {
                 let prompt = if id == DEFAULTS {
-                    w!("将所有设置和内置扩展开关恢复为默认值？快捷键和历史保留规则也会恢复默认值。")
+                    w!(
+                        "将所有设置和内置扩展开关恢复为默认值？开机启动和始终以管理员身份运行也会关闭。"
+                    )
                 } else {
                     w!("清空所有截图历史？此操作无法撤销，不影响单独保存的图片。")
                 };
@@ -875,6 +956,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
         let result = match msg {
+            WM_CTLCOLOREDIT => {
+                let dc = HDC(wp.0 as _);
+                let theme = state.theme.get();
+                let bg = crate::popup::color(theme.bg);
+                SetTextColor(dc, crate::popup::color(theme.text));
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
             WM_SETCURSOR
                 if lp.0 as u32 & 0xffff == HTCLIENT
                     && state
@@ -909,10 +999,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DRAWITEM if lp.0 != 0 => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
                 state.blit(item.hDC, item.rcItem, Some(item.hwndItem));
-                if item.itemState.0 & ODS_SELECTED.0 != 0
-                    || item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0
+                if item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0
+                    && let Some(canvas) = state.canvas.borrow().as_ref()
                 {
-                    let _ = DrawFocusRect(item.hDC, &item.rcItem);
+                    canvas.focus_ring(item.hDC, item.rcItem);
                 }
                 return LRESULT(1);
             }
@@ -937,37 +1027,87 @@ mod tests {
     use super::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-    fn export_preview(surface: &Surface, path: std::ffi::OsString) {
-        unsafe {
-            let mut bitmap = DIBSECTION::default();
-            let size = GetObjectW(
-                GetCurrentObject(surface.dc, OBJ_BITMAP),
-                size_of::<DIBSECTION>() as i32,
-                Some((&raw mut bitmap).cast()),
-            );
-            assert_eq!(size, size_of::<DIBSECTION>() as i32);
-            let bm = bitmap.dsBm;
-            assert_eq!(bm.bmWidthBytes, bm.bmWidth * 4);
-            assert!(!bm.bmBits.is_null());
-            let _ = GdiFlush();
-            let mut bytes = std::slice::from_raw_parts(
-                bm.bmBits.cast::<u8>(),
-                bm.bmWidthBytes as usize * bm.bmHeight.unsigned_abs() as usize,
-            )
-            .to_vec();
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-                pixel[3] = 255;
+    use crate::pin::export_preview;
+
+    fn check_navigation_focus(panel: &Window) -> Result<()> {
+        let hwnd = panel.hwnd();
+        let general = panel.0.control(NAV);
+        let keys = panel.0.control(NAV + 1);
+        // Paint the native child too. The panel's backing surface alone
+        // doesn't include the overlay drawn by WM_DRAWITEM.
+        let check = |button: HWND, name: &str, visible: bool| -> Result<()> {
+            unsafe {
+                assert_eq!(GetFocus(), button, "{name}");
+                let mut rect = RECT::default();
+                GetClientRect(button, &mut rect)?;
+                let surface = Surface::new(SIZE {
+                    cx: rect.right,
+                    cy: rect.bottom,
+                })?;
+                SendMessageW(
+                    button,
+                    WM_PRINTCLIENT,
+                    Some(WPARAM(surface.dc.0 as usize)),
+                    Some(LPARAM(PRF_CLIENT as isize)),
+                );
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    export_preview(
+                        &surface,
+                        std::path::PathBuf::from(dir)
+                            .join(format!("{name}.png"))
+                            .into_os_string(),
+                    );
+                }
+                let ring = (0..rect.bottom / 4).any(|y| {
+                    GetPixel(surface.dc, rect.right / 2, y) == crate::popup::color(paint::FOCUS)
+                });
+                assert_eq!(ring, visible, "{name}");
             }
-            image::save_buffer(
-                path,
-                &bytes,
-                bm.bmWidth as u32,
-                bm.bmHeight.unsigned_abs(),
-                image::ColorType::Rgba8,
-            )
-            .unwrap();
+            Ok(())
+        };
+        panel.show(Page::General)?;
+        check(general, "initial", false)?;
+        let tab = MSG {
+            hwnd: general,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_TAB.0 as usize),
+            ..Default::default()
+        };
+        assert!(!panel.handle_key(&tab));
+        unsafe {
+            assert!(IsDialogMessageW(hwnd, &tab).as_bool());
         }
+        check(keys, "keyboard", true)?;
+        unsafe {
+            let previous = GetNextDlgTabItem(hwnd, Some(keys), true)?;
+            let _ = SetFocus(Some(previous));
+        }
+        check(general, "backward", true)?;
+        let mut pointer = MSG {
+            hwnd: general,
+            message: WM_MOUSEMOVE,
+            pt: tab.pt,
+            ..Default::default()
+        };
+        assert!(!panel.handle_key(&pointer));
+        check(general, "stationary", true)?;
+        pointer.pt.x += 5;
+        assert!(!panel.handle_key(&pointer));
+        check(general, "hover", false)?;
+        assert!(!panel.handle_key(&tab));
+        assert!(!panel.handle_key(&MSG {
+            hwnd: general,
+            message: WM_LBUTTONDOWN,
+            ..Default::default()
+        }));
+        check(general, "mouse", false)?;
+        assert!(!panel.handle_key(&tab));
+        panel.show(Page::General)?;
+        check(general, "reopened", false)?;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1001,6 +1141,10 @@ mod tests {
         Request::Format(Format::Jpeg).update(&mut s)?;
         Request::Pin(0).update(&mut s)?;
         Request::Restore.update(&mut s)?;
+        Request::AlwaysAdmin.update(&mut s)?;
+        Request::Appearance(Appearance::Dark).update(&mut s)?;
+        assert!(s.run_as_admin);
+        assert!(!s.appearance.light());
         Request::Toggle(4).update(&mut s)?;
         assert_eq!(s.format, Format::Jpeg);
         assert_eq!(s.history_limit, 100);
@@ -1017,7 +1161,7 @@ mod tests {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             Window::register(instance)?;
-            let panel = Window::new(instance, HWND::default())?;
+            let panel = Window::new_with_role(instance, HWND::default(), false)?;
             let hwnd = panel.hwnd();
             let mut settings = Settings::default();
             let control = |id| panel.0.control(id);
@@ -1027,22 +1171,64 @@ mod tests {
                 SendMessageW(control(id), BM_CLICK, None, None);
             };
             panel.sync(&settings, Some((0, 0)))?;
-            for (i, name) in ["settings", "hotkeys", "history", "extensions", "about"]
-                .iter()
-                .enumerate()
-            {
-                click(NAV + i);
-                assert_eq!(panel.0.page.get() as usize, i);
-                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
-                    let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
-                    export_preview(
-                        panel.0.surface.borrow().as_ref().unwrap(),
-                        path.into_os_string(),
-                    );
+            check_navigation_focus(&panel)?;
+            assert!(panel.0.theme.get().light);
+            for (choice, light, suffix) in [
+                (Appearance::System, icon::light_apps(), "-system"),
+                (Appearance::Dark, false, "-dark"),
+                (Appearance::Light, true, ""),
+            ] {
+                click(NAV);
+                click(APPEARANCE + choice as usize);
+                let request = panel.next_request().unwrap();
+                assert_eq!(request, Request::Appearance(choice));
+                request.update(&mut settings)?;
+                panel.sync(&settings, Some((0, 0)))?;
+                // Keep previews independent of the test executable's path.
+                panel.0.startup.set(Some(startup::Status::Off));
+                let theme = Theme::new(light);
+                assert_eq!(panel.0.theme.get().light, light);
+                let dc = panel.0.surface.borrow().as_ref().unwrap().dc;
+                assert_eq!(GetPixel(dc, 3, 3), crate::popup::color(theme.bg));
+                let saved = SaveDC(dc);
+                SendMessageW(
+                    hwnd,
+                    WM_CTLCOLOREDIT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(control(DIRECTORY).0 as isize)),
+                );
+                assert_eq!(GetTextColor(dc), crate::popup::color(theme.text));
+                assert_eq!(GetBkColor(dc), crate::popup::color(theme.bg));
+                let _ = RestoreDC(dc, saved);
+                for (i, name) in ["settings", "hotkeys", "history", "extensions", "about"]
+                    .iter()
+                    .enumerate()
+                {
+                    click(NAV + i);
+                    assert_eq!(panel.0.page.get() as usize, i);
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        let path =
+                            std::path::PathBuf::from(dir).join(format!("{name}{suffix}.png"));
+                        export_preview(
+                            panel.0.surface.borrow().as_ref().unwrap(),
+                            path.into_os_string(),
+                        );
+                    }
                 }
             }
             click(NAV);
             assert!(visible(DIRECTORY) && !visible(SEARCH));
+            click(RESTART_ADMIN);
+            assert_eq!(panel.next_request(), Some(Request::RestartAdmin));
+            click(ALWAYS_ADMIN);
+            assert_eq!(panel.next_request(), Some(Request::AlwaysAdmin));
+            click(AUTO_START);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::AutoStart(
+                    panel.0.startup.get() != Some(startup::Status::On)
+                ))
+            );
             assert!(!visible(FORMAT + 2));
             click(FORMAT);
             assert_eq!(panel.next_request(), Some(Request::Format(Format::Png)));
@@ -1102,8 +1288,25 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::Close));
             drop(panel);
             assert!(!IsWindow(Some(hwnd)).as_bool());
-            let reopened = Window::new(instance, HWND::default())?;
+            let reopened = Window::new_with_role(instance, HWND::default(), true)?;
+            settings.run_as_admin = true;
             reopened.sync(&settings, None)?;
+            assert_eq!(
+                GetWindowLongW(reopened.0.control(RESTART_ADMIN), GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0
+            );
+            reopened.0.startup.set(Some(startup::Status::On));
+            reopened.0.refresh()?;
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    reopened.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("settings-admin.png")
+                        .into_os_string(),
+                );
+            }
+            SendMessageW(reopened.0.control(AUTO_START), BM_CLICK, None, None);
+            assert_eq!(reopened.next_request(), Some(Request::AutoStart(false)));
             assert!(reopened.next_request().is_none());
         }
         Ok(())

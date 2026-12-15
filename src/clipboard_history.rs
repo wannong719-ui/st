@@ -117,10 +117,14 @@ pub struct History {
 }
 
 impl History {
-    pub fn open(settings: &Settings) -> Result<Self> {
+    pub(crate) fn directory() -> Result<PathBuf> {
         let base =
             std::env::var_os("LOCALAPPDATA").ok_or_else(|| error("无法定位剪贴板历史目录"))?;
-        Self::at(PathBuf::from(base).join("ST").join("clipboard"), settings)
+        Ok(PathBuf::from(base).join("ST").join("clipboard"))
+    }
+
+    pub fn open(settings: &Settings) -> Result<Self> {
+        Self::at(Self::directory()?, settings)
     }
 
     fn at(directory: PathBuf, settings: &Settings) -> Result<Self> {

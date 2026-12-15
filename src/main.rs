@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod admin;
 mod annotation;
 mod capture;
 mod clipboard;
@@ -12,15 +13,18 @@ mod ocr;
 mod output;
 mod overlay;
 mod pin;
+mod popup;
 #[cfg(feature = "legacy-tools")]
 mod recording;
 mod regions;
 #[cfg(feature = "legacy-tools")]
 mod scroll_capture;
 mod settings;
+mod startup;
 mod toolbar;
 #[cfg(feature = "legacy-tools")]
 mod translation;
+mod tray;
 
 use capture::Frame;
 use overlay::{
@@ -80,6 +84,14 @@ const MENU_EXTENSIONS: usize = 18;
 const PIN_BACKUP_TIMER: usize = 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 9;
 const WM_START_MODE: u32 = WM_APP + 10;
+const START_MODES: [&str; 6] = [
+    "--snip",
+    "--fullscreen",
+    "--desktop",
+    "--pin",
+    "--extensions",
+    "--settings",
+];
 const WM_OCR_READY: u32 = WM_APP + 11;
 #[cfg(feature = "legacy-tools")]
 const WM_SCROLL_READY: u32 = WM_APP + 13;
@@ -108,6 +120,11 @@ enum HostEvent {
     OcrReady,
     ClipboardChanged,
     ShowClipboard,
+    History {
+        window: isize,
+        action: history::Action,
+        id: Option<String>,
+    },
     ClipboardCommand {
         action: usize,
         window: isize,
@@ -149,8 +166,22 @@ enum HostEvent {
     Quit,
 }
 
+// TrackPopupMenu dispatches window messages but blocks App's event queue.
+// Keep the capture here until the menu returns control to App.
+enum TrayCapture {
+    Inactive,
+    Armed,
+    Started(std::io::Result<Pending<CaptureScene>>),
+}
+
+enum TrayAction {
+    Command(usize),
+    Capture(std::io::Result<Pending<CaptureScene>>),
+}
+
 thread_local! {
     static HOST_EVENTS: RefCell<VecDeque<HostEvent>> = const { RefCell::new(VecDeque::new()) };
+    static TRAY_CAPTURE: RefCell<TrayCapture> = const { RefCell::new(TrayCapture::Inactive) };
 }
 
 fn main() {
@@ -207,22 +238,15 @@ fn run() -> Result<()> {
     }
 
     let arguments: Vec<_> = std::env::args().collect();
-    let startup = if arguments.iter().any(|arg| arg == "--snip") {
-        1
-    } else if arguments.iter().any(|arg| arg == "--fullscreen") {
-        2
-    } else if arguments.iter().any(|arg| arg == "--desktop") {
-        3
-    } else if arguments.iter().any(|arg| arg == "--pin") {
-        4
-    } else if arguments.iter().any(|arg| arg == "--extensions") {
-        5
-    } else if arguments.iter().any(|arg| arg == "--settings") {
-        6
-    } else {
-        0
-    };
-    let Some(_instance) = settings::SingleInstance::enter()? else {
+    let startup = START_MODES
+        .iter()
+        .position(|flag| arguments.iter().any(|arg| arg == flag))
+        .map_or(0, |i| i + 1);
+    let restarting = arguments.iter().any(|arg| arg == admin::RESTART);
+    let Some(_instance) = settings::SingleInstance::enter(restarting)? else {
+        if arguments.iter().any(|arg| arg == startup::FLAG) {
+            return Ok(());
+        }
         for _ in 0..20 {
             if let Ok(host) = unsafe { FindWindowW(HOST_CLASS, w!("ST")) } {
                 unsafe {
@@ -250,7 +274,18 @@ fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
     let _apartment = ComApartment;
-    let mut app = App::new()?;
+    let options = settings::Settings::load().unwrap_or_else(|error| {
+        report_error(None, "读取设置失败，已使用默认设置", &error);
+        settings::Settings::default()
+    });
+    if admin::should_request(options.run_as_admin, restarting, admin::elevated()) {
+        match admin::restart(HWND::default(), startup) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => report_error(None, "无法以管理员身份启动，将以普通权限运行", &error),
+        }
+    }
+    let mut app = App::new(options)?;
     match startup {
         1 => app.start_capture(),
         2 => app.start_capture_with(CaptureMode::CurrentMonitor),
@@ -293,6 +328,7 @@ struct App {
     settings_window: Option<settings::Window>,
 
     history: Option<history::History>,
+    history_window: Option<history::Window>,
     clipboard_history: Option<clipboard_history::History>,
     clipboard_window: Option<clipboard_history::Window>,
     #[cfg(feature = "legacy-tools")]
@@ -329,8 +365,34 @@ fn capture_scene(
     })
 }
 
+fn spawn_capture(
+    hwnd: HWND,
+    monitor: Option<POINT>,
+    fullscreen: bool,
+    previous: Option<RECT>,
+) -> std::io::Result<Pending<CaptureScene>> {
+    let (sender, receiver) = channel();
+    let host = hwnd.0 as usize;
+    let worker = std::thread::Builder::new()
+        .name("desktop-capture".into())
+        .spawn(move || {
+            let result = capture_scene(monitor, fullscreen, previous);
+            if sender.send(result).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(host as *mut _)),
+                        WM_CAPTURE_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        })?;
+    Ok(Pending { receiver, worker })
+}
+
 impl App {
-    fn new() -> Result<Self> {
+    fn new(options: settings::Settings) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let icon = icon::application(instance)?;
@@ -349,6 +411,7 @@ impl App {
             ocr::register(instance)?;
             #[cfg(feature = "legacy-tools")]
             scroll_capture::Session::register(instance)?;
+            history::Window::register(instance)?;
             clipboard_history::Window::register(instance)?;
             #[cfg(feature = "legacy-tools")]
             translation::Window::register(instance)?;
@@ -380,13 +443,13 @@ impl App {
                 hIcon: icon::tray(instance).unwrap_or(icon),
                 ..Default::default()
             };
-            let options = match settings::Settings::load() {
-                Ok(options) => options,
-                Err(error) => {
-                    report_error(Some(hwnd), "读取设置失败，已使用默认设置", &error);
-                    settings::Settings::default()
+            if admin::elevated() {
+                // Let a normal second launch activate the existing instance. These
+                // two messages only select built-in actions, never paths or pointers.
+                for message in [WM_SHOW_SETTINGS, WM_START_MODE] {
+                    ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None)?;
                 }
-            };
+            }
             set_tray_tip(&mut tray, &options);
             if !Shell_NotifyIconW(NIM_ADD, &tray).as_bool() {
                 let error = Error::from_thread();
@@ -448,6 +511,7 @@ impl App {
                 settings_window: None,
 
                 history,
+                history_window: None,
                 clipboard_history,
                 clipboard_window: None,
                 #[cfg(feature = "legacy-tools")]
@@ -519,6 +583,12 @@ impl App {
                         HostEvent::OcrReady => self.ocr_ready(),
                         HostEvent::ClipboardChanged => self.clipboard_changed(),
                         HostEvent::ShowClipboard => self.show_clipboard(),
+                        HostEvent::History { window, action, id } => {
+                            if let Err(error) = self.history_command(window, action, id.as_deref())
+                            {
+                                report_error(Some(self.hwnd), "截图历史操作失败", &error);
+                            }
+                        }
                         HostEvent::ClipboardCommand { action, window } => {
                             self.clipboard_command(action, window)
                         }
@@ -558,6 +628,9 @@ impl App {
                         HostEvent::CaptureReady => self.capture_ready(),
                         HostEvent::SnipDone { action, window } => self.snip_done(action, window),
                         HostEvent::RefreshTray { restore } => {
+                            if self.options.borrow().appearance == settings::Appearance::System {
+                                self.sync_settings();
+                            }
                             let icon = icon::tray(self.instance).unwrap_or(self.tray.hIcon);
                             if restore || icon != self.tray.hIcon {
                                 let mut tray = self.tray;
@@ -632,29 +705,13 @@ impl App {
         } else {
             None
         };
-        let (sender, receiver) = channel();
-        let host = self.hwnd.0 as usize;
-        let worker = std::thread::Builder::new()
-            .name("desktop-capture".into())
-            .spawn(move || {
-                let result = capture_scene(
-                    monitor,
-                    matches!(mode, CaptureMode::CurrentMonitor | CaptureMode::Desktop),
-                    previous,
-                );
-                if sender.send(result).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(host as *mut _)),
-                            WM_CAPTURE_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        match worker {
-            Ok(worker) => self.pending = Some(Pending { receiver, worker }),
+        let fullscreen = matches!(mode, CaptureMode::CurrentMonitor | CaptureMode::Desktop);
+        self.accept_capture(spawn_capture(self.hwnd, monitor, fullscreen, previous));
+    }
+
+    fn accept_capture(&mut self, task: std::io::Result<Pending<CaptureScene>>) {
+        match task {
+            Ok(pending) => self.pending = Some(pending),
             Err(error) => report_error(
                 Some(self.hwnd),
                 "无法启动截图任务",
@@ -672,6 +729,8 @@ impl App {
         };
         let _ = pending.worker.join();
         match result.and_then(|scene| {
+            // The frozen desktop already includes the history panel.
+            self.history_window = None;
             Overlay::show(
                 self.instance,
                 self.hwnd,
@@ -826,14 +885,18 @@ impl App {
         )
     }
 
-    fn show_canvas(&mut self, transparent: bool, image: bool) {
+    fn capture_busy(&self) -> bool {
         let busy = self.overlay.is_some() || self.pending.is_some();
         #[cfg(feature = "legacy-tools")]
         let busy = busy
             || self.scroll.is_some()
             || self.recording.is_some()
             || self.pending_recording.is_some();
-        if busy {
+        busy
+    }
+
+    fn show_canvas(&mut self, transparent: bool, image: bool) {
+        if self.capture_busy() {
             self.start_capture_with(CaptureMode::Region);
             return;
         }
@@ -1014,51 +1077,86 @@ impl App {
         self.sync_settings();
     }
 
-    fn history_menu(&mut self) -> Result<()> {
-        use history::Action;
+    fn show_history(&mut self) -> Result<()> {
         let Some(history) = &mut self.history else {
             self.notify("截图历史暂不可用");
             return Ok(());
         };
-        let options = self.options.borrow().clone();
+        let options = self.options.borrow();
         history.prune(&options)?;
-        let Some((action, index)) = history.menu(self.hwnd)? else {
+        self.history_window = Some(history::Window::show(
+            self.instance,
+            self.hwnd,
+            history,
+            &options,
+        )?);
+        Ok(())
+    }
+
+    fn history_command(
+        &mut self,
+        window: isize,
+        action: history::Action,
+        id: Option<&str>,
+    ) -> Result<()> {
+        use history::Action;
+        if !self
+            .history_window
+            .as_ref()
+            .is_some_and(|w| w.hwnd().0 as isize == window)
+        {
+            return Ok(());
+        }
+        if action != Action::Delete {
+            self.history_window = None;
+        }
+        if action == Action::Manage {
+            self.show_settings(settings::Page::History);
+            return Ok(());
+        }
+        let Some(history) = &mut self.history else {
             return Ok(());
         };
+        if action == Action::Clear {
+            if unsafe {
+                MessageBoxW(
+                    Some(self.hwnd),
+                    w!("清空所有截图历史？已单独保存的图片不会被删除。"),
+                    w!("截图历史"),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            } == IDYES
+            {
+                history.delete(None)?;
+                self.sync_settings();
+            }
+            return Ok(());
+        }
+        // Resolve the snapshot by ID so a stale click cannot act on a new row.
+        let Some(index) = id.and_then(|id| history.index_of(id)) else {
+            return Ok(());
+        };
+        if action == Action::Delete {
+            history.delete(Some(index))?;
+            if let Some(panel) = &self.history_window {
+                panel.refresh(history);
+            }
+            self.sync_settings();
+            return Ok(());
+        }
+        let image = history.load(index)?;
         match action {
-            Action::Delete => history.delete(Some(index)),
-            Action::Clear => {
-                if unsafe {
-                    MessageBoxW(
-                        Some(self.hwnd),
-                        w!("清空所有截图历史？"),
-                        w!("截图历史"),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
-                } == IDYES
-                {
-                    history.delete(None)?;
-                }
+            Action::Copy => self.copy_image(&image),
+            Action::Pin => {
+                self.pin_image(image);
                 Ok(())
             }
-            action => {
-                let image = history.load(index)?;
-                match action {
-                    Action::Copy => self.copy_image(&image),
-                    Action::Save => output::save_image(
-                        self.hwnd,
-                        &image,
-                        options.format,
-                        &options.save_directory,
-                    )
-                    .map(|_| ()),
-                    Action::Pin => {
-                        self.pin_image(image);
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                }
+            Action::Save => {
+                let options = self.options.borrow().clone();
+                output::save_image(self.hwnd, &image, options.format, &options.save_directory)
+                    .map(|_| ())
             }
+            _ => Ok(()),
         }
     }
 
@@ -1403,12 +1501,41 @@ impl App {
         let Some(change) = window.next_request() else {
             return;
         };
+        let reset = change == Request::Defaults;
         let result = match change {
             Request::Close => {
                 self.settings_window = None;
                 return;
             }
+            Request::RestartAdmin => {
+                if self.capture_busy() || self.pending_ocr.is_some() {
+                    self.notify("请先结束截图、画布或识别任务，再重新启动 ST");
+                } else if !admin::elevated() {
+                    if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
+                        && pin::has_open_pins(self.hwnd)
+                        && unsafe {
+                            MessageBoxW(
+                                Some(hwnd),
+                                w!("当前贴图无法自动恢复，重启将关闭这些贴图。仍要继续吗？"),
+                                w!("重新启动 ST"),
+                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                            )
+                        } != IDYES
+                    {
+                        return;
+                    }
+                    match admin::restart(hwnd, 6) {
+                        Ok(true) => {
+                            HOST_EVENTS.with_borrow_mut(|events| events.push_front(HostEvent::Quit))
+                        }
+                        Ok(false) => {}
+                        Err(err) => report_error(Some(hwnd), "无法以管理员身份重新启动", &err),
+                    }
+                }
+                return;
+            }
             Request::ClearHistory => self.history.as_mut().map_or(Ok(()), |h| h.delete(None)),
+            Request::AutoStart(enabled) => startup::set(enabled),
             change => {
                 let mut updated = self.options.borrow().clone();
                 change
@@ -1416,6 +1543,12 @@ impl App {
                     .and_then(|()| self.apply_settings(updated))
             }
         };
+        if reset
+            && result.is_ok()
+            && let Err(err) = startup::set(false)
+        {
+            report_error(Some(hwnd), "其他设置已重置，未能关闭开机启动", &err);
+        }
         self.sync_settings();
         if let Err(err) = result {
             report_error(Some(hwnd), "更改未保存，已恢复原设置", &err);
@@ -1572,122 +1705,53 @@ impl App {
     }
 
     fn tray_menu(&mut self) -> Result<usize> {
-        unsafe {
-            let menu = CreatePopupMenu()?;
-            let (capture_label, pin_label) = {
-                let options = self.options.borrow();
-                let name = |label: &str, key: &str| {
-                    if key.is_empty() {
-                        label.to_owned()
-                    } else {
-                        format!("{label} ({key})")
-                    }
-                };
-                (
-                    name("截图", &options.capture_hotkey)
-                        .encode_utf16()
-                        .chain(Some(0))
-                        .collect::<Vec<_>>(),
-                    name("贴出剪贴板图片", &options.pin_hotkey)
-                        .encode_utf16()
-                        .chain(Some(0))
-                        .collect::<Vec<_>>(),
-                )
-            };
-            let prefs = self.options.borrow().extensions;
-            let clipboard = self.options.borrow().clipboard_history;
-            let prepared = [
-                (MENU_SNIP, PCWSTR(capture_label.as_ptr())),
-                (MENU_FULLSCREEN, w!("当前显示器全屏截图")),
-                (MENU_DESKTOP, w!("整个虚拟桌面截图")),
-                (MENU_PREVIOUS, w!("恢复上次选区")),
-                (MENU_HISTORY, w!("截图历史…")),
-                (MENU_CLIPBOARD, w!("剪贴板历史…")),
-                #[cfg(feature = "legacy-tools")]
-                (MENU_TRANSLATION, w!("翻译剪贴板文字…")),
-                (MENU_DESKTOP_CANVAS, w!("桌面演示画布")),
-                (MENU_WHITEBOARD, w!("白板")),
-                (MENU_IMAGE_CANVAS, w!("图片画布…")),
-                (MENU_PIN, PCWSTR(pin_label.as_ptr())),
-                (MENU_OPEN_IMAGE, w!("导入图片并贴图…")),
-                (MENU_OCR_IMAGE, w!("打开图片并识别…")),
-                (MENU_RESTORE_PINS, w!("恢复贴图鼠标交互")),
-                (MENU_REVEAL_PINS, w!("显示所有贴图")),
-                (MENU_EXTENSIONS, w!("扩展管理…")),
-                (MENU_SETTINGS, w!("设置…")),
-                (MENU_EXIT, w!("退出")),
-            ]
-            .into_iter()
-            .filter(|(id, _)| match *id {
-                MENU_OCR_IMAGE => prefs.ocr.enabled,
-                MENU_CLIPBOARD => clipboard,
-                #[cfg(feature = "legacy-tools")]
-                MENU_TRANSLATION => prefs.translation,
-                MENU_WHITEBOARD | MENU_IMAGE_CANVAS | MENU_DESKTOP_CANVAS => prefs.canvas,
-                _ => true,
-            })
-            .try_for_each(|(id, name)| AppendMenuW(menu, MF_STRING, id, name));
-            if let Err(error) = prepared {
-                let _ = DestroyMenu(menu);
-                return Err(error);
+        let options = self.options.borrow().clone();
+        let action = match tray::show(self.hwnd, &options, !self.capture_busy())? {
+            TrayAction::Command(id) => id,
+            TrayAction::Capture(task) => {
+                self.accept_capture(task);
+                return Ok(0);
             }
-            let mut position = POINT::default();
-            let result = GetCursorPos(&mut position).map(|_| {
-                let _ = SetForegroundWindow(self.hwnd);
-                TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    position.x,
-                    position.y,
-                    None,
-                    self.hwnd,
-                    None,
-                )
-                .0 as usize
-            });
-            let _ = DestroyMenu(menu);
-            let action = result?;
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            match action {
-                MENU_SNIP => self.start_capture(),
-                MENU_FULLSCREEN => self.start_capture_with(CaptureMode::CurrentMonitor),
-                MENU_DESKTOP => self.start_capture_with(CaptureMode::Desktop),
-                MENU_PREVIOUS => self.start_capture_with(CaptureMode::Previous),
-                MENU_HISTORY => {
-                    if let Err(error) = self.history_menu() {
-                        report_error(Some(self.hwnd), "截图历史操作失败", &error);
-                    }
-                    self.sync_settings();
+        };
+        match action {
+            MENU_SNIP => self.start_capture(),
+            MENU_FULLSCREEN => self.start_capture_with(CaptureMode::CurrentMonitor),
+            MENU_DESKTOP => self.start_capture_with(CaptureMode::Desktop),
+            MENU_PREVIOUS => self.start_capture_with(CaptureMode::Previous),
+            MENU_HISTORY => {
+                if let Err(error) = self.show_history() {
+                    report_error(Some(self.hwnd), "截图历史操作失败", &error);
                 }
-                MENU_CLIPBOARD => self.show_clipboard(),
-                #[cfg(feature = "legacy-tools")]
-                MENU_TRANSLATION => self.translate_clipboard(),
-                MENU_DESKTOP_CANVAS => self.show_canvas(true, false),
-                MENU_WHITEBOARD => self.show_canvas(false, false),
-                MENU_IMAGE_CANVAS => self.show_canvas(false, true),
-                MENU_PIN => self.pin_from_clipboard(),
-                MENU_OPEN_IMAGE => match output::open_image(self.hwnd) {
-                    Ok(Some(frame)) => self.pin_image(frame),
-                    Ok(None) => {}
-                    Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
-                },
-                MENU_OCR_IMAGE => match output::open_image(self.hwnd) {
-                    Ok(Some(frame)) => self.start_ocr(frame),
-                    Ok(None) => {}
-                    Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
-                },
-                MENU_RESTORE_PINS => {
-                    if let Err(error) = pin::restore_interaction(self.hwnd) {
-                        report_error(Some(self.hwnd), "恢复贴图交互失败", &error);
-                    }
-                }
-                MENU_SETTINGS => self.show_settings(settings::Page::General),
-                MENU_EXTENSIONS => self.show_settings(settings::Page::Extensions),
-                MENU_REVEAL_PINS => pin::reveal_all(self.hwnd),
-                _ => {}
+                self.sync_settings();
             }
-            Ok(action)
+            MENU_CLIPBOARD => self.show_clipboard(),
+            #[cfg(feature = "legacy-tools")]
+            MENU_TRANSLATION => self.translate_clipboard(),
+            MENU_DESKTOP_CANVAS => self.show_canvas(true, false),
+            MENU_WHITEBOARD => self.show_canvas(false, false),
+            MENU_IMAGE_CANVAS => self.show_canvas(false, true),
+            MENU_PIN => self.pin_from_clipboard(),
+            MENU_OPEN_IMAGE => match output::open_image(self.hwnd) {
+                Ok(Some(frame)) => self.pin_image(frame),
+                Ok(None) => {}
+                Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
+            },
+            MENU_OCR_IMAGE => match output::open_image(self.hwnd) {
+                Ok(Some(frame)) => self.start_ocr(frame),
+                Ok(None) => {}
+                Err(error) => report_error(Some(self.hwnd), "打开图片失败", &error),
+            },
+            MENU_RESTORE_PINS => {
+                if let Err(error) = pin::restore_interaction(self.hwnd) {
+                    report_error(Some(self.hwnd), "恢复贴图交互失败", &error);
+                }
+            }
+            MENU_SETTINGS => self.show_settings(settings::Page::General),
+            MENU_EXTENSIONS => self.show_settings(settings::Page::Extensions),
+            MENU_REVEAL_PINS => pin::reveal_all(self.hwnd),
+            _ => {}
         }
+        Ok(action)
     }
 }
 
@@ -1701,6 +1765,7 @@ impl Drop for App {
             self.recording = None;
             self.translation_window = None;
         }
+        self.history_window = None;
         self.clipboard_window = None;
         self.settings_window = None;
 
@@ -1737,6 +1802,28 @@ impl Drop for App {
     }
 }
 
+fn track_tray_menu(hwnd: HWND, menu: HMENU, position: POINT, can_capture: bool) -> TrayAction {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if can_capture {
+            TRAY_CAPTURE.replace(TrayCapture::Armed);
+        }
+        let action = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            position.x,
+            position.y,
+            None,
+            hwnd,
+            None,
+        );
+        match TRAY_CAPTURE.replace(TrayCapture::Inactive) {
+            TrayCapture::Started(task) => TrayAction::Capture(task),
+            _ => TrayAction::Command(action.0 as usize),
+        }
+    }
+}
+
 unsafe extern "system" fn host_proc(
     hwnd: HWND,
     message: u32,
@@ -1744,6 +1831,12 @@ unsafe extern "system" fn host_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if matches!(message, WM_MEASUREITEM | WM_DRAWITEM)
+            && wparam.0 == 0
+            && tray::paint(message, lparam)
+        {
+            return LRESULT(1);
+        }
         if message == WM_DESTROY {
             PostQuitMessage(0);
             return LRESULT(0);
@@ -1787,7 +1880,21 @@ unsafe extern "system" fn host_proc(
             },
             #[cfg(feature = "legacy-tools")]
             WM_RECORD_READY => HostEvent::RecordingReady,
-            WM_HOTKEY if wparam.0 == HOTKEY_SNIP as usize => HostEvent::StartCapture,
+            WM_HOTKEY if wparam.0 == HOTKEY_SNIP as usize => {
+                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Armed)) {
+                    let task = spawn_capture(hwnd, None, false, None);
+                    let failed = task.is_err();
+                    TRAY_CAPTURE.replace(TrayCapture::Started(task));
+                    if failed {
+                        let _ = EndMenu();
+                    }
+                    return LRESULT(0);
+                }
+                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Started(_))) {
+                    return LRESULT(0);
+                }
+                HostEvent::StartCapture
+            }
             WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PastePin,
             WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,
             #[cfg(feature = "legacy-tools")]
@@ -1805,7 +1912,13 @@ unsafe extern "system" fn host_proc(
             },
             WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => HostEvent::StartCapture,
             WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => HostEvent::TrayMenu,
-            WM_CAPTURE_READY => HostEvent::CaptureReady,
+            WM_CAPTURE_READY => {
+                // Keep the popup on screen through both pixel and window capture.
+                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Started(_))) {
+                    let _ = EndMenu();
+                }
+                HostEvent::CaptureReady
+            }
             WM_SNIP_DONE => HostEvent::SnipDone {
                 action: wparam.0,
                 window: lparam.0,
@@ -1892,5 +2005,215 @@ fn set_tray_tip(tray: &mut NOTIFYICONDATAW, options: &settings::Settings) {
     tray.szTip.fill(0);
     for (dst, unit) in tray.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
         *dst = unit;
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "opens a native popup and captures the Windows desktop"]
+    fn capture_hotkey_freezes_visible_tray_menu() -> Result<()> {
+        unsafe extern "system" fn on_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), id);
+                if id == 2 {
+                    for _ in 0..2 {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_HOTKEY,
+                            WPARAM(HOTKEY_SNIP as usize),
+                            LPARAM((VK_F1.0 as isize) << 16),
+                        );
+                    }
+                } else {
+                    let _ = EndMenu();
+                }
+            }
+        }
+
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(host_proc),
+                hInstance: instance,
+                lpszClassName: w!("StTestTrayMenu"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                w!("ST test"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let mut work = RECT::default();
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&raw mut work).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )?;
+            for (case, expand, light, left) in [
+                ("tray", false, true, false),
+                ("more", true, true, false),
+                ("dark", true, false, false),
+                ("dark-left", true, false, true),
+            ] {
+                let origin = POINT {
+                    x: if left {
+                        work.right - 258
+                    } else {
+                        work.left + 100
+                    },
+                    y: work.top + 100,
+                };
+                let mut options = settings::Settings::default();
+                options.extensions.ocr.enabled = false;
+                let menu = tray::Menu::new(&options, 1., light)?;
+                HOST_EVENTS.with_borrow_mut(|events| events.clear());
+                if expand {
+                    // Only post to the test owner. The real popup loop navigates the submenu.
+                    for key in [VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT] {
+                        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1))?;
+                    }
+                }
+                assert_ne!(SetTimer(Some(hwnd), 2, 350, Some(on_timer)), 0);
+                assert_ne!(SetTimer(Some(hwnd), 3, 5000, Some(on_timer)), 0);
+                let action = menu.track(hwnd, origin, true);
+                let _ = KillTimer(Some(hwnd), 3);
+                let TrayAction::Capture(Ok(task)) = action else {
+                    panic!("{case} menu did not hand off the capture");
+                };
+                let scene = task.receiver.recv().unwrap()?;
+                task.worker.join().unwrap();
+                // A focus change can dismiss the popup during capture. Mirror
+                // App::run by dispatching any completion still in the host queue.
+                let mut msg = MSG::default();
+                if PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    WM_CAPTURE_READY,
+                    WM_CAPTURE_READY,
+                    PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    DispatchMessageW(&msg);
+                }
+                HOST_EVENTS.with_borrow(|events| {
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, HostEvent::CaptureReady))
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| matches!(event, HostEvent::StartCapture))
+                    );
+                });
+                let p = POINT {
+                    x: origin.x + 15 - scene.frame.bounds.left,
+                    y: origin.y + 15 - scene.frame.bounds.top,
+                };
+                let layers = scene.regions.layers_at(p);
+                let root = layers
+                    .iter()
+                    .find(|r| {
+                        r.kind == regions::RegionKind::Window
+                            && (p.x - r.bounds.left - 15).abs() < 10
+                            && (p.y - r.bounds.top - 15).abs() < 10
+                    })
+                    .unwrap_or_else(|| panic!("{layers:?}"));
+                let preview = |rect: RECT, suffix: &str| {
+                    if let Some(dir) = std::env::var_os("ST_TRAY_PREVIEW") {
+                        let img = image::RgbImage::from_fn(
+                            (rect.right - rect.left) as u32,
+                            (rect.bottom - rect.top) as u32,
+                            |x, y| {
+                                let i = (((y + rect.top as u32) * scene.frame.width
+                                    + x
+                                    + rect.left as u32)
+                                    * 4) as usize;
+                                let pixel = &scene.frame.pixels[i..];
+                                image::Rgb([pixel[2], pixel[1], pixel[0]])
+                            },
+                        );
+                        img.save(std::path::PathBuf::from(dir).join(format!("{case}{suffix}.png")))
+                            .unwrap();
+                    }
+                };
+                preview(root.bounds, "");
+                if expand {
+                    let submenu = scene.regions.layers_at(POINT {
+                        x: if left {
+                            root.bounds.left - 15
+                        } else {
+                            root.bounds.right + 15
+                        },
+                        y: p.y + 110,
+                    });
+                    let child = submenu
+                        .iter()
+                        .find(|r| {
+                            let gap = if left {
+                                root.bounds.left - r.bounds.right
+                            } else {
+                                r.bounds.left - root.bounds.right
+                            };
+                            r.kind == regions::RegionKind::Window
+                                && gap.abs() < 12
+                                && (r.bounds.top - root.bounds.top - 106).abs() < 16
+                        })
+                        .unwrap_or_else(|| panic!("{root:?} {submenu:?}"));
+                    preview(child.bounds, "-sub");
+                }
+            }
+            // Exercise dismissal in the same native loop, without executing
+            // any returned command or moving the user's pointer.
+            let origin = POINT {
+                x: work.left + 100,
+                y: work.top + 100,
+            };
+            for expected in [MENU_SNIP, MENU_FULLSCREEN, 0] {
+                let menu = tray::Menu::new(&settings::Settings::default(), 1., false)?;
+                if expected == MENU_SNIP {
+                    // The menu loop reads mouse coordinates in screen pixels.
+                    let point =
+                        LPARAM((((origin.y + 18) << 16) | ((origin.x + 70) & 0xffff)) as isize);
+                    PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), point)?;
+                    PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), point)?;
+                } else {
+                    let keys: &[_] = if expected == MENU_FULLSCREEN {
+                        &[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT, VK_RETURN]
+                    } else {
+                        &[VK_DOWN, VK_ESCAPE]
+                    };
+                    for key in keys {
+                        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1))?;
+                    }
+                }
+                assert_ne!(SetTimer(Some(hwnd), 3, 5000, Some(on_timer)), 0);
+                let action = menu.track(hwnd, origin, true);
+                let _ = KillTimer(Some(hwnd), 3);
+                assert!(matches!(action, TrayAction::Command(id) if id == expected));
+            }
+            DestroyWindow(hwnd)?;
+            UnregisterClassW(class.lpszClassName, Some(instance))?;
+            Ok(())
+        }
     }
 }

@@ -184,6 +184,10 @@ pub fn restore_interaction(owner: HWND) -> Result<()> {
     Ok(())
 }
 
+pub fn has_open_pins(owner: HWND) -> bool {
+    !windows_owned(owner).is_empty()
+}
+
 fn windows_owned(owner: HWND) -> Vec<HWND> {
     let mut remaining = Vec::<HWND>::new();
     unsafe {
@@ -775,7 +779,7 @@ struct Backup {
     pins: Vec<SavedPin>,
 }
 
-fn backup_dir() -> Result<PathBuf> {
+pub(crate) fn backup_dir() -> Result<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| Error::new(E_FAIL, "无法定位贴图备份目录"))?;
     Ok(PathBuf::from(root).join("ST").join("pins"))
@@ -1168,6 +1172,40 @@ impl Drop for Surface {
             let _ = DeleteObject(HGDIOBJ(self.pixels.0));
             let _ = DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
+    unsafe {
+        let mut bitmap = DIBSECTION::default();
+        let size = GetObjectW(
+            GetCurrentObject(surface.dc, OBJ_BITMAP),
+            size_of::<DIBSECTION>() as i32,
+            Some((&raw mut bitmap).cast()),
+        );
+        assert_eq!(size, size_of::<DIBSECTION>() as i32);
+        let bm = bitmap.dsBm;
+        assert_eq!(bm.bmWidthBytes, bm.bmWidth * 4);
+        assert!(!bm.bmBits.is_null());
+        let _ = GdiFlush();
+        let mut bytes = std::slice::from_raw_parts(
+            bm.bmBits.cast::<u8>(),
+            bm.bmWidthBytes as usize * bm.bmHeight.unsigned_abs() as usize,
+        )
+        .to_vec();
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        image::save_buffer(
+            path,
+            &bytes,
+            bm.bmWidth as u32,
+            bm.bmHeight.unsigned_abs(),
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
     }
 }
 

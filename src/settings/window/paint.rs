@@ -17,10 +17,9 @@ use windows::{
 };
 
 const WHITE: u32 = 0xffffff;
-const INK: u32 = 0x192338;
-const GRAY: u32 = 0x606d86;
-const BLUE: u32 = 0x4157e5;
-const BORDER: u32 = 0xe0e6f0;
+const PRIMARY: u32 = 0x4157e5;
+pub(super) const FOCUS: u32 = 0x7489ee;
+const PATH_STYLE: usize = 7;
 
 fn rgb(hex: u32) -> D2D1_COLOR_F {
     color((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -29,15 +28,42 @@ fn rgb(hex: u32) -> D2D1_COLOR_F {
 type Button = (usize, RECT, String);
 
 pub(super) struct Canvas {
+    theme: Theme,
     icon: HICON,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    formats: [IDWriteTextFormat; 7],
+    formats: [IDWriteTextFormat; 8],
     scale: f32,
     controls: Vec<Button>,
 }
 
 impl Canvas {
+    pub(super) fn focus_ring(&self, dc: HDC, r: RECT) {
+        let px = |dip: f32| (dip * self.scale).round().max(1.) as i32;
+        let inset = px(1.);
+        let diameter = px(14.);
+        unsafe {
+            let pen = CreatePen(PS_SOLID, px(2.), crate::popup::color(FOCUS));
+            if pen.is_invalid() {
+                return;
+            }
+            let previous_pen = SelectObject(dc, pen.into());
+            let previous_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(
+                dc,
+                r.left + inset,
+                r.top + inset,
+                r.right - inset,
+                r.bottom - inset,
+                diameter,
+                diameter,
+            );
+            SelectObject(dc, previous_brush);
+            SelectObject(dc, previous_pen);
+            let _ = DeleteObject(pen.into());
+        }
+    }
+
     fn fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
         round_fill(
             &self.target,
@@ -55,6 +81,7 @@ impl Canvas {
 
     fn text(&self, s: &str, style: usize, x: f32, y: f32, w: f32, c: u32) {
         let text: Vec<u16> = s.encode_utf16().collect();
+        let half_height = if style == PATH_STYLE { 21. } else { 16. };
         unsafe {
             self.brush.SetColor(&rgb(c));
             self.target.DrawText(
@@ -62,9 +89,9 @@ impl Canvas {
                 &self.formats[style],
                 &D2D_RECT_F {
                     left: x,
-                    top: y - 16.,
+                    top: y - half_height,
                     right: x + w,
-                    bottom: y + 16.,
+                    bottom: y + half_height,
                 },
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -88,19 +115,48 @@ impl Canvas {
     }
 
     fn row(&mut self, item: &Entry, y: f32) {
+        let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         let (glyph, tint, fg) = match item.id {
-            0 => ("\u{e8d2}", 0xe8efff, 0x345ee7),
-            1 => ("\u{e8a5}", 0xe4f8f4, 0x008575),
-            2 => ("\u{e714}", 0xffebf0, 0xdb3963),
-            3 => ("\u{e775}", 0xeeeaff, 0x7451ce),
-            4 => ("\u{e77f}", 0xfff2dc, 0xb66809),
-            5 => ("\u{e7f4}", 0xe5f4ff, 0x197cc4),
-            _ => ("\u{ed14}", 0xf1ecfc, 0x7644b5),
+            0 => (
+                "\u{e8d2}",
+                t.tone(0xe8efff, 0x243860),
+                t.tone(0x345ee7, 0x91b3ff),
+            ),
+            1 => (
+                "\u{e8a5}",
+                t.tone(0xe4f8f4, 0x193e3b),
+                t.tone(0x008575, 0x64d8b9),
+            ),
+            2 => (
+                "\u{e714}",
+                t.tone(0xffebf0, 0x4d293a),
+                t.tone(0xdb3963, 0xff90ae),
+            ),
+            3 => (
+                "\u{e775}",
+                t.tone(0xeeeaff, 0x382e54),
+                t.tone(0x7451ce, 0xbdabff),
+            ),
+            4 => (
+                "\u{e77f}",
+                t.tone(0xfff2dc, 0x46351f),
+                t.tone(0xb66809, 0xffbf73),
+            ),
+            5 => (
+                "\u{e7f4}",
+                t.tone(0xe5f4ff, 0x1b3c55),
+                t.tone(0x197cc4, 0x88ceff),
+            ),
+            _ => (
+                "\u{ed14}",
+                t.tone(0xf1ecfc, 0x3c2d50),
+                t.tone(0x7644b5, 0xc8a4ff),
+            ),
         };
 
         let fg = if item.installed && !item.active {
-            GRAY
+            t.muted
         } else {
             fg
         };
@@ -111,25 +167,25 @@ impl Canvas {
             36.,
             10.,
             if item.installed && !item.active {
-                0xeff2f7
+                t.hover
             } else {
                 tint
             },
         );
         self.text(glyph, 5, 226., y, 36., fg);
-        self.text(item.label, 1, 276., y - 10., 140., INK);
+        self.text(item.label, 1, 276., y - 10., 140., t.text);
         if !item.shortcut.is_empty() {
             let x = if item.id == 4 { 364. } else { 354. };
-            self.fill(x, y - 20., 52., 20., 5., 0xf1f4fa);
-            self.text(item.shortcut, 4, x, y - 10., 52., GRAY);
+            self.fill(x, y - 20., 52., 20., 5., t.hover);
+            self.text(item.shortcut, 4, x, y - 10., 52., t.muted);
         }
-        self.text(item.description, 0, 276., y + 11., 346., GRAY);
+        self.text(item.description, 0, 276., y + 11., 346., t.muted);
         if item.installed {
             if item.active && item.pinnable {
                 let (glyph, label, tone) = if item.pinned {
-                    ("\u{e718}", "已固定到工具栏", BLUE)
+                    ("\u{e718}", "已固定到工具栏", t.accent)
                 } else {
-                    ("\u{e712}", "在更多菜单中", GRAY)
+                    ("\u{e712}", "在更多菜单中", t.muted)
                 };
                 self.text(glyph, 5, 619., y, 24., tone);
                 self.text(label, 0, 650., y, 100., tone);
@@ -144,29 +200,36 @@ impl Canvas {
             }
             self.switch(TOGGLE + item.id, item.label, y, item.active);
         } else {
-            self.fill(718., y - 14., 81., 28., 7., 0xf0f3fa);
-            self.text("\u{e896}", 5, 724., y, 22., GRAY);
-            self.text("待下载", 0, 750., y, 46., GRAY);
+            self.fill(718., y - 14., 81., 28., 7., t.hover);
+            self.text("\u{e896}", 5, 724., y, 22., t.muted);
+            self.text("待下载", 0, 750., y, 46., t.muted);
         }
     }
 
     fn card(&self, y: f32, h: f32) {
-        self.fill(208., y, 610., h, 12., BORDER);
-        self.fill(209., y + 1., 608., h - 2., 11., WHITE);
+        let t = self.theme;
+        self.fill(208., y, 610., h, 12., t.line);
+        self.fill(209., y + 1., 608., h - 2., 11., t.bg);
     }
 
     fn line(&self, y: f32) {
-        self.fill(230., y, 566., 1., 0., 0xeaeef5);
+        let t = self.theme;
+        self.fill(230., y, 566., 1., 0., t.tone(0xeaeef5, 0x353943));
     }
 
     fn switch(&mut self, id: usize, label: &str, y: f32, on: bool) {
+        let t = self.theme;
         self.fill(
             756.,
             y - 11.,
             40.,
             22.,
             11.,
-            if on { BLUE } else { 0xb3bfd2 },
+            if on {
+                t.tone(PRIMARY, 0x596fee)
+            } else {
+                t.tone(0xb3bfd2, 0x606d86)
+            },
         );
         self.fill(if on { 777. } else { 759. }, y - 8., 16., 16., 8., WHITE);
         self.button(
@@ -180,17 +243,19 @@ impl Canvas {
     }
 
     fn label(&self, title: &str, detail: &str, y: f32) {
-        self.text(title, 1, 230., y - 11., 330., INK);
-        self.text(detail, 0, 230., y + 13., 338., GRAY);
+        let t = self.theme;
+        self.text(title, 1, 230., y - 11., 330., t.text);
+        self.text(detail, 0, 230., y + 13., 338., t.muted);
     }
 
     fn tabs(&mut self, base: usize, labels: &[&str], active: usize, x: f32, y: f32, w: f32) {
+        let t = self.theme;
         let width = (w - 6.) / labels.len() as f32;
-        self.fill(x, y - 19., w, 38., 9., 0xe9edf6);
+        self.fill(x, y - 19., w, 38., 9., t.tone(0xe9edf6, 0x15171d));
         for (i, label) in labels.iter().enumerate() {
             let left = x + 3. + i as f32 * width;
             if i == active {
-                self.fill(left, y - 16., width, 32., 7., WHITE);
+                self.fill(left, y - 16., width, 32., 7., t.tone(WHITE, t.tint));
             }
             self.text(
                 label,
@@ -198,64 +263,144 @@ impl Canvas {
                 left,
                 y,
                 width,
-                if i == active { BLUE } else { GRAY },
+                if i == active { t.accent } else { t.muted },
             );
             self.button(base + i, label, left, y - 16., width, 32.);
         }
     }
 
-    fn general(&mut self, s: &Settings) {
-        self.text("截图保存", 6, 209., 95., 260., GRAY);
-        self.card(117., 203.);
-        self.text("默认保存目录", 1, 230., 149., 240., INK);
-        self.text("留空时使用系统默认位置", 0, 230., 174., 400., GRAY);
-        self.fill(230., 195., 466., 37., 7., 0xd6ddeb);
-        self.fill(231., 196., 464., 35., 6., WHITE);
+    fn general(&mut self, s: &Settings, state: &State) {
+        let t = self.theme;
+        let elevated = state.elevated;
+        self.card(78., 197.);
+        self.text("外观主题", 1, 230., 106., 120., t.text);
+        self.tabs(
+            APPEARANCE,
+            &["浅色", "深色", "跟随系统"],
+            s.appearance as usize,
+            539.,
+            106.,
+            257.,
+        );
+        self.line(134.);
+        self.text("默认保存目录", 1, 230., 154., 115., t.text);
+        self.text("留空时使用系统默认位置", 0, 345., 154., 400., t.muted);
+        self.fill(230., 172., 466., 37., 7., t.tone(0xd6ddeb, 0x454b59));
+        self.fill(231., 173., 464., 35., 6., t.bg);
         if s.save_directory.is_empty() {
-            self.text("系统默认位置", 0, 243., 213., 414., 0x8895ab);
+            self.text(
+                "系统默认位置",
+                0,
+                243.,
+                190.,
+                414.,
+                t.tone(0x8895ab, 0x99a5bb),
+            );
         }
-        self.button(DIRECTORY, "默认保存目录", 242., 203., 442., 22.);
-        self.fill(706., 195., 90., 37., 7., BLUE);
-        self.fill(719., 206., 8., 5., 1.5, WHITE);
-        self.fill(719., 208., 18., 13., 2., WHITE);
-        self.fill(720.5, 209.5, 15., 10., 1., BLUE);
-        self.text("浏览", 3, 741., 213., 42., WHITE);
-        self.button(BROWSE, "浏览文件夹", 706., 195., 90., 37.);
-        self.line(252.);
-        self.text("默认图片格式", 1, 230., 286., 275., INK);
+        self.button(DIRECTORY, "默认保存目录", 242., 180., 442., 22.);
+        self.fill(706., 172., 90., 37., 7., PRIMARY);
+        self.fill(719., 183., 8., 5., 1.5, WHITE);
+        self.fill(719., 185., 18., 13., 2., WHITE);
+        self.fill(720.5, 186.5, 15., 10., 1., PRIMARY);
+        self.text("浏览", 3, 741., 190., 42., WHITE);
+        self.button(BROWSE, "浏览文件夹", 706., 172., 90., 37.);
+        self.line(219.);
+        self.text("默认图片格式", 1, 230., 247., 275., t.text);
         self.tabs(
             FORMAT,
             &Format::ALL.map(Format::label),
             s.format.index() as usize - 1,
             646.,
-            286.,
+            247.,
             150.,
         );
-        self.text("贴图", 6, 209., 356., 300., GRAY);
-        self.card(378., 88.);
+
+        self.text("启动与权限", 6, 209., 293., 300., t.muted);
+        self.card(312., 220.);
+        let startup = state.startup.get();
+        self.label(
+            "开机时启动",
+            match startup {
+                Some(startup::Status::Moved) => "启动项指向其他位置，开启后将改用当前 ST",
+                None => "无法读取 Windows 启动项，请检查系统设置",
+                Some(startup::Status::On) if s.run_as_admin => {
+                    "登录 Windows 后启动 ST，并请求管理员授权"
+                }
+                _ => "当前用户登录 Windows 后，ST 自动驻留系统托盘",
+            },
+            339.,
+        );
+        self.switch(
+            AUTO_START,
+            "开机时启动",
+            339.,
+            startup == Some(startup::Status::On),
+        );
+        self.line(367.);
         self.label(
             "启动时恢复贴图",
             "重新打开 ST 时，恢复上次退出时的贴图和位置",
-            422.,
+            394.,
         );
-        self.switch(RESTORE, "启动时恢复贴图", 422., s.restore_pins);
-        self.fill(208., 514., 610., 1., 0., 0xe0e6f0);
+        self.switch(RESTORE, "启动时恢复贴图", 394., s.restore_pins);
+        self.line(422.);
+        self.text("当前权限", 1, 230., 439., 78., t.text);
+        let (role, tint, tone) = if elevated {
+            (
+                "管理员",
+                t.tone(0xe4f8f4, 0x193e3b),
+                t.tone(0x008575, 0x64d8b9),
+            )
+        } else {
+            ("普通用户", t.tint, t.accent)
+        };
+        self.fill(307., 428., 70., 22., 6., tint);
+        self.text(role, 4, 307., 439., 70., tone);
         self.text(
-            "重置所有设置，包括快捷键和扩展开关",
+            "管理员权限可改善任务管理器等窗口中的快捷键响应",
+            0,
+            230.,
+            461.,
+            370.,
+            t.muted,
+        );
+        if !elevated {
+            let label = "以管理员身份重新启动";
+            self.fill(614., 432., 182., 36., 7., t.tint);
+            self.text("\u{ea18}", 5, 624., 450., 24., t.accent);
+            self.text(label, 3, 649., 450., 137., t.accent);
+            self.button(RESTART_ADMIN, label, 614., 432., 182., 36.);
+        }
+        self.line(477.);
+        self.label(
+            "始终以管理员身份运行",
+            if s.run_as_admin {
+                "下次启动时请求授权，取消后以普通权限运行"
+            } else if elevated {
+                "本次已提升权限，下次正常启动时使用普通权限"
+            } else {
+                "开启后从下次启动生效，Windows 可能提示授权"
+            },
+            504.,
+        );
+        self.switch(ALWAYS_ADMIN, "始终以管理员身份运行", 504., s.run_as_admin);
+        self.text(
+            "恢复默认设置会关闭开机启动和管理员启动",
             0,
             209.,
-            553.,
+            564.,
             400.,
-            GRAY,
+            t.muted,
         );
-        self.fill(697., 535., 121., 36., 8., BORDER);
-        self.fill(698., 536., 119., 34., 7., WHITE);
-        self.text("恢复默认设置", 3, 697., 553., 121., INK);
-        self.button(DEFAULTS, "恢复默认设置", 697., 535., 121., 36.);
+        self.fill(697., 546., 121., 36., 8., t.line);
+        self.fill(698., 547., 119., 34., 7., t.bg);
+        self.text("恢复默认设置", 3, 697., 564., 121., t.text);
+        self.button(DEFAULTS, "恢复默认设置", 697., 546., 121., 36.);
     }
 
     fn keys(&mut self, s: &Settings, recording: Option<usize>) {
-        self.text("全局快捷键", 6, 209., 95., 300., GRAY);
+        let t = self.theme;
+        self.text("全局快捷键", 6, 209., 95., 300., t.muted);
         self.card(117., 164.);
         self.line(199.);
         for (i, (title, detail, value)) in [
@@ -281,7 +426,7 @@ impl Canvas {
                 185.,
                 38.,
                 8.,
-                if active { BLUE } else { BORDER },
+                if active { t.accent } else { t.line },
             );
             self.fill(
                 456.,
@@ -289,9 +434,13 @@ impl Canvas {
                 183.,
                 36.,
                 7.,
-                if active { 0xeef1ff } else { 0xf9faff },
+                if active {
+                    t.tint
+                } else {
+                    t.tone(0xf9faff, 0x2d3039)
+                },
             );
-            self.text(key, 3, 455., y, 185., BLUE);
+            self.text(key, 3, 455., y, 185., t.accent);
             self.button(
                 RECORD + i,
                 &format!("录制{title}快捷键，{key}"),
@@ -300,7 +449,7 @@ impl Canvas {
                 185.,
                 38.,
             );
-            self.text("清除", 3, 649., y, 54., GRAY);
+            self.text("清除", 3, 649., y, 54., t.muted);
             self.button(
                 CLEAR_KEY + i,
                 &format!("清除{title}快捷键"),
@@ -309,7 +458,7 @@ impl Canvas {
                 54.,
                 34.,
             );
-            self.text("恢复默认", 3, 715., y, 81., BLUE);
+            self.text("恢复默认", 3, 715., y, 81., t.accent);
             self.button(
                 DEFAULT_KEY + i,
                 &format!("恢复默认{title}快捷键"),
@@ -325,9 +474,9 @@ impl Canvas {
             210.,
             308.,
             608.,
-            GRAY,
+            t.muted,
         );
-        self.text("扩展快捷键", 6, 209., 362., 300., GRAY);
+        self.text("扩展快捷键", 6, 209., 362., 300., t.muted);
         self.card(384., 144.);
         self.line(456.);
         for (i, (title, detail, key, on)) in [
@@ -355,7 +504,7 @@ impl Canvas {
                 700.,
                 y,
                 96.,
-                if *on { BLUE } else { GRAY },
+                if *on { t.accent } else { t.muted },
             );
         }
         self.text(
@@ -364,11 +513,12 @@ impl Canvas {
             210.,
             555.,
             608.,
-            GRAY,
+            t.muted,
         );
     }
 
     fn history(&mut self, s: &Settings, usage: Option<(usize, u64)>) {
+        let t = self.theme;
         self.card(84., 146.);
         self.label(
             "记录截图历史",
@@ -379,14 +529,14 @@ impl Canvas {
         self.line(157.);
         self.label("记录剪贴板历史", "在本机加密保存文字、图片和文件列表", 193.);
         self.switch(CLIPBOARD, "记录剪贴板历史", 193., s.clipboard_history);
-        self.text("保留规则", 6, 209., 265., 100., GRAY);
+        self.text("保留规则", 6, 209., 265., 100., t.muted);
         self.text(
             "两类历史分别计算，剪贴板最多占用 128 MB",
             0,
             300.,
             265.,
             510.,
-            GRAY,
+            t.muted,
         );
         self.card(287., 180.);
         let enabled = s.history_enabled || s.clipboard_history;
@@ -408,17 +558,25 @@ impl Canvas {
                 230.,
                 y,
                 135.,
-                if enabled { INK } else { 0x9faac0 },
+                if enabled {
+                    t.text
+                } else {
+                    t.tone(0x9faac0, 0x8792a6)
+                },
             );
-            self.text(range, 0, 342., y, 150., GRAY);
-            self.fill(652., y - 17., 96., 34., 7., BORDER);
+            self.text(range, 0, 342., y, 150., t.muted);
+            self.fill(652., y - 17., 96., 34., 7., t.line);
             self.fill(
                 653.,
                 y - 16.,
                 94.,
                 32.,
                 6.,
-                if enabled { WHITE } else { 0xf5f7fb },
+                if enabled {
+                    t.bg
+                } else {
+                    t.tone(0xf5f7fb, 0x191b20)
+                },
             );
             self.text(
                 &value.to_string(),
@@ -426,12 +584,16 @@ impl Canvas {
                 652.,
                 y,
                 96.,
-                if enabled { INK } else { 0x9faac0 },
+                if enabled {
+                    t.text
+                } else {
+                    t.tone(0x9faac0, 0x8792a6)
+                },
             );
             if enabled {
                 self.button(id, title, 659., y - 10., 82., 22.);
             }
-            self.text(unit, 0, 762., y, 48., GRAY);
+            self.text(unit, 0, 762., y, 48., t.muted);
         }
         self.card(488., 83.);
         let detail = usage.map_or_else(
@@ -446,7 +608,11 @@ impl Canvas {
             682.,
             529.,
             119.,
-            if clear { 0xc03b4f } else { 0xa0adc1 },
+            if clear {
+                t.danger
+            } else {
+                t.tone(0xa0adc1, 0x8994aa)
+            },
         );
         if clear {
             self.button(CLEAR_HISTORY, "清空截图历史", 682., 510., 119., 38.);
@@ -454,6 +620,7 @@ impl Canvas {
     }
 
     fn extensions(&mut self, state: &State, rows: &[&Entry], empty: bool) {
+        let t = self.theme;
         let items = state.items.borrow();
         let enabled = items.iter().filter(|e| e.active).count();
         let installed = items.iter().filter(|e| e.installed).count();
@@ -463,14 +630,21 @@ impl Canvas {
             326.,
             45.,
             240.,
-            GRAY,
+            t.muted,
         );
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
-        self.fill(587., 81., 231., 38., 9., BORDER);
-        self.fill(588., 82., 229., 36., 8., WHITE);
-        self.text("\u{e721}", 5, 594., 100., 28., GRAY);
+        self.fill(587., 81., 231., 38., 9., t.line);
+        self.fill(588., 82., 229., 36., 8., t.bg);
+        self.text("\u{e721}", 5, 594., 100., 28., t.muted);
         if empty {
-            self.text("搜索扩展或快捷键", 0, 628., 100., 182., 0x838da1);
+            self.text(
+                "搜索扩展或快捷键",
+                0,
+                628.,
+                100.,
+                182.,
+                t.tone(0x838da1, 0x99a5bb),
+            );
         }
         self.button(SEARCH, "搜索扩展或快捷键", 627., 90., 180., 22.);
         self.card(135., 412.);
@@ -482,9 +656,9 @@ impl Canvas {
             self.row(item, y)
         }
         if rows.is_empty() {
-            self.text("没有符合条件的扩展", 3, 208., 312., 610., GRAY);
-            self.fill(455., 339., 116., 34., 7., 0xedf0ff);
-            self.text("查看全部扩展", 3, 455., 356., 116., BLUE);
+            self.text("没有符合条件的扩展", 3, 208., 312., 610., t.muted);
+            self.fill(455., 339., 116., 34., 7., t.tint);
+            self.text("查看全部扩展", 3, 455., 356., 116., t.accent);
             self.button(RESET, "查看全部扩展", 455., 339., 116., 34.);
         }
         self.text(
@@ -493,52 +667,65 @@ impl Canvas {
             210.,
             573.,
             605.,
-            GRAY,
+            t.muted,
         );
     }
 
     fn about(&self) {
+        let t = self.theme;
         self.card(88., 156.);
-        self.text("ST", 2, 234., 131., 400., INK);
+        self.text("ST", 2, 234., 131., 400., t.text);
         self.text(
             concat!("版本  ", env!("CARGO_PKG_VERSION")),
             0,
             235.,
             166.,
             460.,
-            GRAY,
+            t.muted,
         );
-        self.text("Windows 桌面截图、标注与贴图工具", 6, 235., 207., 530., INK);
-        self.text("本地数据", 6, 209., 288., 400., GRAY);
+        self.text(
+            "Windows 桌面截图、标注与贴图工具",
+            6,
+            235.,
+            207.,
+            530.,
+            t.text,
+        );
+        self.text("本地数据", 6, 209., 288., 400., t.muted);
         self.card(312., 190.);
         for (i, (name, path)) in [
-            ("配置文件", r"%APPDATA%\ST\settings.toml"),
-            ("截图历史", r"%LOCALAPPDATA%\ST\history"),
-            ("贴图备份", r"%LOCALAPPDATA%\ST\pins"),
-            ("剪贴板历史", r"%LOCALAPPDATA%\ST\clipboard"),
+            ("配置文件", crate::settings::settings_path()),
+            ("截图历史", crate::history::History::directory()),
+            ("贴图备份", crate::pin::backup_dir()),
+            ("剪贴板历史", crate::clipboard_history::History::directory()),
         ]
-        .iter()
+        .into_iter()
         .enumerate()
         {
             let y = 338. + 46. * i as f32;
             if i != 0 {
                 self.line(y - 23.);
             }
-            self.text(name, 6, 232., y, 145., INK);
-            self.text(path, 0, 386., y, 411., GRAY);
+            self.text(name, 6, 232., y, 110., t.text);
+            let path = path
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_else(|_| "无法定位路径".into());
+            self.text(&path, PATH_STYLE, 350., y, 446., t.muted);
         }
     }
 
     fn panel(&mut self, state: &State, rows: &[&Entry], empty: bool) {
+        let t = self.theme;
         let page = state.page.get();
         let s = state.settings.borrow();
         unsafe {
-            self.target.Clear(Some(&rgb(0xf5f7fb)));
+            self.target.Clear(Some(&rgb(t.tone(0xf5f7fb, 0x191b20))));
         }
-        self.fill(0., 0., 178., 600., 0., WHITE);
-        self.fill(177., 0., 1., 600., 0., BORDER);
-        self.text("ST", 2, 78., 42., 86., INK);
-        self.text("截图工具", 0, 79., 66., 91., GRAY);
+        self.fill(0., 0., 178., 600., 0., t.bg);
+        self.fill(177., 0., 1., 600., 0., t.line);
+        self.text("ST", 2, 78., 42., 86., t.text);
+        self.text("截图工具", 0, 79., 66., 91., t.muted);
         let nav = [
             ("\u{e713}", "常规"),
             ("\u{e765}", "快捷键"),
@@ -554,28 +741,39 @@ impl Canvas {
             };
             let selected = i == page as usize;
             if selected {
-                self.fill(13., y - 21., 151., 42., 9., 0xecefff);
-                self.fill(13., y - 10., 3., 20., 1.5, BLUE);
+                self.fill(13., y - 21., 151., 42., 9., t.tint);
+                self.fill(13., y - 10., 3., 20., 1.5, t.accent);
             }
-            self.text(glyph, 5, 26., y, 28., if selected { BLUE } else { GRAY });
+            self.text(
+                glyph,
+                5,
+                26.,
+                y,
+                28.,
+                if selected { t.accent } else { t.muted },
+            );
             self.text(
                 name,
                 if selected { 1 } else { 6 },
                 64.,
                 y,
                 98.,
-                if selected { BLUE } else { 0x38445b },
+                if selected {
+                    t.accent
+                } else {
+                    t.tone(0x38445b, 0xd2d8e6)
+                },
             );
             self.button(NAV + i, name, 13., y - 21., 151., 42.);
         }
-        self.fill(21., 513., 135., 1., 0., 0xeaeef5);
-        self.text(nav[page as usize].1, 2, 208., 44., 280., INK);
+        self.fill(21., 513., 135., 1., 0., t.tone(0xeaeef5, 0x353943));
+        self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
         if page != Page::About {
-            self.text("\u{e73e}", 5, 704., 44., 24., 0x168865);
-            self.text("更改自动保存", 0, 734., 44., 89., GRAY);
+            self.text("\u{e73e}", 5, 704., 44., 24., t.tone(0x168865, 0x64d8b9));
+            self.text("更改自动保存", 0, 734., 44., 89., t.muted);
         }
         match page {
-            Page::General => self.general(&s),
+            Page::General => self.general(&s, state),
             Page::Keys => self.keys(&s, state.recording.get()),
             Page::History => self.history(&s, state.usage.get()),
             Page::Extensions => self.extensions(state, rows, empty),
@@ -608,7 +806,7 @@ impl Canvas {
                 dpiY: 96. * scale,
                 ..Default::default()
             })?;
-            let brush = target.CreateSolidColorBrush(&rgb(INK), None)?;
+            let brush = target.CreateSolidColorBrush(&rgb(0), None)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let format =
                 |size, bold: bool, center: bool, symbols: bool| -> Result<IDWriteTextFormat> {
@@ -637,6 +835,17 @@ impl Canvas {
                     }
                     Ok(font)
                 };
+            let path_format = format(13., false, false, false)?;
+            path_format.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)?;
+            let ellipsis = write.CreateEllipsisTrimmingSign(&path_format)?;
+            path_format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: u32::from('\\'),
+                    delimiterCount: 1,
+                },
+                &ellipsis,
+            )?;
             let formats = [
                 format(13., false, false, false)?,
                 format(15., true, false, false)?,
@@ -645,8 +854,10 @@ impl Canvas {
                 format(12., false, true, false)?,
                 format(18., false, true, true)?,
                 format(15., false, false, false)?,
+                path_format,
             ];
             Ok(Self {
+                theme: Theme::new(true),
                 icon,
                 target,
                 brush,
@@ -666,6 +877,7 @@ impl Canvas {
         empty: bool,
     ) -> Result<Vec<Button>> {
         unsafe {
+            self.theme = state.theme.get();
             self.target.BindDC(dc, &area)?;
             self.target.BeginDraw();
             self.panel(state, rows, empty);
