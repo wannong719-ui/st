@@ -27,9 +27,38 @@ fn rgb(hex: u32) -> D2D1_COLOR_F {
 
 type Button = (usize, RECT, String);
 
+const GITHUB_X: f32 = 753.;
+const GITHUB_Y: f32 = 114.;
+
+fn github_mark(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
+    use windows_numerics::Vector2;
+    const CURVES: &[[[f32; 2]; 4]] = &include!(concat!(env!("OUT_DIR"), "/github_path.rs"));
+    // Centre the 24 DIP SVG inside a 40 DIP button.
+    let point = |[x, y]: [f32; 2]| Vector2 {
+        X: GITHUB_X + 8. + x,
+        Y: GITHUB_Y + 8. + y,
+    };
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.BeginFigure(point(CURVES[0][0]), D2D1_FIGURE_BEGIN_FILLED);
+        for &[_, a, b, end] in CURVES {
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point(a),
+                point2: point(b),
+                point3: point(end),
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
+}
+
 pub(super) struct Canvas {
     theme: Theme,
     icon: HICON,
+    github: ID2D1PathGeometry,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     formats: [IDWriteTextFormat; 8],
@@ -774,14 +803,14 @@ impl Canvas {
 
     fn about(&mut self, state: &State) {
         let t = self.theme;
-        self.card(84., 206.);
+        self.card(84., 170.);
         self.text("ST", 2, 234., 117., 48., t.text);
         self.text(
             concat!("版本  ", env!("CARGO_PKG_VERSION")),
             0,
             277.,
             119.,
-            310.,
+            320.,
             t.muted,
         );
         self.text(
@@ -792,12 +821,28 @@ impl Canvas {
             530.,
             t.text,
         );
-        self.link(RELEASES, "GitHub Releases", 660., 121., 133.);
-        self.text("GitHub 仓库", 0, 235., 191., 97., t.muted);
-        self.text(updates::REPOSITORY, 0, 334., 191., 460., t.accent);
-        self.button(REPOSITORY, updates::REPOSITORY, 329., 175., 254., 32.);
-        self.line(219.);
+        self.fill(GITHUB_X, GITHUB_Y, 40., 40., 10., t.hover);
+        unsafe {
+            self.brush.SetColor(&rgb(t.tone(0x1f2328, 0xf0f6fc)));
+            self.target.FillGeometry(&self.github, &self.brush, None);
+        }
+        self.button(
+            REPOSITORY,
+            "在 GitHub 上查看 ST 源码",
+            GITHUB_X,
+            GITHUB_Y,
+            40.,
+            40.,
+        );
+        self.line(183.);
 
+        self.update_controls(state);
+        self.text("本地数据", 6, 209., 291., 400., t.muted);
+        self.local_data();
+    }
+
+    fn update_controls(&mut self, state: &State) {
+        let t = self.theme;
         let status = state.update.borrow();
         let checking = state.update_pending.borrow().is_some();
         let action = if checking { None } else { status.action() };
@@ -816,18 +861,18 @@ impl Canvas {
             &message,
             0,
             235.,
-            254.,
+            218.,
             if action.is_some() { 330. } else { 444. },
             color,
         );
         if checking {
-            self.fill(688., 239., 105., 30., 7., t.hover);
-            self.text("检查中…", 4, 688., 254., 105., t.muted);
+            self.fill(688., 203., 105., 30., 7., t.hover);
+            self.text("检查中…", 4, 688., 218., 105., t.muted);
         } else if let Some((label, _)) = action {
-            self.link(CHECK_APP, "重新检查", 582., 254., 96.);
-            self.fill(688., 239., 105., 30., 7., PRIMARY);
-            self.text(label, 4, 688., 254., 105., WHITE);
-            self.button(DOWNLOAD_APP, label, 688., 239., 105., 30.);
+            self.link(CHECK_APP, "重新检查", 582., 218., 96.);
+            self.fill(688., 203., 105., 30., 7., PRIMARY);
+            self.text(label, 4, 688., 218., 105., WHITE);
+            self.button(DOWNLOAD_APP, label, 688., 203., 105., 30.);
         } else {
             self.link(
                 CHECK_APP,
@@ -837,12 +882,15 @@ impl Canvas {
                     "检查更新"
                 },
                 688.,
-                254.,
+                218.,
                 105.,
             );
         }
-        self.text("本地数据", 6, 209., 327., 400., t.muted);
-        self.card(352., 190.);
+    }
+
+    fn local_data(&mut self) {
+        let t = self.theme;
+        self.card(316., 214.);
         for (i, (name, path)) in [
             ("配置文件", crate::settings::settings_path()),
             ("截图历史", crate::history::History::directory()),
@@ -852,9 +900,9 @@ impl Canvas {
         .into_iter()
         .enumerate()
         {
-            let y = 378. + 46. * i as f32;
+            let y = 345. + 52. * i as f32;
             if i != 0 {
-                self.line(y - 23.);
+                self.line(y - 26.);
             }
             self.text(name, 6, 232., y, 110., t.text);
             let path = path
@@ -1016,6 +1064,7 @@ impl Canvas {
             Ok(Self {
                 theme: Theme::new(true),
                 icon,
+                github: github_mark(&factory)?,
                 target,
                 brush,
                 formats,

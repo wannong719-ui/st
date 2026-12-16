@@ -85,9 +85,9 @@ pinned = false
 
 ### 关于与检查更新
 
-打开「设置 → 关于」，点击仓库地址可访问 [https://github.com/wannong719-ui/st](https://github.com/wannong719-ui/st)。点击「GitHub Releases」可浏览已发布的版本。
+打开「设置 → 关于」，点击版本信息右侧的 GitHub 图标即可访问 [ST 源码仓库](https://github.com/wannong719-ui/st)。
 
-![关于页中的 GitHub 仓库地址与检查更新按钮](preview/about-updates.png)
+![关于页中的 GitHub 图标与检查更新按钮](preview/about-updates.png)
 
 点击「检查更新」后，结果会直接显示在页面中。ST 只检查公开的正式版本，草稿和预发布版本不参与比较。如果还没有正式版，页面会提示「暂无可用的正式版本」。网络异常时可点击「重试」。
 

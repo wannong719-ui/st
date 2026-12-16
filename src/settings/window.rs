@@ -67,7 +67,6 @@ const REFRESH: usize = 52;
 const PREVIOUS: usize = 53;
 const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
-const RELEASES: usize = 56;
 const REPOSITORY: usize = 57;
 const DOWNLOAD_APP: usize = 58;
 const PLUGIN: usize = 200;
@@ -440,7 +439,6 @@ impl Window {
                 PREVIOUS,
                 NEXT,
                 REPOSITORY,
-                RELEASES,
                 CHECK_APP,
                 DOWNLOAD_APP,
             ]);
@@ -905,6 +903,12 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn open_web_page(&self, url: &str) {
+        tests::OPENED_URL.set(Some(url.to_owned()));
+    }
+
+    #[cfg(not(test))]
     fn open_web_page(&self, url: &str) {
         use windows::Win32::UI::Shell::ShellExecuteW;
         let wide: Vec<_> = url.encode_utf16().chain(Some(0)).collect();
@@ -1006,12 +1010,8 @@ impl State {
             }
             REFRESH => Request::Plugin(Command::Refresh),
             CHECK_APP => return self.check_update(),
-            RELEASES | REPOSITORY => {
-                self.open_web_page(if id == RELEASES {
-                    updates::RELEASES
-                } else {
-                    updates::REPOSITORY
-                });
+            REPOSITORY => {
+                self.open_web_page(updates::REPOSITORY);
                 return Ok(());
             }
             DOWNLOAD_APP => {
@@ -1287,6 +1287,10 @@ mod tests {
 
     use crate::pin::export_preview;
 
+    thread_local! {
+        pub(super) static OPENED_URL: Cell<Option<String>> = const { Cell::new(None) };
+    }
+
     fn check_navigation_focus(panel: &Window) -> Result<()> {
         let hwnd = panel.hwnd();
         let general = panel.0.control(NAV);
@@ -1474,8 +1478,16 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(control_text(control(REPOSITORY)), updates::REPOSITORY);
-            assert!(visible(REPOSITORY) && visible(RELEASES) && visible(CHECK_APP));
+            assert_eq!(
+                control_text(control(REPOSITORY)),
+                "在 GitHub 上查看 ST 源码"
+            );
+            click(REPOSITORY);
+            assert_eq!(
+                OPENED_URL.take().as_deref(),
+                Some("https://github.com/wannong719-ui/st")
+            );
+            assert!(visible(REPOSITORY) && visible(CHECK_APP));
             assert!(!visible(DOWNLOAD_APP));
             let preview = |name: &str| {
                 if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {

@@ -4,7 +4,7 @@ use serde::Deserialize;
 use windows::core::Result;
 
 pub const REPOSITORY: &str = "https://github.com/wannong719-ui/st";
-pub const RELEASES: &str = "https://github.com/wannong719-ui/st/releases";
+const RELEASES: &str = "https://github.com/wannong719-ui/st/releases";
 
 #[derive(Debug, PartialEq, Default)]
 pub enum Status {
