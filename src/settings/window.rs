@@ -183,7 +183,7 @@ impl Request {
             return Ok(());
         }
         for key in settings.hotkeys()?.into_iter().flatten() {
-            if key.modifiers == MOD_ALT | MOD_NOREPEAT
+            if key.modifiers == crate::channel::extension_modifiers()
                 && ((key.key == u32::from(b'V') && settings.clipboard_history)
                     || (key.key == u32::from(b'C')
                         && cfg!(feature = "legacy-tools")
@@ -349,7 +349,7 @@ impl Window {
             let hwnd = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 CLASS,
-                w!("ST 设置"),
+                crate::channel::ID.settings,
                 STYLE,
                 r.left,
                 r.top,
@@ -558,6 +558,9 @@ impl Window {
         self.0.settings.replace(s.clone());
         let mut items = entries(s.extensions, s.clipboard_history);
         extensions::add_plugins(&mut items, plugins);
+        if crate::plugins::development() {
+            items.sort_by_key(|item| item.plugin.is_none());
+        }
         self.0.items.replace(items);
         self.0.plugin_status.replace(status.to_string());
         for (id, text) in [
@@ -990,6 +993,11 @@ impl State {
         }
         use crate::plugins::Command;
         let request = match id {
+            CHECK_APP | DOWNLOAD_APP if !crate::channel::STABLE => return Ok(()),
+            AUTO_START if crate::channel::DEV => return Ok(()),
+            IMPORT | RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
+                return Ok(());
+            }
             2 => return self.close(),
             PREVIOUS | NEXT => {
                 let page = self.plugin_page.get();
@@ -1031,6 +1039,12 @@ impl State {
                     return Ok(());
                 };
                 match (n - PLUGIN) % 3 {
+                    0 if crate::plugins::development() => {
+                        if !p.tool.enabled {
+                            return Ok(());
+                        }
+                        Request::PluginImage(p.id)
+                    }
                     0 if !p.installed => Request::Plugin(Command::Download(p.id)),
                     0 => {
                         let choice = crate::toolbar::popup_menu(self.hwnd, |menu| unsafe {
@@ -1088,7 +1102,9 @@ impl State {
             CLIPBOARD => Request::Toggle(4),
             HISTORY => Request::History,
             CLEAR_HISTORY | DEFAULTS => {
-                let prompt = if id == DEFAULTS {
+                let prompt = if id == DEFAULTS && crate::channel::DEV {
+                    w!("恢复开发版的默认设置？正式设置和开机启动保持不变。")
+                } else if id == DEFAULTS {
                     w!(
                         "将所有设置和内置扩展开关恢复为默认值？开机启动和始终以管理员身份运行也会关闭。"
                     )
@@ -1099,7 +1115,7 @@ impl State {
                     MessageBoxW(
                         Some(self.hwnd),
                         prompt,
-                        w!("ST 设置"),
+                        crate::channel::ID.settings,
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 } != IDYES
@@ -1291,6 +1307,50 @@ mod tests {
         pub(super) static OPENED_URL: Cell<Option<String>> = const { Cell::new(None) };
     }
 
+    #[cfg(st_channel = "dev")]
+    #[test]
+    #[ignore = "requires a Windows desktop and ST_DEV_TEST_CONFIG"]
+    fn local_plugin_controls() -> Result<()> {
+        let Ok(path) = std::env::var("ST_DEV_TEST_CONFIG") else {
+            return Ok(());
+        };
+        crate::plugins::configure(&["st".into(), "--dev-plugins".into(), path])?;
+        let manager = crate::plugins::Manager::load()?;
+        let s = Settings::default();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            Window::register(instance)?;
+            let panel = Window::new_with_role(instance, HWND::default(), false)?;
+            let visible =
+                |id| GetWindowLongW(panel.0.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
+            assert!(!visible(AUTO_START) && !visible(RESTART_ADMIN) && !visible(ALWAYS_ADMIN));
+            panel.0.page.set(Page::Extensions);
+            panel.0.refresh()?;
+            assert!(!visible(IMPORT) && visible(REFRESH) && visible(PLUGIN));
+            assert_eq!(control_text(panel.0.control(PLUGIN)), "选图运行");
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    panel.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("plugins-dev.png")
+                        .into_os_string(),
+                );
+            }
+            panel.0.command(PLUGIN, 0)?;
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::PluginImage(manager.rows(&s)[0].id.clone()))
+            );
+            panel.0.command(REFRESH, 0)?;
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Plugin(crate::plugins::Command::Refresh))
+            );
+        }
+        Ok(())
+    }
+
     fn check_navigation_focus(panel: &Window) -> Result<()> {
         let hwnd = panel.hwnd();
         let general = panel.0.control(NAV);
@@ -1380,14 +1440,18 @@ mod tests {
             Request::Limit(DAYS, "0".into()),
             Request::Limit(CAPACITY, "18000".into()),
             Request::Limit(DAYS, "".into()),
-            Request::Hotkey(1, "f1".into()),
+            Request::Hotkey(1, s.capture_hotkey.clone()),
             Request::Hotkey(0, "A".into()),
         ] {
             assert!(change.update(&mut s.clone()).is_err())
         }
         let mut s = s;
         s.clipboard_history = true;
-        assert!(Request::Hotkey(0, "Alt+V".into()).update(&mut s).is_err());
+        assert!(
+            Request::Hotkey(0, crate::channel::ID.clipboard.into())
+                .update(&mut s)
+                .is_err()
+        );
         assert_eq!(
             hotkey_name(65, MOD_SHIFT | MOD_CONTROL).as_deref(),
             Some("Ctrl+Shift+A")
@@ -1487,83 +1551,89 @@ mod tests {
                 OPENED_URL.take().as_deref(),
                 Some("https://github.com/wannong719-ui/st")
             );
-            assert!(visible(REPOSITORY) && visible(CHECK_APP));
+            assert_eq!(visible(CHECK_APP), crate::channel::STABLE);
             assert!(!visible(DOWNLOAD_APP));
-            let preview = |name: &str| {
-                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
-                    export_preview(
-                        panel.0.surface.borrow().as_ref().unwrap(),
-                        std::path::PathBuf::from(dir)
-                            .join(format!("about-{name}.png"))
-                            .into_os_string(),
-                    );
-                }
-            };
-            // Exercise the same completion message as the network worker without requiring GitHub.
-            for (name, status, action) in [
-                ("unpublished", updates::Status::Unpublished, None),
-                (
-                    "available",
-                    updates::Status::Available {
-                        tag: "v0.2.0".into(),
-                        has_exe: true,
-                    },
-                    Some("下载新版"),
-                ),
-                (
-                    "no-asset",
-                    updates::Status::Available {
-                        tag: "v0.2.0".into(),
-                        has_exe: false,
-                    },
-                    Some("查看版本"),
-                ),
-                (
-                    "failed",
-                    updates::Status::Failed("无法连接更新服务器，请检查网络后重试"),
-                    None,
-                ),
-            ] {
-                let (tx, rx) = channel();
-                panel.0.update_pending.replace(Some(rx));
-                panel.0.refresh()?;
-                assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
-                tx.send(status).unwrap();
-                SendMessageW(hwnd, WM_UPDATE_READY, None, None);
-                assert!(visible(CHECK_APP));
-                assert_eq!(visible(DOWNLOAD_APP), action.is_some());
-                if let Some(label) = action {
-                    assert_eq!(control_text(control(DOWNLOAD_APP)), label)
-                }
-                preview(name);
-            }
-            assert_eq!(control_text(control(CHECK_APP)), "重试");
-            if std::env::var_os("ST_TEST_GITHUB").is_some() {
-                click(CHECK_APP);
-                let start = std::time::Instant::now();
-                while panel.0.update_pending.borrow().is_some() {
-                    assert!(start.elapsed() < std::time::Duration::from_secs(45));
-                    let mut msg = MSG::default();
-                    if PeekMessageW(
-                        &mut msg,
-                        Some(hwnd),
-                        WM_UPDATE_READY,
-                        WM_UPDATE_READY,
-                        PM_REMOVE,
-                    )
-                    .as_bool()
-                    {
-                        DispatchMessageW(&msg);
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+            if crate::channel::STABLE {
+                let preview = |name: &str| {
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        export_preview(
+                            panel.0.surface.borrow().as_ref().unwrap(),
+                            std::path::PathBuf::from(dir)
+                                .join(format!("about-{name}.png"))
+                                .into_os_string(),
+                        );
                     }
+                };
+                // Exercise the same completion message as the network worker without requiring GitHub.
+                for (name, status, action) in [
+                    ("unpublished", updates::Status::Unpublished, None),
+                    (
+                        "available",
+                        updates::Status::Available {
+                            tag: "v0.2.0".into(),
+                            has_exe: true,
+                        },
+                        Some("下载新版"),
+                    ),
+                    (
+                        "no-asset",
+                        updates::Status::Available {
+                            tag: "v0.2.0".into(),
+                            has_exe: false,
+                        },
+                        Some("查看版本"),
+                    ),
+                    (
+                        "failed",
+                        updates::Status::Failed("无法连接更新服务器，请检查网络后重试"),
+                        None,
+                    ),
+                ] {
+                    let (tx, rx) = channel();
+                    panel.0.update_pending.replace(Some(rx));
+                    panel.0.refresh()?;
+                    assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
+                    tx.send(status).unwrap();
+                    SendMessageW(hwnd, WM_UPDATE_READY, None, None);
+                    assert!(visible(CHECK_APP));
+                    assert_eq!(visible(DOWNLOAD_APP), action.is_some());
+                    if let Some(label) = action {
+                        assert_eq!(control_text(control(DOWNLOAD_APP)), label)
+                    }
+                    preview(name);
                 }
-                println!("GitHub check: {}", panel.0.update.borrow().message());
-                assert!(!matches!(
-                    *panel.0.update.borrow(),
-                    updates::Status::Failed(_) | updates::Status::Idle
-                ));
-                preview("live");
+                assert_eq!(control_text(control(CHECK_APP)), "重试");
+                if std::env::var_os("ST_TEST_GITHUB").is_some() {
+                    click(CHECK_APP);
+                    let start = std::time::Instant::now();
+                    while panel.0.update_pending.borrow().is_some() {
+                        assert!(start.elapsed() < std::time::Duration::from_secs(45));
+                        let mut msg = MSG::default();
+                        if PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_UPDATE_READY,
+                            WM_UPDATE_READY,
+                            PM_REMOVE,
+                        )
+                        .as_bool()
+                        {
+                            DispatchMessageW(&msg);
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    println!("GitHub check: {}", panel.0.update.borrow().message());
+                    assert!(!matches!(
+                        *panel.0.update.borrow(),
+                        updates::Status::Failed(_) | updates::Status::Idle
+                    ));
+                    preview("live");
+                }
+            } else {
+                panel.0.command(CHECK_APP, 0)?;
+                panel.0.command(DOWNLOAD_APP, 0)?;
+                assert!(panel.0.update_pending.borrow().is_none());
             }
             click(NAV);
             assert!(visible(DIRECTORY) && !visible(SEARCH) && !visible(REPOSITORY));
@@ -1571,13 +1641,17 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::RestartAdmin));
             click(ALWAYS_ADMIN);
             assert_eq!(panel.next_request(), Some(Request::AlwaysAdmin));
-            click(AUTO_START);
-            assert_eq!(
-                panel.next_request(),
-                Some(Request::AutoStart(
-                    panel.0.startup.get() != Some(startup::Status::On)
-                ))
-            );
+            if crate::channel::DEV {
+                assert!(!visible(AUTO_START));
+            } else {
+                click(AUTO_START);
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::AutoStart(
+                        panel.0.startup.get() != Some(startup::Status::On)
+                    ))
+                );
+            }
             assert!(!visible(FORMAT + 2));
             click(FORMAT);
             assert_eq!(panel.next_request(), Some(Request::Format(Format::Png)));
@@ -1733,7 +1807,10 @@ mod tests {
                 );
             }
             SendMessageW(reopened.0.control(AUTO_START), BM_CLICK, None, None);
-            assert_eq!(reopened.next_request(), Some(Request::AutoStart(false)));
+            assert_eq!(
+                reopened.next_request(),
+                (!crate::channel::DEV).then_some(Request::AutoStart(false))
+            );
             reopened.0.page.set(Page::Extensions);
             reopened.0.refresh()?;
             if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {

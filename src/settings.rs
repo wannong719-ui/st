@@ -10,7 +10,7 @@ use windows::{
         System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
         UI::Input::KeyboardAndMouse::*,
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{Error, PCWSTR, Result},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,8 +58,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
-            capture_hotkey: "F1".to_owned(),
-            pin_hotkey: "F3".to_owned(),
+            capture_hotkey: crate::channel::ID.capture.to_owned(),
+            pin_hotkey: crate::channel::ID.pin.to_owned(),
             save_directory: String::new(),
             format: Format::Png,
             history_enabled: true,
@@ -140,10 +140,16 @@ impl Settings {
     }
 }
 
+pub(crate) fn data_folder() -> &'static str {
+    crate::channel::ID.folder
+}
+
 fn settings_path() -> Result<PathBuf> {
     let base =
         std::env::var_os("APPDATA").ok_or_else(|| Error::new(E_FAIL, "找不到 APPDATA 配置目录"))?;
-    Ok(PathBuf::from(base).join("ST").join("settings.toml"))
+    Ok(PathBuf::from(base)
+        .join(data_folder())
+        .join("settings.toml"))
 }
 
 fn win_error(error: impl std::fmt::Display) -> Error {
@@ -198,10 +204,7 @@ pub struct SingleInstance(HANDLE);
 
 impl SingleInstance {
     pub fn enter(restarting: bool) -> Result<Option<Self>> {
-        Self::acquire(
-            w!("Local\\ST.Desktop.703eac2d-4fb0-4274-bd50-023f37f4b100"),
-            restarting,
-        )
+        Self::acquire(crate::channel::ID.mutex, restarting)
     }
 
     fn acquire(name: PCWSTR, restarting: bool) -> Result<Option<Self>> {
@@ -247,6 +250,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn channel_defaults_match_the_registered_shortcuts() -> Result<()> {
+        use crate::channel::{DEV, ID, STABLE};
+        let (folder, keys, suffix) = if DEV {
+            ("ST-Dev", MOD_CONTROL | MOD_SHIFT, "dev")
+        } else if STABLE {
+            ("ST", HOT_KEY_MODIFIERS(0), "")
+        } else {
+            ("ST-Beta", MOD_CONTROL, "beta")
+        };
+        let version = semver::Version::parse(env!("ST_VERSION")).unwrap();
+        assert_eq!(version.pre.as_str(), suffix);
+        assert_eq!(data_folder(), folder);
+        assert!(settings_path()?.ends_with(Path::new(folder).join("settings.toml")));
+        let [capture, pin] = Settings::default().hotkeys()?;
+        assert_eq!(capture.unwrap().modifiers, keys | MOD_NOREPEAT);
+        assert_eq!(pin.unwrap().modifiers, keys | MOD_NOREPEAT);
+        for key in [ID.clipboard, ID.translation] {
+            assert_eq!(
+                parse_hotkey(key)?.unwrap().modifiers,
+                crate::channel::extension_modifiers()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reads_defaults_and_validates_hotkeys() -> Result<()> {
         let settings: Settings =
             toml::from_str("capture_hotkey = 'Ctrl+Shift+A'\nformat = 'jpeg'\n")
@@ -265,7 +294,7 @@ mod tests {
         assert_eq!(parse_hotkey(" ")?, None);
         assert!(
             Settings {
-                capture_hotkey: "f3".to_owned(),
+                capture_hotkey: crate::channel::ID.pin.to_ascii_lowercase(),
                 ..Default::default()
             }
             .hotkeys()

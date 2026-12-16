@@ -124,7 +124,9 @@ impl History {
     pub(crate) fn directory() -> Result<PathBuf> {
         let base =
             std::env::var_os("LOCALAPPDATA").ok_or_else(|| error("无法定位剪贴板历史目录"))?;
-        Ok(PathBuf::from(base).join("ST").join("clipboard"))
+        Ok(PathBuf::from(base)
+            .join(crate::settings::data_folder())
+            .join("clipboard"))
     }
 
     pub fn open(settings: &Settings) -> Result<Self> {

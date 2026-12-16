@@ -46,9 +46,10 @@ try {
     if ($Id -cnotmatch '^st\.[a-z][a-z0-9-]{0,31}$' -or $Version -notmatch '^\d+\.\d+\.\d+$') { throw '插件 ID 或版本号无效' }
     if (!$Executable) {
         if ($Id -ne 'st.qrcode') { throw '请传入 -Executable' }
-        cargo build --release --locked --manifest-path (Join-Path $PSScriptRoot 'qrcode\Cargo.toml')
+        $project = Join-Path $PSScriptRoot '..\..\st-plugins\plugins\qrcode'
+        cargo build --release --locked --manifest-path (Join-Path $project 'Cargo.toml') --target-dir (Join-Path $project 'target')
         if ($LASTEXITCODE) { throw '二维码插件构建失败' }
-        $Executable = Join-Path $PSScriptRoot 'qrcode\target\release\st-qrcode.exe'
+        $Executable = Join-Path $project 'target\release\st-qrcode.exe'
     }
     $exe = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Executable).Path)
     $manifest = [ordered]@{

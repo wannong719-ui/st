@@ -782,7 +782,9 @@ struct Backup {
 pub(crate) fn backup_dir() -> Result<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| Error::new(E_FAIL, "无法定位贴图备份目录"))?;
-    Ok(PathBuf::from(root).join("ST").join("pins"))
+    Ok(PathBuf::from(root)
+        .join(crate::settings::data_folder())
+        .join("pins"))
 }
 
 fn valid_backup_id(id: &str) -> bool {
@@ -956,7 +958,8 @@ fn restore_from(
             result
         })();
         if let Err(error) = restored {
-            errors.push(error.to_string());
+            crate::log_error("恢复贴图", &error);
+            errors.push(crate::user_message(&error));
         }
     }
     if errors.is_empty() {

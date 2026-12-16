@@ -23,16 +23,15 @@ pub fn run(path: &Path, expected: &Manifest, frame: Frame) -> Result<String> {
     fs::write(&program, exe)?;
     let png = output::png_bytes(&frame)?;
     let mut command = Command::new(&program);
-    command.current_dir(dir.path()).creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command
+        .current_dir(dir.path())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000); // CREATE_NO_WINDOW
     communicate(command, png, Duration::from_secs(20))
 }
 
-fn communicate(mut cmd: Command, png: Vec<u8>, timeout: Duration) -> Result<String> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+pub(super) fn communicate(mut cmd: Command, png: Vec<u8>, timeout: Duration) -> Result<String> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();

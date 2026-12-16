@@ -225,7 +225,13 @@ impl Canvas {
                 return;
             }
             if p.installed {
-                self.link(base, if p.update { "有更新" } else { "管理" }, 553., y, 72.);
+                if crate::plugins::development() {
+                    if p.tool.enabled {
+                        self.link(base, "选图运行", 553., y, 72.);
+                    }
+                } else {
+                    self.link(base, if p.update { "有更新" } else { "管理" }, 553., y, 72.);
+                }
                 if p.tool.enabled {
                     self.link(
                         base + 1,
@@ -248,8 +254,9 @@ impl Canvas {
         self.text(item.label, 1, 276., y - 10., 140., t.text);
         if !item.shortcut.is_empty() {
             let x = if item.id == 4 { 364. } else { 354. };
-            self.fill(x, y - 20., 52., 20., 5., t.hover);
-            self.text(item.shortcut, 4, x, y - 10., 52., t.muted);
+            let width = if item.shortcut.len() > 6 { 92. } else { 52. };
+            self.fill(x, y - 20., width, 20., 5., t.hover);
+            self.text(item.shortcut, 4, x, y - 10., width, t.muted);
         }
         self.text(item.description, 0, 276., y + 11., 346., t.muted);
         if item.installed {
@@ -389,7 +396,18 @@ impl Canvas {
 
         self.text("启动与权限", 6, 209., 293., 300., t.muted);
         self.card(312., 220.);
-        {
+        let dev = crate::plugins::development();
+        if crate::channel::DEV {
+            self.label(
+                if dev {
+                    "本地插件开发模式"
+                } else {
+                    "ST Dev 开发版"
+                },
+                "开发版不设置开机启动，不影响其他版本的启动项",
+                339.,
+            );
+        } else {
             let startup = state.startup.get();
             self.label(
                 "开机时启动",
@@ -446,7 +464,7 @@ impl Canvas {
             370.,
             t.muted,
         );
-        {
+        if !dev {
             let label = if elevated {
                 "以普通用户身份重启"
             } else {
@@ -458,20 +476,32 @@ impl Canvas {
             self.button(RESTART_ADMIN, label, 614., 432., 182., 36.);
         }
         self.line(477.);
-        self.label(
-            "始终以管理员身份运行",
-            if s.run_as_admin {
-                "下次启动时请求授权，取消后以普通权限运行"
-            } else if elevated {
-                "本次已提升权限，下次正常启动时使用普通权限"
-            } else {
-                "开启后从下次启动生效，Windows 可能提示授权"
-            },
-            504.,
-        );
-        self.switch(ALWAYS_ADMIN, "始终以管理员身份运行", 504., s.run_as_admin);
+        if dev {
+            self.label(
+                "管理员权限已禁用",
+                "本地开发插件仅允许以普通用户身份运行",
+                504.,
+            );
+        } else {
+            self.label(
+                "始终以管理员身份运行",
+                if s.run_as_admin {
+                    "下次启动时请求授权，取消后以普通权限运行"
+                } else if elevated {
+                    "本次已提升权限，下次正常启动时使用普通权限"
+                } else {
+                    "开启后从下次启动生效，Windows 可能提示授权"
+                },
+                504.,
+            );
+            self.switch(ALWAYS_ADMIN, "始终以管理员身份运行", 504., s.run_as_admin);
+        }
         self.text(
-            "恢复默认设置会关闭开机启动和管理员启动",
+            if crate::channel::DEV {
+                "仅重置开发版的设置"
+            } else {
+                "恢复默认设置会关闭开机启动和管理员启动"
+            },
             0,
             209.,
             564.,
@@ -555,7 +585,11 @@ impl Canvas {
             );
         }
         self.text(
-            "点击快捷键框，再按 F1–F24 或组合键，例如 Ctrl + Shift + A。按 Esc 取消录制。",
+            if crate::channel::hotkeys_enabled() {
+                "点击快捷键框，再按 F1–F24 或组合键，例如 Ctrl + Shift + A。按 Esc 取消录制。"
+            } else {
+                "本次启动已关闭全局快捷键。快捷键设置将在下次正常启动时生效。"
+            },
             0,
             210.,
             308.,
@@ -718,12 +752,18 @@ impl Canvas {
             240.,
             t.muted,
         );
-
+        let dev = crate::plugins::development();
         if state.elevated || state.plugin_busy.get() {
-            for (label, x, w) in [("导入插件", 605., 99.), ("刷新目录", 715., 103.)] {
+            for (label, x, w) in [
+                (if dev { "本地开发" } else { "导入插件" }, 605., 99.),
+                (if dev { "重载配置" } else { "刷新目录" }, 715., 103.),
+            ] {
                 self.fill(x, 29., w, 30., 7., t.hover);
                 self.text(label, 4, x, 44., w, t.muted);
             }
+        } else if dev {
+            self.text("本地开发", 3, 605., 44., 99., t.accent);
+            self.link(REFRESH, "重载配置", 715., 44., 103.);
         } else {
             self.link(IMPORT, "导入插件", 605., 44., 99.);
             self.link(REFRESH, "刷新目录", 715., 44., 103.);
@@ -770,6 +810,8 @@ impl Canvas {
             message.as_str()
         } else if state.elevated {
             "外部插件已停用，请在「常规」中以普通用户身份重启 ST"
+        } else if dev && status.is_empty() {
+            "本地 EXE 未签名，重新编译后下次运行即生效"
         } else if status.is_empty() {
             "刷新目录可检查更新，也可以导入已签名的 .stplugin 文件"
         } else {
@@ -804,11 +846,11 @@ impl Canvas {
     fn about(&mut self, state: &State) {
         let t = self.theme;
         self.card(84., 170.);
-        self.text("ST", 2, 234., 117., 48., t.text);
+        self.text(crate::channel::PRODUCT, 2, 234., 117., 104., t.text);
         self.text(
-            concat!("版本  ", env!("CARGO_PKG_VERSION")),
+            crate::channel::VERSION_LABEL,
             0,
-            277.,
+            if crate::channel::STABLE { 277. } else { 334. },
             119.,
             320.,
             t.muted,
@@ -836,7 +878,16 @@ impl Canvas {
         );
         self.line(183.);
 
-        self.update_controls(state);
+        if !crate::channel::STABLE {
+            let note = if crate::channel::DEV {
+                "开发版不检查正式版更新。请从源码重新构建。"
+            } else {
+                "测试版更新渠道尚未开放。请使用新的测试包更新。"
+            };
+            self.text(note, 0, 235., 218., 550., t.muted);
+        } else {
+            self.update_controls(state);
+        }
         self.text("本地数据", 6, 209., 291., 400., t.muted);
         self.local_data();
     }
@@ -923,6 +974,23 @@ impl Canvas {
         self.fill(0., 0., 178., 600., 0., t.bg);
         self.fill(177., 0., 1., 600., 0., t.line);
         self.text("ST", 2, 78., 42., 86., t.text);
+        if !crate::channel::STABLE {
+            let (label, bg, ink) = if crate::channel::DEV {
+                (
+                    "DEV",
+                    t.tone(0xefe7ff, 0x39295b),
+                    t.tone(0x6827bb, 0xd8b8ff),
+                )
+            } else {
+                (
+                    "BETA",
+                    t.tone(0xffebd5, 0x53331e),
+                    t.tone(0xa73d00, 0xffc48c),
+                )
+            };
+            self.fill(115., 32., 48., 20., 6., bg);
+            self.text(label, 4, 115., 42., 48., ink);
+        }
         self.text("截图工具", 0, 79., 66., 91., t.muted);
         let nav = [
             ("\u{e713}", "常规"),

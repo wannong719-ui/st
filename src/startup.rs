@@ -11,7 +11,7 @@ use windows::{
 };
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const NAME: PCWSTR = w!("ST 截图工具");
+const NAME: PCWSTR = crate::channel::ID.startup;
 pub const FLAG: &str = "--autostart";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -24,10 +24,16 @@ pub enum Status {
 
 // Use the Run value as the source of truth, including for portable copies.
 pub fn status() -> Result<Status> {
+    if crate::channel::DEV {
+        return Ok(Status::Off);
+    }
     read(RUN, &command(&std::env::current_exe()?))
 }
 
 pub fn set(enabled: bool) -> Result<()> {
+    if crate::channel::DEV {
+        return Err(Error::new(E_FAIL, "开发版不支持开机启动"));
+    }
     update(RUN, &command(&std::env::current_exe()?), enabled)
 }
 

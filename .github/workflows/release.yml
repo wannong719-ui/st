@@ -65,22 +65,34 @@ jobs:
           Write-Host "Building ST $actual from $env:RELEASE_TAG"
       - name: Check Windows builds
         shell: pwsh
+        env:
+          ST_RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo +stable fmt --all -- --check
+          cargo +stable test --locked plugins::
           cargo +stable clippy --release --locked --all-targets -- -D warnings
           cargo +stable test --release --locked
           cargo +stable check --release --locked --all-features --all-targets
-          cargo +stable test --release --manifest-path plugin-kit/qrcode/Cargo.toml --locked
+          if (Test-Path plugin-kit/qrcode/Cargo.toml) {
+            cargo +stable test --release --manifest-path plugin-kit/qrcode/Cargo.toml --locked
+          }
           cargo +stable build --release --locked
-          $hash = (Get-FileHash target/release/st.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Encoding ascii -Path target/release/SHA256SUMS.txt -Value "$hash  st.exe"
+          $file = if ($env:ST_RELEASE_TAG) { 'st.exe' } else { 'st-beta.exe' }
+          $info = (Get-Item 'target/release/st.exe').VersionInfo
+          if ($env:ST_RELEASE_TAG) {
+            if ("v$($info.ProductVersion)" -cne $env:ST_RELEASE_TAG) { throw 'Unexpected release version' }
+          } elseif ($info.ProductVersion -notlike '*-beta+*') {
+            throw 'Untagged builds must use the Beta channel'
+          }
+          New-Item -ItemType Directory -Path dist/package -Force | Out-Null
+          Copy-Item -LiteralPath target/release/st.exe -Destination "dist/package/$file"
+          $hash = (Get-FileHash "dist/package/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -Path dist/package/SHA256SUMS.txt -Value "$hash  $file"
       - uses: actions/upload-artifact@v4
         with:
           name: st-windows-x64
-          path: |
-            target/release/st.exe
-            target/release/SHA256SUMS.txt
+          path: dist/package/
           if-no-files-found: error
 
   draft:

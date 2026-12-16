@@ -1,6 +1,125 @@
 use super::*;
 
 #[test]
+fn development_is_opt_in() {
+    assert!(configure(&["st".into()]).is_ok());
+    assert!(!development());
+    assert!(
+        Manager::directory()
+            .unwrap()
+            .ends_with(Path::new(crate::channel::ID.folder).join("plugins"))
+    );
+    assert!(configure(&["st".into(), "--dev-plugins".into()]).is_err());
+    assert!(configure(&["st".into(), "--dev-plugins".into(), "--extensions".into()]).is_err());
+    #[cfg(not(st_channel = "dev"))]
+    assert!(configure(&["st".into(), "--dev-plugins".into(), "dev.toml".into()]).is_err());
+    assert!(!development());
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("dev.toml");
+    let entry = r#"
+        [[plugins]]
+        id = "st.test"
+        name = "示例"
+        description = "本地测试"
+        version = "1.0.0"
+        executable = "demo.exe"
+    "#;
+    fs::write(&config, entry)?;
+    assert!(Manager::local(&config).is_err());
+    fs::write(tmp.path().join("demo.exe"), [])?;
+    if crate::admin::elevated() {
+        assert!(Manager::local(&config).is_err());
+        return Ok(());
+    }
+    let manager = Manager::local(&config)?;
+    let mut s = Settings::default();
+    assert_eq!(manager.shortcuts(&s)[0].id, "st.test");
+    s.plugins.entry("st.test".into()).or_default().enabled = false;
+    assert!(manager.shortcuts(&s).is_empty());
+    assert!(!manager.rows(&s)[0].tool.enabled);
+    for cmd in [
+        Command::Import(config.clone()),
+        Command::Download("st.test".into()),
+        Command::Remove("st.test".into()),
+        Command::Rollback("st.test".into()),
+    ] {
+        assert!(manager.clone().execute(cmd).is_err());
+    }
+    for bad in [
+        entry.repeat(2),
+        entry.replace("st.test", "st.abc/def"),
+        entry.replace("demo.exe", "../demo.exe"),
+        entry.replace("demo.exe", "demo.cmd"),
+        entry.replace("demo.exe", "C:/Windows/System32/cmd.exe"),
+    ] {
+        fs::write(&config, bad)?;
+        assert!(manager.clone().execute(Command::Refresh).is_err());
+        assert_eq!(manager.rows(&s)[0].name, "示例");
+    }
+    fs::write(&config, entry.replace("示例", "新名称"))?;
+    let Outcome::Updated(next, _) = manager.execute(Command::Refresh)? else {
+        panic!()
+    };
+    assert_eq!(next.rows(&s)[0].name, "新名称");
+    assert!(!next.rows(&s)[0].tool.enabled);
+    assert!(next.installed.is_empty() && next.catalog.is_empty());
+    Ok(())
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+#[ignore = "run st-plugins/Dev.ps1 -Test in a dedicated process"]
+fn local_qrcode() -> Result<()> {
+    let Ok(config) = std::env::var("ST_DEV_TEST_CONFIG") else {
+        eprintln!("Run st-plugins/Dev.ps1 -Test to test the local QR plugin.");
+        return Ok(());
+    };
+    configure(&["st".into(), "--dev-plugins".into(), config])?;
+    assert_eq!(crate::settings::data_folder(), "ST-Dev");
+    let manager = Manager::load()?;
+    let png = fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
+    let run = |manager: &Manager| -> Result<String> {
+        let frame = output::decode_image(&png, image::ImageFormat::Png)?;
+        let Outcome::Text(_, text) = manager.run("st.qrcode", frame)? else {
+            panic!()
+        };
+        Ok(text)
+    };
+    assert_eq!(run(&manager)?, "ST local plugin test");
+
+    // Simulate a rebuild without touching the developer's actual binary.
+    let local = manager.local.as_ref().unwrap();
+    let source = local.plugins["st.qrcode"].program(local.file.parent().unwrap())?;
+    let temp = tempfile::tempdir()?;
+    let exe = temp.path().join("plugin.exe");
+    let config = temp.path().join("dev.toml");
+    fs::write(
+        &config,
+        r#"
+        [[plugins]]
+        id = "st.qrcode"
+        name = "二维码"
+        description = ""
+        version = "1.0.0"
+        executable = "plugin.exe"
+    "#,
+    )?;
+    fs::copy(&source, &exe)?;
+    let test = Manager::local(&config)?;
+    assert_eq!(run(&test)?, "ST local plugin test");
+    fs::remove_file(&exe)?;
+    assert!(run(&test).is_err());
+    fs::copy(source, exe)?;
+    assert_eq!(run(&test)?, "ST local plugin test");
+    Ok(())
+}
+
+#[test]
 fn rejects_unknown_signatures_and_unsafe_names() {
     for name in [
         "st.",

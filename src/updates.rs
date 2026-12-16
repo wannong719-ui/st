@@ -46,6 +46,9 @@ impl Status {
 }
 
 pub fn check() -> Status {
+    if !crate::channel::STABLE {
+        return Status::Failed("此渠道未启用正式版更新");
+    }
     let response = network::get(
         "api.github.com",
         "/repos/wannong719-ui/st/releases/latest",

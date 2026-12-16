@@ -67,17 +67,34 @@ pub fn verify(data: &[u8], signature: &[u8]) -> Result<()> {
     }
 }
 
-pub fn validate(manifest: &Manifest) -> Result<()> {
-    if !valid_id(&manifest.id)
-        || manifest.name.trim().is_empty()
-        || manifest.name.chars().count() > 24
-        || manifest.description.chars().count() > 100
-        || manifest.name.contains(char::is_control)
-        || manifest.description.contains(char::is_control)
-        || !manifest.version.pre.is_empty()
-        || !manifest.version.build.is_empty()
-        || manifest.executable_sha256.len() != 64
+pub(super) fn validate_info(
+    id: &str,
+    name: &str,
+    description: &str,
+    version: &semver::Version,
+) -> Result<()> {
+    if !valid_id(id)
+        || name.trim().is_empty()
+        || name.chars().count() > 24
+        || description.chars().count() > 100
+        || name.contains(char::is_control)
+        || description.contains(char::is_control)
+        || !version.pre.is_empty()
+        || !version.build.is_empty()
     {
+        return Err(error("插件描述文件无效"));
+    }
+    Ok(())
+}
+
+pub fn validate(manifest: &Manifest) -> Result<()> {
+    validate_info(
+        &manifest.id,
+        &manifest.name,
+        &manifest.description,
+        &manifest.version,
+    )?;
+    if manifest.executable_sha256.len() != 64 {
         return Err(error("插件描述文件无效"));
     }
     if !cfg!(target_arch = "x86_64")

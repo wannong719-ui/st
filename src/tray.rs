@@ -63,7 +63,13 @@ impl Menu {
         menu.item(root, MENU_PIN, "\u{e718}", "贴图", &options.pin_hotkey)?;
         menu.item(root, MENU_HISTORY, "\u{e81c}", "截图历史", "")?;
         if options.clipboard_history {
-            menu.item(root, MENU_CLIPBOARD, "\u{e77f}", "剪贴板历史", "Alt+V")?;
+            menu.item(
+                root,
+                MENU_CLIPBOARD,
+                "\u{e77f}",
+                "剪贴板历史",
+                crate::channel::ID.clipboard,
+            )?;
         }
         menu.separator()?;
         menu.group(
@@ -105,7 +111,7 @@ impl Menu {
                 MENU_TRANSLATION,
                 "\u{e775}",
                 "翻译剪贴板文字",
-                "Alt+C",
+                crate::channel::ID.translation,
             )?;
         }
         menu.separator()?;
@@ -181,6 +187,11 @@ impl Menu {
         label: &'static str,
         shortcut: &str,
     ) -> Result<()> {
+        let shortcut = if crate::channel::hotkeys_enabled() {
+            shortcut
+        } else {
+            ""
+        };
         let width = if menu == self.root {
             212.max(84 + 8 * shortcut.len() as i32)
         } else {
@@ -488,7 +499,11 @@ mod tests {
         let menu = Menu::new(&options, 1.5, false)?;
         assert!(!menu.items.iter().any(|row| row.label == "演示画布"));
         assert!(menu.items.iter().any(|row| row.label == "图片文字识别…"));
-        assert!(menu.items.iter().any(|row| row.shortcut == "Alt+V"));
+        assert!(
+            menu.items
+                .iter()
+                .any(|row| row.shortcut == crate::channel::ID.clipboard)
+        );
         Ok(())
     }
 }

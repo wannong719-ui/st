@@ -3,6 +3,7 @@
 mod admin;
 mod annotation;
 mod capture;
+mod channel;
 mod clipboard;
 mod clipboard_history;
 mod extensions;
@@ -57,7 +58,7 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
-const HOST_CLASS: PCWSTR = w!("StTrayHost");
+const HOST_CLASS: PCWSTR = channel::ID.host;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CAPTURE_READY: u32 = WM_APP + 2;
 const HOTKEY_SNIP: i32 = 1;
@@ -242,12 +243,19 @@ fn run() -> Result<()> {
     }
 
     let arguments: Vec<_> = std::env::args().collect();
+    plugins::configure(&arguments)?;
     let startup = START_MODES
         .iter()
         .position(|flag| arguments.iter().any(|arg| arg == flag))
         .map_or(0, |i| i + 1);
     let restarting = arguments.iter().any(|arg| arg == admin::RESTART);
     let Some(_instance) = settings::SingleInstance::enter(restarting)? else {
+        if plugins::development() {
+            return Err(Error::new(
+                E_FAIL,
+                "请先从托盘退出已运行的 ST Dev，再启动本地插件开发模式",
+            ));
+        }
         if arguments.iter().any(|arg| arg == startup::FLAG) {
             return Ok(());
         }
@@ -282,7 +290,9 @@ fn run() -> Result<()> {
         report_error(None, "读取设置失败，已使用默认设置", &error);
         settings::Settings::default()
     });
-    if admin::should_request(options.run_as_admin, restarting, admin::elevated()) {
+    if !plugins::development()
+        && admin::should_request(options.run_as_admin, restarting, admin::elevated())
+    {
         match admin::restart(HWND::default(), startup) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
@@ -291,6 +301,7 @@ fn run() -> Result<()> {
     }
     let mut app = App::new(options)?;
     match startup {
+        0 if plugins::development() => app.show_settings(settings::Page::Extensions),
         1 => app.start_capture(),
         2 => app.start_capture_with(CaptureMode::CurrentMonitor),
         3 => app.start_capture_with(CaptureMode::Desktop),
@@ -400,6 +411,7 @@ fn spawn_capture(
 
 impl App {
     fn new(options: settings::Settings) -> Result<Self> {
+        let plugins = plugins::Manager::load()?;
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let icon = icon::application(instance)?;
@@ -505,7 +517,7 @@ impl App {
                 hotkey_registered,
                 pending: None,
                 pending_ocr: None,
-                plugins: plugins::Manager::load(),
+                plugins,
                 pending_plugin: None,
                 plugin_status: String::new(),
                 #[cfg(feature = "legacy-tools")]
@@ -1673,6 +1685,7 @@ impl App {
                     }
                 }
                 let status = match &cmd {
+                    plugins::Command::Refresh if plugins::development() => "正在重载本地插件配置…",
                     plugins::Command::Refresh => "正在从 GitHub 获取插件目录…",
                     plugins::Command::Download(_) => "正在下载并校验插件…",
                     _ => "正在处理插件…",
@@ -1742,6 +1755,7 @@ impl App {
             return;
         }
         if reset
+            && !channel::DEV
             && result.is_ok()
             && let Err(err) = startup::set(false)
         {
@@ -1797,7 +1811,8 @@ impl App {
         let mut registered = std::array::from_fn(|i| !changed[i] && old_registered[i]);
         let result = (|| {
             for (index, key) in new_keys.into_iter().enumerate() {
-                if changed[index]
+                if channel::hotkeys_enabled()
+                    && changed[index]
                     && let Some(key) = key
                 {
                     unsafe {
@@ -1888,7 +1903,13 @@ impl App {
             uFlags: NIF_INFO,
             ..self.tray
         };
-        notice.szInfoTitle[..2].copy_from_slice(&[b'S' as u16, b'T' as u16]);
+        for (dst, unit) in notice
+            .szInfoTitle
+            .iter_mut()
+            .zip(channel::PRODUCT.encode_utf16())
+        {
+            *dst = unit;
+        }
         for (cell, unit) in notice
             .szInfo
             .iter_mut()
@@ -2142,7 +2163,7 @@ fn log_error(title: &str, error: &Error) {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
-    let dir = std::path::PathBuf::from(base).join("ST");
+    let dir = std::path::PathBuf::from(base).join(settings::data_folder());
     let path = dir.join("errors.log");
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -2199,6 +2220,9 @@ fn report_error(owner: Option<HWND>, title: &str, error: &Error) {
 }
 
 fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 2]) -> [bool; 2] {
+    if !channel::hotkeys_enabled() {
+        return [false; 2];
+    }
     let ids = [HOTKEY_SNIP, HOTKEY_PIN];
     let names = ["截图", "贴图"];
     std::array::from_fn(|index| {
@@ -2220,11 +2244,14 @@ fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 2]) -> 
 }
 
 fn register_clipboard_hotkey(hwnd: HWND) {
+    if !channel::hotkeys_enabled() {
+        return;
+    }
     unsafe {
         let _ = RegisterHotKey(
             Some(hwnd),
             HOTKEY_CLIPBOARD,
-            MOD_ALT | MOD_NOREPEAT,
+            channel::extension_modifiers(),
             u32::from(b'V'),
         );
     }
@@ -2232,22 +2259,27 @@ fn register_clipboard_hotkey(hwnd: HWND) {
 
 #[cfg(feature = "legacy-tools")]
 fn register_translation_hotkey(hwnd: HWND) {
+    if !channel::hotkeys_enabled() {
+        return;
+    }
     unsafe {
         let _ = RegisterHotKey(
             Some(hwnd),
             HOTKEY_TRANSLATE,
-            MOD_ALT | MOD_NOREPEAT,
+            channel::extension_modifiers(),
             u32::from(b'C'),
         );
     }
 }
 
 fn set_tray_tip(tray: &mut NOTIFYICONDATAW, options: &settings::Settings) {
-    let mut tip = "ST".to_owned();
-    if !options.capture_hotkey.is_empty() {
+    let mut tip = channel::ID.tooltip.to_owned();
+    if !channel::hotkeys_enabled() {
+        tip.push_str(" · 全局快捷键已关闭");
+    } else if !options.capture_hotkey.is_empty() {
         tip.push_str(&format!(" · {} 截图", options.capture_hotkey));
     }
-    if !options.pin_hotkey.is_empty() {
+    if channel::hotkeys_enabled() && !options.pin_hotkey.is_empty() {
         tip.push_str(&format!(" · {} 贴图", options.pin_hotkey));
     }
     tray.szTip.fill(0);

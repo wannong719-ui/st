@@ -82,7 +82,7 @@ impl Action {
             Self::LongCapture => "滚动长截图（F8）",
             Self::Record => "区域 GIF 录屏（F9）",
             Self::More => "更多扩展",
-            Self::Through => "鼠标穿透（Ctrl+B，F1 恢复）",
+            Self::Through => "鼠标穿透（Ctrl+B，按截图快捷键恢复）",
             Self::Save => "保存图片（Ctrl+S）",
             Self::Pin => "贴到屏幕",
             Self::Cancel => "取消（Esc）",

@@ -46,7 +46,7 @@ ST 是用 Rust 和 Windows 原生 API 开发的截图工具。按 **F1** 截图�
 
 插件以当前用户权限运行，调用时会收到选区或所选图片。请使用普通权限启动 ST。管理员模式下「导入插件」和「刷新目录」会置灰，内置功能不受影响。卸载插件会删除安装包和备份，保留启用和固定偏好。
 
-开发者可参考[插件打包与发布说明](plugin-kit/README.md)。
+开发者可以将 `st` 和 `st-plugins` 放在同一父目录下，在本仓库运行 `..\st-plugins\Dev.ps1`。Debug 版会打开「扩展管理」，可直接运行本地编译的插件。详见[本地调试与签名发布](plugin-kit/README.md)。
 
 ## 设置与权限
 
@@ -129,16 +129,26 @@ pinned = false
 
 ## 从源码构建
 
-在 Windows 上安装 [Rust](https://rustup.rs/) 的 MSVC 工具链，以及包含 C++ 桌面开发工具和 Windows SDK 的 Visual Studio Build Tools。在仓库根目录运行以下命令。
+在 Windows 上安装 [Rust](https://rustup.rs/) 的 MSVC 工具链，以及包含 C++ 桌面开发工具和 Windows SDK 的 Visual Studio Build Tools。在仓库根目录使用 PowerShell 7.2 或更高版本打包。
 
 ```powershell
-cargo build --release --locked
-.\target\release\st.exe
+.\build.ps1 dev
+.\build.ps1 beta
 ```
 
-本地构建使用 `Cargo.toml` 中的版本号。GitHub Actions 发布构建从 Git 标签读取版本号，例如 `v0.1.1` 会在「关于」页显示为 `0.1.1`。详见[主程序发布与补打说明](plugin-kit/README.md#主程序发布)。
+| 渠道 | 启动文件 | 图标 | 截图 / 贴图 | 剪贴板历史 | 数据文件夹 |
+| --- | --- | --- | --- | --- | --- |
+| Dev 开发版 | `dist\dev\st-dev.exe` | 紫色 D | Ctrl+Shift+F1 / Ctrl+Shift+F3 | Shift+Alt+V | `ST-Dev` |
+| Beta 测试版 | `dist\beta\st-beta.exe` | 橙色 B | Ctrl+F1 / Ctrl+F3 | Ctrl+Alt+V | `ST-Beta` |
+| Stable 正式版 | GitHub Releases 中的 `st.exe` | 原图标 | F1 / F3 | Alt+V | `ST` |
 
-ST 使用单实例模式。测试新构建前，请从托盘退出已运行的版本。下面的命令包含会打开原生菜单并捕获桌面的测试，请在已登录的 Windows 桌面会话中串行运行。签名插件的端到端测试需要单独运行 [Test-Plugins.ps1](plugin-kit/Test-Plugins.ps1)，详见[插件测试说明](plugin-kit/README.md)。
+三种渠道可以同时运行，每个渠道只保留一个实例。上表列出默认快捷键，已保存的自定义快捷键优先。剪贴板历史需手动开启。各渠道分别在 `%APPDATA%` 和 `%LOCALAPPDATA%` 下保存设置、历史、插件和备份。Dev 不设置开机启动，Beta 和正式版有各自的 Windows 启动项。要在本次调试中停用全局快捷键，可运行 `.\dist\dev\st-dev.exe --no-hotkeys`。
+
+直接执行 `cargo run` 或 `cargo build` 默认使用 Dev，`cargo build --release` 默认使用 Beta。Cargo 在 `target` 下保留包名 `st.exe`，打包脚本会按渠道命名。渠道在编译时确定，重命名不会切换配置或更新来源。
+
+本地版本号包含 Git 提交短哈希，Beta 还会显示构建日期。`dirty` 表示构建时有未提交的更改。只有正式版检查主程序更新。带标签的发布构建从 Git 标签读取版本号，例如 `v0.1.1` 对应 `0.1.1`。详见[主程序发布与补打说明](plugin-kit/README.md#主程序发布)。
+
+重新打包前，请从托盘退出要覆盖的同渠道程序。下面的命令包含会打开原生菜单并捕获桌面的测试，请在已登录的 Windows 桌面会话中串行运行。签名插件的端到端测试需要单独运行 [Test-Plugins.ps1](plugin-kit/Test-Plugins.ps1)，详见[插件测试说明](plugin-kit/README.md)。
 
 ```powershell
 cargo test --release --locked -- --include-ignored --test-threads=1

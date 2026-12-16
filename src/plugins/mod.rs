@@ -1,3 +1,5 @@
+#[cfg(st_channel = "dev")]
+mod development;
 mod package;
 mod runtime;
 #[cfg(test)]
@@ -33,6 +35,41 @@ fn valid_id(id: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
     })
+}
+
+#[cfg(st_channel = "dev")]
+static DEV_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn configure(args: &[String]) -> Result<()> {
+    let mut args = args.iter();
+    if !args.any(|s| s == "--dev-plugins") {
+        return Ok(());
+    }
+    #[cfg(not(st_channel = "dev"))]
+    {
+        Err(error("本地插件开发模式仅适用于 Debug 构建"))
+    }
+    #[cfg(st_channel = "dev")]
+    {
+        require_normal_user()?;
+        let path = args
+            .next()
+            .filter(|s| !s.starts_with("--") && !s.is_empty())
+            .ok_or_else(|| error("请在 --dev-plugins 后指定本地插件配置文件"))?;
+        if args.any(|s| s == "--dev-plugins") {
+            return Err(error("只能指定一个本地插件配置文件"));
+        }
+        DEV_CONFIG
+            .set(PathBuf::from(path))
+            .map_err(|_| error("开发模式已配置"))
+    }
+}
+
+pub fn development() -> bool {
+    #[cfg(st_channel = "dev")]
+    return DEV_CONFIG.get().is_some();
+    #[cfg(not(st_channel = "dev"))]
+    false
 }
 
 #[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
@@ -93,6 +130,8 @@ fn catalog(bytes: &[u8]) -> Result<BTreeMap<String, Release>> {
 
 #[derive(Clone, Default)]
 pub struct Manager {
+    #[cfg(st_channel = "dev")]
+    local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
     catalog: BTreeMap<String, Release>,
     backups: std::collections::BTreeSet<String>,
@@ -133,17 +172,21 @@ impl Manager {
         Ok(PathBuf::from(
             std::env::var_os("LOCALAPPDATA").ok_or_else(|| error("无法定位插件目录"))?,
         )
-        .join("ST")
+        .join(crate::settings::data_folder())
         .join("plugins"))
     }
 
-    pub fn load() -> Self {
-        if crate::admin::elevated() {
-            return Self::default();
+    pub fn load() -> Result<Self> {
+        #[cfg(st_channel = "dev")]
+        if let Some(path) = DEV_CONFIG.get() {
+            return Self::local(path);
         }
-        Self::directory()
+        if crate::admin::elevated() {
+            return Ok(Self::default());
+        }
+        Ok(Self::directory()
             .map(|dir| Self::at(&dir))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     fn at(dir: &Path) -> Self {
@@ -183,6 +226,10 @@ impl Manager {
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.rows(s);
+        }
         self.installed
             .values()
             .chain(
@@ -223,20 +270,33 @@ impl Manager {
         if crate::admin::elevated() {
             return vec![];
         }
+        let make = |id: &String, name: &String| {
+            let tool = s.plugins.get(id).copied().unwrap_or_default();
+            tool.enabled.then(|| Shortcut {
+                id: id.clone(),
+                name: name.clone(),
+                pinned: tool.pinned,
+            })
+        };
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local
+                .plugins
+                .values()
+                .filter_map(|p| make(&p.id, &p.name))
+                .collect();
+        }
         self.installed
             .values()
-            .filter_map(|m| {
-                let tool = s.plugins.get(&m.id).copied().unwrap_or_default();
-                tool.enabled.then(|| Shortcut {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    pinned: tool.pinned,
-                })
-            })
+            .filter_map(|m| make(&m.id, &m.name))
             .collect()
     }
 
     pub fn run(&self, id: &str, frame: Frame) -> Result<Outcome> {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.run(id, frame);
+        }
         let m = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
         let path = Self::directory()?.join(format!("{id}.stplugin"));
         Ok(Outcome::Text(
@@ -247,6 +307,16 @@ impl Manager {
 
     pub fn execute(self, cmd: Command) -> Result<Outcome> {
         require_normal_user()?;
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            if cmd != Command::Refresh {
+                return Err(error("开发模式仅支持重新加载本地插件配置"));
+            }
+            return Ok(Outcome::Updated(
+                Self::local(&local.file)?,
+                "本地插件配置已重载".into(),
+            ));
+        }
         let dir = Self::directory()?;
         fs::create_dir_all(&dir)?;
         self.apply(&dir, cmd, |host, path, limit| {
