@@ -13,11 +13,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: windows-latest
     outputs:
       release_tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - name: Select release tag
         id: release
@@ -35,7 +41,8 @@ jobs:
             throw 'Expected a release tag such as v0.1.1.'
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: source
         with:
           # A manual rebuild uses the selected tag's source and this workflow's release steps.
           ref: ${{ inputs.release_tag && format('refs/tags/{0}', steps.release.outputs.tag) || github.sha }}
@@ -89,28 +96,85 @@ jobs:
           Copy-Item -LiteralPath target/release/st.exe -Destination "dist/package/$file"
           $hash = (Get-FileHash "dist/package/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Encoding ascii -Path dist/package/SHA256SUMS.txt -Value "$hash  $file"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: st-windows-x64
           path: dist/package/
           if-no-files-found: error
 
-  draft:
+  sign:
     needs: build
     if: needs.build.outputs.release_tag != ''
+    runs-on: windows-latest
+    steps:
+      # Use the workflow revision's signer, never scripts from a rebuilt tag.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /plugin-kit/Sign-Release.ps1
+            /plugin-kit/release.blob
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: st-windows-x64
+          path: package
+      - name: Sign and verify the Windows release
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          ST_RELEASE_SIGNING_KEY: ${{ secrets.ST_RELEASE_SIGNING_KEY }}
+        run: ./plugin-kit/Sign-Release.ps1 -Tag $env:RELEASE_TAG -Directory ./package -FromEnvironment
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: st-windows-x64-signed
+          path: |
+            package/st.exe
+            package/SHA256SUMS.txt
+            package/st.exe.sig
+          if-no-files-found: error
+
+  publish:
+    needs: [build, sign]
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: st-windows-x64
-      - name: Create release draft
+          name: st-windows-x64-signed
+      - name: Upload and verify assets, publish on tag push
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
         shell: pwsh
         run: |
-          gh release create $env:RELEASE_TAG st.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "发布前请核对构建产物，在本机运行 plugin-kit/Sign-Release.ps1 -Tag $env:RELEASE_TAG -Directory <解压目录>，并将 st.exe.sig 附加到草稿以启用自动更新。" >> $env:GITHUB_STEP_SUMMARY
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:RELEASE_TAG
+          $existing = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name'
+          if ($existing -ccontains $tag) { throw "A release or draft already exists for $tag." }
+          $commit = gh api "repos/$repo/commits/$tag" --jq .sha
+          if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed after checkout.' }
+          $files = @('st.exe', 'SHA256SUMS.txt', 'st.exe.sig')
+          foreach ($file in $files) {
+            if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Empty asset: $file" }
+          }
+          gh release create $tag @files --repo $repo --verify-tag --draft --generate-notes
+          gh release download $tag --repo $repo --dir verified
+          foreach ($file in $files) {
+            if ((Get-FileHash -LiteralPath $file).Hash -cne (Get-FileHash -LiteralPath "verified/$file").Hash) {
+              throw "Release asset mismatch: $file"
+            }
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $commit = gh api "repos/$repo/commits/$tag" --jq .sha
+            if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed before publication.' }
+            gh release edit $tag --repo $repo --draft=false
+            "已签名、校验并发布 $tag" >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            "已签名并校验 $tag 的补打草稿，等待手动发布。" >> $env:GITHUB_STEP_SUMMARY
+          }

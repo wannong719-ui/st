@@ -23,6 +23,7 @@ mod regions;
 #[cfg(feature = "legacy-tools")]
 mod scroll_capture;
 mod settings;
+mod signature;
 mod startup;
 mod toolbar;
 #[cfg(feature = "legacy-tools")]

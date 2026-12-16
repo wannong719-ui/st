@@ -3,11 +3,11 @@ use std::{
     io::{Cursor, Read, Seek},
     path::Path,
 };
-use windows::{Win32::Security::Cryptography::*, core::Result};
+use windows::core::Result;
 
 pub const MAX_PACKAGE: usize = 64 * 1024 * 1024;
 pub const MAX_INDEX: usize = 256 * 1024;
-pub const SIGNATURE_BYTES: usize = 384;
+pub(super) use crate::signature::{SIGNATURE_BYTES, digest};
 const PUBLIC_KEY: &[u8] = include_bytes!("../../plugin-kit/publisher.blob");
 
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -23,48 +23,8 @@ fn bounded(input: impl Read, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn hash(data: &[u8]) -> Result<[u8; 32]> {
-    let mut out = [0; 32];
-    unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out).ok()?;
-    }
-    Ok(out)
-}
-pub fn digest(data: &[u8]) -> Result<String> {
-    Ok(hash(data)?.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 pub fn verify(data: &[u8], signature: &[u8]) -> Result<()> {
-    if signature.len() != SIGNATURE_BYTES {
-        return Err(error("插件签名长度无效"));
-    }
-    let hash = hash(data)?;
-    let padding = BCRYPT_PKCS1_PADDING_INFO {
-        pszAlgId: BCRYPT_SHA256_ALGORITHM,
-    };
-    let mut key = BCRYPT_KEY_HANDLE::default();
-    unsafe {
-        BCryptImportKeyPair(
-            BCRYPT_RSA_ALG_HANDLE,
-            None,
-            BCRYPT_RSAPUBLIC_BLOB,
-            &mut key,
-            PUBLIC_KEY,
-            0,
-        )
-        .ok()?;
-        let status = BCryptVerifySignature(
-            key,
-            Some((&raw const padding).cast()),
-            &hash,
-            signature,
-            BCRYPT_PAD_PKCS1,
-        );
-        let _ = BCryptDestroyKey(key);
-        status
-            .ok()
-            .map_err(|_| error("签名无效，请使用 ST 官方签名的插件和目录"))
-    }
+    crate::signature::verify(PUBLIC_KEY, data, signature)
 }
 
 pub(super) fn validate_info(

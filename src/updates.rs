@@ -1,5 +1,5 @@
 use crate::network::{self, Response};
-use crate::plugins::{SIGNATURE_BYTES, digest, verify};
+use crate::signature::{SIGNATURE_BYTES, digest, verify};
 use semver::Version;
 use serde::Deserialize;
 use windows::core::Result;
@@ -7,6 +7,7 @@ use windows::core::Result;
 mod install;
 pub use install::{Installed, UPDATED, cleanup};
 const MAX_EXE: usize = 64 * 1024 * 1024;
+const RELEASE_KEY: &[u8] = include_bytes!("../plugin-kit/release.blob");
 
 pub const REPOSITORY: &str = "https://github.com/wannong719-ui/st";
 const RELEASES: &str = "https://github.com/wannong719-ui/st/releases";
@@ -151,10 +152,9 @@ fn signed_hash(tag: &str, sums: &[u8], sig: &[u8]) -> Option<String> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    // Bind both the product and tag to the digest. A plugin or another
-    // release signed by the publisher must not pass this check.
+    // Only the release key can authorize a particular product, tag and digest.
     let payload = format!("ST Windows x64\n{tag}\n{line}\n");
-    verify(payload.as_bytes(), sig).ok()?;
+    verify(RELEASE_KEY, payload.as_bytes(), sig).ok()?;
     Some(hash.to_owned())
 }
 
@@ -212,6 +212,33 @@ mod tests {
             Status::Failed("此渠道未启用正式版更新")
         );
         assert!(!Status::Ready(vec![]).can_install(false));
+    }
+
+    #[test]
+    fn release_and_plugin_keys_are_distinct() {
+        assert_ne!(RELEASE_KEY, include_bytes!("../plugin-kit/publisher.blob"));
+        assert_eq!(RELEASE_KEY.len(), 411);
+        assert_eq!(&RELEASE_KEY[..4], b"RSA1");
+    }
+
+    #[test]
+    #[ignore = "requires a signed ST_RELEASE_TEST_DIR and ST_RELEASE_TAG"]
+    fn verifies_signed_release() {
+        let Some(dir) = std::env::var_os("ST_RELEASE_TEST_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let tag = std::env::var("ST_RELEASE_TAG").unwrap();
+        let exe = std::fs::read(dir.join("st.exe")).unwrap();
+        let mut sums = std::fs::read(dir.join("SHA256SUMS.txt")).unwrap();
+        let mut sig = std::fs::read(dir.join("st.exe.sig")).unwrap();
+        assert_eq!(signed_hash(&tag, &sums, &sig), Some(digest(&exe).unwrap()));
+        assert!(signed_hash(&format!("{tag}0"), &sums, &sig).is_none());
+        sums[0] ^= 1;
+        assert!(signed_hash(&tag, &sums, &sig).is_none());
+        sums[0] ^= 1;
+        sig[0] ^= 1;
+        assert!(signed_hash(&tag, &sums, &sig).is_none());
     }
 
     #[test]

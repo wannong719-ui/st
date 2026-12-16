@@ -135,6 +135,7 @@ fn main() -> io::Result<()> {
         "Cargo.lock",
         "README.md",
         "plugin-kit/publisher.blob",
+        "plugin-kit/release.blob",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }

@@ -75,27 +75,39 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 
 | 构建方式 | 使用的源码和版本 | 构建结果 |
 | --- | --- | --- |
-| 推送新的版本标签 | 该标签的源码与版本号 | 上传构建产物并创建 Release 草稿 |
+| 推送新的版本标签 | 该标签的源码与版本号 | 构建、签名、上传、回读校验后自动公开发布 |
 | 在 `main` 手动运行，留空 `release_tag` | `main` 的源码和 `Cargo.toml` 版本 | 上传 `st-beta.exe` 和对应校验和，不创建草稿 |
-| 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 上传构建产物并为该标签创建 Release 草稿 |
+| 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 自动生成带签名的 Release 草稿，手动确认发布 |
 
 工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。手动刷新已签名插件目录保持可用，本地插件调试模式仅重载本地配置。
+
+### 发布新版本
+
+把包含工作流、签名脚本和 `plugin-kit/release.blob` 的代码合入 `main` 后，在要发布的提交上创建并推送新的三段式标签。**推送标签会自动公开发布**，请在推送前核对提交和版本。只推送 `main` 不会发布。建议在 GitHub 的标签规则中限制谁能创建或修改 `v*` 标签。
+
+工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。工作流先创建草稿，上传 `st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读三个附件并比对哈希后再发布。不会覆盖已有 Release 或草稿。签名失败会停止流程，上传或回读失败时请检查是否留有草稿。
+
+第一次换用独立的主程序公钥时，使用旧公钥或尚不支持自动更新的客户端需要从 [Releases](https://github.com/wannong719-ui/st/releases) 手动下载一次新版。后续正式版可在「关于」页内更新。
 
 ### 补打之前失败的标签
 
 1. 确认新版工作流已经推送到 `main`，目标标签已存在，且 GitHub 上没有这个标签对应的草稿或正式版本。
 2. 打开 [Actions → Windows release](https://github.com/wannong719-ui/st/actions/workflows/release.yml)，点击 **Run workflow**，分支选择 `main`。
 3. 在 `release_tag` 中输入完整标签（例如 `v0.1.1`），点击 **Run workflow**。原失败记录的 **Re-run jobs** 会继续使用旧工作流。
-4. 构建完成后，检查草稿的标签、`st.exe` 和 `SHA256SUMS.txt`。按下方步骤签名后再发布。
+4. 构建完成后，核对草稿中的版本和三个附件，再点击 **Publish release**。补打使用原标签的客户端代码，不能为旧客户端补上新的验签逻辑。
 
-### 为正式版启用客户端自动更新
+### 发布密钥与本地验证
 
-从可信的 Actions 构建产物中解压 `st.exe` 和 `SHA256SUMS.txt` 到同一目录，核对提交和 Release 草稿后，使用持有发布密钥的 Windows 账户在仓库根目录执行。例如，以下命令为 `v0.1.1` 生成签名。
+正常发布只需推送标签。主程序使用 `plugin-kit/release.blob`，插件继续使用 `plugin-kit/publisher.blob`。两个文件都只含公钥。主程序私钥的本机副本由 Windows DPAPI 保护，位于 `%LOCALAPPDATA%\ST-Publisher\release-rsa.dpapi`。请保留原 Windows 账户和密钥，切勿将私钥写入 Git、日志或发布附件。
+
+仓库已配置 `ST_RELEASE_SIGNING_KEY` 时无需重复初始化。只有在 Secret 缺失时，才用原 Windows 账户在 PowerShell 7.2 或更新版本登录 GitHub CLI，运行 `./plugin-kit/Initialize-ReleaseKey.ps1 -Upload`。脚本检查本机密钥与仓库公钥是否匹配，使用 GitHub CLI 加密上传，拒绝覆盖已有 Secret。新仓库在公钥和本机密钥均不存在时会创建一对新密钥。切换公钥会影响旧客户端的验签，请提前安排迁移。
+
+如需离线检查，可用原 Windows 账户在仓库根目录运行以下命令。目录中应包含可信构建的 `st.exe` 和 `SHA256SUMS.txt`。
 
 ```powershell
 ./plugin-kit/Sign-Release.ps1 -Tag v0.1.1 -Directory .\dist\v0.1.1
 ```
 
-脚本检查产品版本、SHA-256 和 `publisher.blob`，使用本机受 DPAPI 保护的发布密钥生成 `st.exe.sig`。将这个文件添加到同一草稿，确认三个附件来自同一构建后发布。请勿上传私钥。补打同一标签后需重新签名。
+脚本检查产品版本、SHA-256 和 `release.blob`，在指定目录生成 `st.exe.sig`。Actions 会自动执行同一套检查。
 
 客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仍支持手动下载。
