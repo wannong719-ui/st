@@ -1244,6 +1244,10 @@ impl App {
         let Some(history) = &mut self.clipboard_history else {
             return;
         };
+        if action == clipboard_history::SELECT {
+            window.update_actions(history);
+            return;
+        }
         let result = (|| {
             if action == CLEAR {
                 if unsafe {
@@ -1268,6 +1272,9 @@ impl App {
                     PIN | OCR => {
                         return history
                             .get(index)
+                            .filter(|content| {
+                                matches!(content, clipboard_history::Content::Image(_))
+                            })
                             .map(|content| content.image())
                             .transpose();
                     }

@@ -12,7 +12,10 @@ use windows::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         },
         System::DataExchange::GetClipboardSequenceNumber,
-        UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, PCWSTR, Result, w},
 };
@@ -29,6 +32,7 @@ pub const CLEAR: usize = 5;
 pub const CLOSE: usize = 6;
 pub const SEARCH: usize = 7;
 const LIST: usize = 8;
+pub const SELECT: usize = 9;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Content {
@@ -512,7 +516,26 @@ impl Window {
             if !self.indices.is_empty() {
                 SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(0)), None);
             }
+            self.update_actions(history);
             Ok(())
+        }
+    }
+
+    pub fn update_actions(&self, history: &History) {
+        let content = self.selected().and_then(|index| history.get(index));
+        let image = matches!(content, Some(Content::Image(_)));
+        for (id, enabled) in [
+            (COPY, content.is_some()),
+            (DELETE, content.is_some()),
+            (PIN, image),
+            (OCR, image),
+            (CLEAR, !history.entries.is_empty()),
+        ] {
+            unsafe {
+                if let Ok(button) = GetDlgItem(Some(self.hwnd), id as i32) {
+                    let _ = EnableWindow(button, enabled);
+                }
+            }
         }
     }
 
@@ -570,6 +593,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         let command = match message {
             WM_CLOSE => CLOSE,
             WM_COMMAND if id == SEARCH && notification == EN_CHANGE => SEARCH,
+            WM_COMMAND if id == LIST && notification == LBN_SELCHANGE => SELECT,
             WM_COMMAND if id == LIST && notification == LBN_DBLCLK => COPY,
             WM_COMMAND if (COPY..=CLOSE).contains(&id) => id,
             _ => return DefWindowProcW(hwnd, message, wp, lp),
@@ -589,6 +613,56 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a Windows desktop"]
+    fn actions_follow_selected_content() -> Result<()> {
+        use windows::Win32::{
+            System::LibraryLoader::GetModuleHandleW, UI::Input::KeyboardAndMouse::IsWindowEnabled,
+        };
+        let mut history = History {
+            directory: PathBuf::new(),
+            sequence: 0,
+            entries: [
+                Content::Text("text".into()),
+                Content::Image(vec![]),
+                Content::Files(vec!["test".into()]),
+            ]
+            .into_iter()
+            .map(|content| Entry {
+                path: PathBuf::new(),
+                stamp: UNIX_EPOCH,
+                size: 0,
+                content,
+            })
+            .collect(),
+        };
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            Window::register(instance)?;
+            let mut window = Window::show(instance, HWND::default(), &history)?;
+            let hwnd = window.hwnd;
+            let enabled =
+                |id: usize| IsWindowEnabled(GetDlgItem(Some(hwnd), id as i32).unwrap()).as_bool();
+            for i in 0..3 {
+                SendMessageW(window.list, LB_SETCURSEL, Some(WPARAM(i)), None);
+                window.update_actions(&history);
+                assert_eq!(enabled(PIN), i == 1);
+                assert_eq!(enabled(OCR), i == 1);
+                assert!(enabled(COPY) && enabled(DELETE) && enabled(CLEAR));
+            }
+            history.entries.clear();
+            window.refresh(&history)?;
+            assert!(
+                !enabled(COPY)
+                    && !enabled(DELETE)
+                    && !enabled(CLEAR)
+                    && !enabled(PIN)
+                    && !enabled(OCR)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn protects_local_records_and_roundtrips_contents() -> Result<()> {
         for content in [
