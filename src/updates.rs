@@ -1,7 +1,12 @@
 use crate::network::{self, Response};
+use crate::plugins::{SIGNATURE_BYTES, digest, verify};
 use semver::Version;
 use serde::Deserialize;
 use windows::core::Result;
+
+mod install;
+pub use install::{Installed, UPDATED, cleanup};
+const MAX_EXE: usize = 64 * 1024 * 1024;
 
 pub const REPOSITORY: &str = "https://github.com/wannong719-ui/st";
 const RELEASES: &str = "https://github.com/wannong719-ui/st/releases";
@@ -15,7 +20,10 @@ pub enum Status {
     Available {
         tag: String,
         has_exe: bool,
+        signed_size: Option<usize>,
     },
+    Downloading(u8),
+    Ready(Vec<u8>),
     Failed(&'static str),
 }
 
@@ -26,6 +34,8 @@ impl Status {
             Self::Unpublished => "暂无可用的正式版本".into(),
             Self::Current => "当前已是最新版本".into(),
             Self::Available { tag, .. } => format!("发现新版本 {tag}"),
+            Self::Downloading(n) => format!("正在下载新版… {n}%"),
+            Self::Ready(_) => "已验证发布签名和文件，重启后生效".into(),
             Self::Failed(text) => (*text).into(),
         }
     }
@@ -33,12 +43,13 @@ impl Status {
     pub fn action(&self) -> Option<(&'static str, String)> {
         // Only open a fixed GitHub origin and a validated release tag.
         match self {
-            Self::Available { tag, has_exe: true } => {
-                Some(("下载新版", format!("{RELEASES}/download/{tag}/st.exe")))
-            }
+            Self::Available {
+                tag, has_exe: true, ..
+            } => Some(("下载新版", format!("{RELEASES}/download/{tag}/st.exe"))),
             Self::Available {
                 tag,
                 has_exe: false,
+                ..
             } => Some(("查看版本", format!("{RELEASES}/tag/{tag}"))),
             _ => None,
         }
@@ -80,6 +91,8 @@ fn interpret(response: Result<Response>, current: &Version) -> Status {
     struct Asset {
         name: String,
         state: String,
+        #[serde(default)]
+        size: usize,
     }
 
     let invalid = Status::Failed("无法读取版本信息，请稍后重试");
@@ -94,14 +107,88 @@ fn interpret(response: Result<Response>, current: &Version) -> Status {
         return invalid;
     }
     if version.cmp_precedence(current).is_gt() {
-        let has_exe = release
-            .assets
-            .iter()
-            .any(|a| a.name == "st.exe" && a.state == "uploaded");
-        Status::Available { tag, has_exe }
+        let asset = |name: &str| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name == name && a.state == "uploaded")
+        };
+        let exe = asset("st.exe");
+        let signed_size = exe.map(|a| a.size).filter(|size| {
+            (1..=MAX_EXE).contains(size)
+                && asset("SHA256SUMS.txt").is_some()
+                && asset("st.exe.sig").is_some_and(|s| s.size == SIGNATURE_BYTES)
+        });
+        Status::Available {
+            tag,
+            has_exe: exe.is_some(),
+            signed_size,
+        }
     } else {
         Status::Current
     }
+}
+
+impl Status {
+    pub fn can_install(&self, elevated: bool) -> bool {
+        !elevated
+            && crate::channel::STABLE
+            && matches!(
+                self,
+                Self::Available {
+                    signed_size: Some(_),
+                    ..
+                } | Self::Ready(_)
+            )
+    }
+}
+
+fn signed_hash(tag: &str, sums: &[u8], sig: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(sums)
+        .ok()?
+        .trim_end_matches(['\n', '\r']);
+    let hash = line.strip_suffix("  st.exe")?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Bind both the product and tag to the digest. A plugin or another
+    // release signed by the publisher must not pass this check.
+    let payload = format!("ST Windows x64\n{tag}\n{line}\n");
+    verify(payload.as_bytes(), sig).ok()?;
+    Some(hash.to_owned())
+}
+
+pub fn download(tag: &str, size: usize, mut notify: impl FnMut(Status)) -> Status {
+    if !crate::channel::STABLE {
+        return Status::Failed("此渠道未启用正式版更新");
+    }
+    let path = |file: &str| format!("/wannong719-ui/st/releases/download/{tag}/{file}");
+    let fetch = |file: &str, max| network::get("github.com", &path(file), max);
+    let offline = Status::Failed("无法下载更新，请检查网络后重试");
+    let (Ok(Response::Body(sums)), Ok(Response::Body(sig))) = (
+        fetch("SHA256SUMS.txt", 256),
+        fetch("st.exe.sig", SIGNATURE_BYTES),
+    ) else {
+        return offline;
+    };
+    let Some(expected) = signed_hash(tag, &sums, &sig) else {
+        return Status::Failed("发布签名无效，已停止更新");
+    };
+    let mut last = 0;
+    let result = network::get_with_progress("github.com", &path("st.exe"), size, |n| {
+        let percent = (n * 100 / size) as u8;
+        if percent > last {
+            last = percent;
+            notify(Status::Downloading(percent));
+        }
+    });
+    let Ok(Response::Body(bytes)) = result else {
+        return offline;
+    };
+    if bytes.len() != size || !digest(&bytes).is_ok_and(|h| h == expected) {
+        return Status::Failed("文件校验失败，已停止更新");
+    }
+    Status::Ready(bytes)
 }
 
 #[cfg(test)]
@@ -114,6 +201,30 @@ mod tests {
             Ok(Response::Body(json.as_bytes().to_vec())),
             &Version::new(0, 2, 0),
         )
+    }
+
+    #[test]
+    #[cfg(not(st_channel = "stable"))]
+    fn local_builds_do_not_use_the_stable_updater() {
+        assert_eq!(check(), Status::Failed("此渠道未启用正式版更新"));
+        assert_eq!(
+            download("v0.1.0", 1, |_| panic!()),
+            Status::Failed("此渠道未启用正式版更新")
+        );
+        assert!(!Status::Ready(vec![]).can_install(false));
+    }
+
+    #[test]
+    fn only_complete_releases_offer_installation() {
+        let json = r#"{"tag_name":"v0.3.0","assets":[{"name":"st.exe","size":132,"state":"uploaded"},{"name":"SHA256SUMS.txt","state":"uploaded"},{"name":"st.exe.sig","state":"uploaded","size":384}]}"#;
+        let ready = check_body(json);
+        assert_eq!(ready.can_install(false), crate::channel::STABLE);
+        assert!(!ready.can_install(true));
+        for invalid in ["384", "132", "SHA256SUMS.txt", "st.exe.sig"] {
+            assert!(!check_body(&json.replace(invalid, "0")).can_install(false));
+        }
+        let line = format!("{}  st.exe\r\n", "a".repeat(64));
+        assert!(signed_hash("v0.3.0", line.as_bytes(), &[0; SIGNATURE_BYTES]).is_none());
     }
 
     #[test]

@@ -33,6 +33,15 @@ pub enum Response {
 
 // A GitHub status has different meanings for release checks and package downloads.
 pub fn get(host: &str, path: &str, limit: usize) -> Result<Response> {
+    get_with_progress(host, path, limit, |_| {})
+}
+
+pub fn get_with_progress(
+    host: &str,
+    path: &str,
+    limit: usize,
+    mut progress: impl FnMut(usize),
+) -> Result<Response> {
     let host: Vec<_> = host.encode_utf16().chain(Some(0)).collect();
     let path: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
     let start = Instant::now();
@@ -84,6 +93,7 @@ pub fn get(host: &str, path: &str, limit: usize) -> Result<Response> {
                 return Err(Error::new(E_FAIL, "下载超时"));
             }
             output.extend_from_slice(&chunk[..n as usize]);
+            progress(output.len());
         }
     }
 }

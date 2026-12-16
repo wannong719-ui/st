@@ -105,6 +105,7 @@ pub enum Request {
     Appearance(Appearance),
     Restore,
     RestartAdmin,
+    InstallUpdate,
     AlwaysAdmin,
     AutoStart(bool),
     History,
@@ -174,7 +175,11 @@ impl Request {
                     }
                 }
             }
-            Self::Close | Self::ClearHistory | Self::RestartAdmin | Self::AutoStart(_) => {
+            Self::Close
+            | Self::ClearHistory
+            | Self::InstallUpdate
+            | Self::RestartAdmin
+            | Self::AutoStart(_) => {
                 unreachable!()
             }
         }
@@ -521,6 +526,13 @@ impl Window {
         self.sync_with_plugins(s, usage, vec![], "")
     }
 
+    pub fn install_update(&self) -> Result<Option<updates::Installed>> {
+        if let updates::Status::Ready(bytes) = &*self.0.update.borrow() {
+            return updates::Installed::start(bytes).map(Some);
+        }
+        Ok(None)
+    }
+
     pub fn showing_extensions(&self) -> bool {
         self.0.page.get() == Page::Extensions
     }
@@ -859,26 +871,37 @@ impl State {
         Ok(false)
     }
 
-    fn check_update(&self) -> Result<()> {
+    fn check_update(&self, download: Option<(String, usize)>) -> Result<()> {
         if self.update_pending.borrow().is_some() {
             return Ok(());
         }
+        self.update.replace(if download.is_some() {
+            updates::Status::Downloading(0)
+        } else {
+            updates::Status::Idle
+        });
         let (tx, rx) = channel();
         let window = self.hwnd.0 as usize;
         let worker = std::thread::Builder::new()
             .name("st-update-check".into())
             .spawn(move || {
-                let result = updates::check();
-                if tx.send(result).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(window as _)),
-                            WM_UPDATE_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                let notify = |result| {
+                    if tx.send(result).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(window as _)),
+                                WM_UPDATE_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
-                }
+                };
+                let result = match download {
+                    Some((tag, size)) => updates::download(&tag, size, &notify),
+                    None => updates::check(),
+                };
+                notify(result);
             });
         if worker.is_ok() {
             self.update_pending.replace(Some(rx));
@@ -898,7 +921,9 @@ impl State {
         else {
             return Ok(());
         };
-        self.update_pending.take();
+        if !matches!(status, updates::Status::Downloading(_)) {
+            self.update_pending.take();
+        }
         self.update.replace(status);
         if self.page.get() == Page::About {
             self.refresh()?
@@ -1017,17 +1042,35 @@ impl State {
                 Request::Plugin(Command::Import(path))
             }
             REFRESH => Request::Plugin(Command::Refresh),
-            CHECK_APP => return self.check_update(),
+            CHECK_APP => return self.check_update(None),
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
                 return Ok(());
             }
             DOWNLOAD_APP => {
-                let action = self.update.borrow().action();
-                if self.update_pending.borrow().is_none()
-                    && let Some((_, url)) = action
-                {
-                    self.open_web_page(&url);
+                if self.update_pending.borrow().is_some() {
+                    return Ok(());
+                }
+                let status = self.update.borrow();
+                if status.can_install(self.elevated) {
+                    match &*status {
+                        updates::Status::Available {
+                            tag,
+                            signed_size: Some(size),
+                            ..
+                        } => {
+                            let task = (tag.clone(), *size);
+                            drop(status);
+                            return self.check_update(Some(task));
+                        }
+                        updates::Status::Ready(_) => return self.send(Request::InstallUpdate),
+                        _ => {}
+                    }
+                }
+                let action = status.action();
+                drop(status);
+                if let Some((_, url)) = action {
+                    self.open_web_page(&url)
                 }
                 return Ok(());
             }
@@ -1568,10 +1611,21 @@ mod tests {
                 for (name, status, action) in [
                     ("unpublished", updates::Status::Unpublished, None),
                     (
+                        "signed",
+                        updates::Status::Available {
+                            tag: "v1.0.0".into(),
+                            has_exe: true,
+                            signed_size: Some(4567),
+                        },
+                        Some("立即更新"),
+                    ),
+                    ("ready", updates::Status::Ready(vec![]), Some("重启更新")),
+                    (
                         "available",
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
                             has_exe: true,
+                            signed_size: None,
                         },
                         Some("下载新版"),
                     ),
@@ -1580,6 +1634,7 @@ mod tests {
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
                             has_exe: false,
+                            signed_size: None,
                         },
                         Some("查看版本"),
                     ),
@@ -1593,6 +1648,12 @@ mod tests {
                     panel.0.update_pending.replace(Some(rx));
                     panel.0.refresh()?;
                     assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
+                    if name == "ready" {
+                        tx.send(updates::Status::Downloading(48)).unwrap();
+                        SendMessageW(hwnd, WM_UPDATE_READY, None, None);
+                        assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
+                        preview("progress");
+                    }
                     tx.send(status).unwrap();
                     SendMessageW(hwnd, WM_UPDATE_READY, None, None);
                     assert!(visible(CHECK_APP));
@@ -1601,6 +1662,10 @@ mod tests {
                         assert_eq!(control_text(control(DOWNLOAD_APP)), label)
                     }
                     preview(name);
+                    if name == "ready" {
+                        click(DOWNLOAD_APP);
+                        assert_eq!(panel.next_request(), Some(Request::InstallUpdate));
+                    }
                 }
                 assert_eq!(control_text(control(CHECK_APP)), "重试");
                 if std::env::var_os("ST_TEST_GITHUB").is_some() {

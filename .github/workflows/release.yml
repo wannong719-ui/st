@@ -112,3 +112,5 @@ jobs:
         shell: pwsh
         run: |
           gh release create $env:RELEASE_TAG st.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "发布前请核对构建产物，在本机运行 plugin-kit/Sign-Release.ps1 -Tag $env:RELEASE_TAG -Directory <解压目录>，并将 st.exe.sig 附加到草稿以启用自动更新。" >> $env:GITHUB_STEP_SUMMARY

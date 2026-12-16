@@ -86,4 +86,16 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 1. 确认新版工作流已经推送到 `main`，目标标签已存在，且 GitHub 上没有这个标签对应的草稿或正式版本。
 2. 打开 [Actions → Windows release](https://github.com/wannong719-ui/st/actions/workflows/release.yml)，点击 **Run workflow**，分支选择 `main`。
 3. 在 `release_tag` 中输入完整标签（例如 `v0.1.1`），点击 **Run workflow**。原失败记录的 **Re-run jobs** 会继续使用旧工作流。
-4. 构建完成后，检查草稿的标签、`st.exe` 和 `SHA256SUMS.txt`，确认后手动发布。校验和用于核对文件一致性，当前流程不包含 Windows Authenticode 代码签名。
+4. 构建完成后，检查草稿的标签、`st.exe` 和 `SHA256SUMS.txt`。按下方步骤签名后再发布。
+
+### 为正式版启用客户端自动更新
+
+从可信的 Actions 构建产物中解压 `st.exe` 和 `SHA256SUMS.txt` 到同一目录，核对提交和 Release 草稿后，使用持有发布密钥的 Windows 账户在仓库根目录执行。例如，以下命令为 `v0.1.1` 生成签名。
+
+```powershell
+./plugin-kit/Sign-Release.ps1 -Tag v0.1.1 -Directory .\dist\v0.1.1
+```
+
+脚本检查产品版本、SHA-256 和 `publisher.blob`，使用本机受 DPAPI 保护的发布密钥生成 `st.exe.sig`。将这个文件添加到同一草稿，确认三个附件来自同一构建后发布。请勿上传私钥。补打同一标签后需重新签名。
+
+客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仍支持手动下载。

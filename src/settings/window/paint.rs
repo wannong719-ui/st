@@ -454,7 +454,7 @@ impl Canvas {
         self.text(role, 4, 307., 439., 70., tone);
         self.text(
             if elevated {
-                "外部插件需要普通权限"
+                "外部插件和自动更新需要普通权限"
             } else {
                 "管理员权限可改善任务管理器等窗口中的快捷键响应"
             },
@@ -896,8 +896,19 @@ impl Canvas {
         let t = self.theme;
         let status = state.update.borrow();
         let checking = state.update_pending.borrow().is_some();
-        let action = if checking { None } else { status.action() };
-        let (message, color) = if checking {
+        let downloading = matches!(*status, updates::Status::Downloading(_));
+        let action = if checking {
+            None
+        } else if status.can_install(state.elevated) {
+            Some(if matches!(*status, updates::Status::Ready(_)) {
+                "重启更新"
+            } else {
+                "立即更新"
+            })
+        } else {
+            status.action().map(|a| a.0)
+        };
+        let (message, color) = if checking && !downloading {
             ("正在检查更新…".to_string(), t.muted)
         } else {
             let color = match &*status {
@@ -906,7 +917,19 @@ impl Canvas {
                 updates::Status::Failed(_) => t.tone(0x995500, 0xf6c576),
                 _ => t.muted,
             };
-            (status.message(), color)
+            let message = if state.elevated
+                && matches!(
+                    *status,
+                    updates::Status::Available {
+                        signed_size: Some(_),
+                        ..
+                    }
+                ) {
+                format!("{}，切回普通权限可自动更新", status.message())
+            } else {
+                status.message()
+            };
+            (message, color)
         };
         self.text(
             &message,
@@ -918,8 +941,19 @@ impl Canvas {
         );
         if checking {
             self.fill(688., 203., 105., 30., 7., t.hover);
-            self.text("检查中…", 4, 688., 218., 105., t.muted);
-        } else if let Some((label, _)) = action {
+            self.text(
+                if downloading {
+                    "下载中…"
+                } else {
+                    "检查中…"
+                },
+                4,
+                688.,
+                218.,
+                105.,
+                t.muted,
+            );
+        } else if let Some(label) = action {
             self.link(CHECK_APP, "重新检查", 582., 218., 96.);
             self.fill(688., 203., 105., 30., 7., PRIMARY);
             self.text(label, 4, 688., 218., 105., WHITE);

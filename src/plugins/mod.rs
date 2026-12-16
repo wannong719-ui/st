@@ -1,6 +1,7 @@
 #[cfg(st_channel = "dev")]
 mod development;
 mod package;
+pub(crate) use package::{SIGNATURE_BYTES, digest, verify};
 mod runtime;
 #[cfg(test)]
 mod tests;

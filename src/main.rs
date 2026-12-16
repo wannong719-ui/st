@@ -192,7 +192,16 @@ thread_local! {
 
 fn main() {
     if let Err(error) = run() {
-        report_error(None, "ST 启动失败", &error);
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|s| s == updates::UPDATED)
+        {
+            // The supervising instance must see the exit code before its
+            // rollback timeout, even if nobody is there to dismiss a dialog.
+            log_error("更新后启动失败", &error);
+        } else {
+            report_error(None, "ST 启动失败", &error);
+        }
         std::process::exit(1);
     }
 }
@@ -301,6 +310,9 @@ fn run() -> Result<()> {
     }
     let mut app = App::new(options)?;
     match startup {
+        0 if channel::STABLE && updates::cleanup(&arguments) => {
+            app.show_settings(settings::Page::About)
+        }
         0 if plugins::development() => app.show_settings(settings::Page::Extensions),
         1 => app.start_capture(),
         2 => app.start_capture_with(CaptureMode::CurrentMonitor),
@@ -310,7 +322,14 @@ fn run() -> Result<()> {
         6 => app.show_settings(settings::Page::General),
         _ => {}
     }
-    app.run()
+    app.run()?;
+    let installed = app.installed.take();
+    drop(app);
+    drop(_instance);
+    if let Some(update) = installed {
+        update.monitor()?;
+    }
+    Ok(())
 }
 
 struct ComApartment;
@@ -332,6 +351,7 @@ struct App {
     pending_ocr: Option<Pending<(String, bool)>>,
     plugins: plugins::Manager,
     pending_plugin: Option<Pending<plugins::Outcome>>,
+    installed: Option<updates::Installed>,
     plugin_status: String,
     #[cfg(feature = "legacy-tools")]
     pending_scroll: Option<Pending<Frame>>,
@@ -519,6 +539,7 @@ impl App {
                 pending_ocr: None,
                 plugins,
                 pending_plugin: None,
+                installed: None,
                 plugin_status: String::new(),
                 #[cfg(feature = "legacy-tools")]
                 pending_scroll: None,
@@ -1701,7 +1722,7 @@ impl App {
                 }
                 return;
             }
-            Request::RestartAdmin => {
+            Request::RestartAdmin | Request::InstallUpdate => {
                 if self.capture_busy()
                     || self.pending_ocr.is_some()
                     || self.pending_plugin.is_some()
@@ -1719,6 +1740,22 @@ impl App {
                             )
                         } != IDYES
                     {
+                        return;
+                    }
+                    if change == Request::InstallUpdate {
+                        match window.install_update() {
+                            Ok(Some(update)) => {
+                                self.installed = Some(update);
+                                HOST_EVENTS
+                                    .with_borrow_mut(|events| events.push_front(HostEvent::Quit));
+                            }
+                            Ok(None) => {}
+                            Err(err) => report_error(
+                                Some(hwnd),
+                                "更新失败，请检查目录写入权限或手动下载",
+                                &err,
+                            ),
+                        }
                         return;
                     }
                     let result = if admin::elevated() {
