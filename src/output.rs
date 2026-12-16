@@ -65,6 +65,14 @@ pub fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Frame> {
         .and_then(from_image)
 }
 
+fn dialog_error(code: u32) -> Error {
+    crate::log_error(
+        "文件对话框",
+        &Error::from_hresult(windows::core::HRESULT(code as i32)),
+    );
+    Error::new(E_FAIL, "无法打开文件对话框，请检查文件路径后重试。")
+}
+
 pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
     let Some(path) = open_path(
         owner,
@@ -111,7 +119,7 @@ fn open_path(owner: HWND, title: PCWSTR, filter: &str) -> Result<Option<PathBuf>
             if code.0 == 0 {
                 return Ok(None);
             }
-            return Err(Error::new(E_FAIL, format!("打开对话框错误 0x{:X}", code.0)));
+            return Err(dialog_error(code.0));
         }
     }
     let length = name
@@ -360,7 +368,7 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
             if code.0 == 0 {
                 return Ok(false);
             }
-            return Err(Error::new(E_FAIL, format!("保存对话框错误 0x{:X}", code.0)));
+            return Err(dialog_error(code.0));
         }
     }
     let length = name
@@ -454,10 +462,7 @@ fn save_bytes(
             if error.0 == 0 {
                 return Ok(false);
             }
-            return Err(Error::new(
-                E_FAIL,
-                format!("保存对话框错误 0x{:X}", error.0),
-            ));
+            return Err(dialog_error(error.0));
         }
     }
     let count = name

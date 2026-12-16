@@ -121,7 +121,7 @@ impl Canvas {
         self.button(id, label, x, y - 15., w, 30.);
     }
 
-    fn row(&mut self, item: &Entry, y: f32, index: usize) {
+    fn row(&mut self, item: &Entry, y: f32, index: usize, busy: bool) {
         let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         let (glyph, tint, fg) = match item.id {
@@ -191,6 +191,10 @@ impl Canvas {
                 t.text,
             );
             self.text(&p.description, 0, 276., y + 11., 272., t.muted);
+            if busy {
+                self.text("任务进行中", 3, 674., y, 122., t.muted);
+                return;
+            }
             if p.installed {
                 self.link(base, if p.update { "有更新" } else { "管理" }, 553., y, 72.);
                 if p.tool.enabled {
@@ -356,25 +360,31 @@ impl Canvas {
 
         self.text("启动与权限", 6, 209., 293., 300., t.muted);
         self.card(312., 220.);
-        let startup = state.startup.get();
-        self.label(
-            "开机时启动",
-            match startup {
-                Some(startup::Status::Moved) => "启动项指向其他位置，开启后将改用当前 ST",
-                None => "无法读取 Windows 启动项，请检查系统设置",
-                Some(startup::Status::On) if s.run_as_admin => {
-                    "登录 Windows 后启动 ST，并请求管理员授权"
-                }
-                _ => "当前用户登录 Windows 后，ST 自动驻留系统托盘",
-            },
-            339.,
-        );
-        self.switch(
-            AUTO_START,
-            "开机时启动",
-            339.,
-            startup == Some(startup::Status::On),
-        );
+        {
+            let startup = state.startup.get();
+            self.label(
+                "开机时启动",
+                match startup {
+                    Some(startup::Status::Moved) => "启动项指向其他位置，开启后将改用当前 ST",
+                    None => "无法读取 Windows 启动项，请检查系统设置",
+                    Some(startup::Status::On) if s.run_as_admin => {
+                        "登录 Windows 后启动 ST，并请求管理员授权"
+                    }
+                    _ => "当前用户登录 Windows 后，ST 自动驻留系统托盘",
+                },
+                339.,
+            );
+            if let Some(status) = startup {
+                self.switch(
+                    AUTO_START,
+                    "开机时启动",
+                    339.,
+                    status == startup::Status::On,
+                );
+            } else {
+                self.text("不可用", 3, 735., 339., 66., t.muted);
+            }
+        }
         self.line(367.);
         self.label(
             "启动时恢复贴图",
@@ -396,15 +406,23 @@ impl Canvas {
         self.fill(307., 428., 70., 22., 6., tint);
         self.text(role, 4, 307., 439., 70., tone);
         self.text(
-            "管理员权限可改善任务管理器等窗口中的快捷键响应",
+            if elevated {
+                "外部插件需要普通权限"
+            } else {
+                "管理员权限可改善任务管理器等窗口中的快捷键响应"
+            },
             0,
             230.,
             461.,
             370.,
             t.muted,
         );
-        if !elevated {
-            let label = "以管理员身份重新启动";
+        {
+            let label = if elevated {
+                "以普通用户身份重启"
+            } else {
+                "以管理员身份重新启动"
+            };
             self.fill(614., 432., 182., 36., 7., t.tint);
             self.text("\u{ea18}", 5, 624., 450., 24., t.accent);
             self.text(label, 3, 649., 450., 137., t.accent);
@@ -671,8 +689,16 @@ impl Canvas {
             240.,
             t.muted,
         );
-        self.link(IMPORT, "导入插件", 605., 44., 99.);
-        self.link(REFRESH, "刷新目录", 715., 44., 103.);
+
+        if state.elevated || state.plugin_busy.get() {
+            for (label, x, w) in [("导入插件", 605., 99.), ("刷新目录", 715., 103.)] {
+                self.fill(x, 29., w, 30., 7., t.hover);
+                self.text(label, 4, x, 44., w, t.muted);
+            }
+        } else {
+            self.link(IMPORT, "导入插件", 605., 44., 99.);
+            self.link(REFRESH, "刷新目录", 715., 44., 103.);
+        }
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
         self.fill(587., 81., 231., 38., 9., t.line);
         self.fill(588., 82., 229., 36., 8., t.bg);
@@ -701,7 +727,7 @@ impl Canvas {
             if i > 0 {
                 self.line(y - 29.);
             }
-            self.row(item, y, i)
+            self.row(item, y, i, state.plugin_busy.get())
         }
         if rows.is_empty() {
             self.text("没有符合条件的扩展", 3, 208., 312., 610., t.muted);
@@ -710,8 +736,11 @@ impl Canvas {
             self.button(RESET, "查看全部扩展", 455., 339., 116., 34.);
         }
         let status = state.plugin_status.borrow();
-        let hint = if state.elevated {
-            "请以普通权限启动 ST 后使用外部插件"
+        let feedback = state.feedback.borrow();
+        let hint = if let Some(message) = feedback.as_ref() {
+            message.as_str()
+        } else if state.elevated {
+            "外部插件已停用，请在「常规」中以普通用户身份重启 ST"
         } else if status.is_empty() {
             "刷新目录可检查更新，也可以导入已签名的 .stplugin 文件"
         } else {
@@ -889,7 +918,14 @@ impl Canvas {
         }
         self.fill(21., 513., 135., 1., 0., t.tone(0xeaeef5, 0x353943));
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
-        if !matches!(page, Page::About | Page::Extensions) {
+        if let Some(message) = state
+            .feedback
+            .borrow()
+            .as_ref()
+            .filter(|_| page != Page::Extensions && page != Page::About)
+        {
+            self.text(&format!("未保存 · {message}"), 0, 355., 44., 463., t.danger);
+        } else if !matches!(page, Page::About | Page::Extensions) {
             self.text("\u{e73e}", 5, 704., 44., 24., t.tone(0x168865, 0x64d8b9));
             self.text("更改自动保存", 0, 734., 44., 89., t.muted);
         }

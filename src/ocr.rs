@@ -33,7 +33,7 @@ pub fn recognize(mut frame: Frame) -> Result<String> {
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|error| {
         Error::new(
             error.code(),
-            format!("无法启动系统 OCR。请确认 Windows 已安装对应语言的文字识别组件。{error}"),
+            "无法启动系统 OCR。请确认 Windows 已安装对应语言的文字识别组件。",
         )
     })?;
     let maximum = OcrEngine::MaxImageDimension()?;

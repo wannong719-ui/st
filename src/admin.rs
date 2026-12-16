@@ -61,6 +61,52 @@ pub fn restart(owner: HWND, mode: usize) -> Result<bool> {
     launch_result(unsafe { ShellExecuteExW(&mut info) })
 }
 
+/// Ask the desktop shell to start the normal user's copy. A direct child
+/// would inherit our elevated token, even with ShellExecute's "open" verb.
+pub fn restart_normal() -> Result<bool> {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::{
+        Win32::{
+            System::{Com::*, Variant::VARIANT},
+            UI::Shell::*,
+        },
+        core::{BSTR, Error, Interface},
+    };
+    let path = std::env::current_exe()?;
+    let file = BSTR::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+    let empty = VARIANT::default();
+    unsafe {
+        let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let desktop: IServiceProvider = shell
+            .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?
+            .cast()?;
+        let browser: IShellBrowser = desktop.QueryService(&SID_STopLevelBrowser)?;
+        // The desktop view returns its background object only as IDispatch.
+        let background: IDispatch = browser
+            .QueryActiveShellView()?
+            .GetItemObject(SVGIO_BACKGROUND)?;
+        let view: IShellFolderViewDual = background.cast()?;
+        let dispatch: IShellDispatch2 = view.Application()?.cast()?;
+        let _ = CoAllowSetForegroundWindow(&dispatch, None);
+        dispatch
+            .ShellExecute(
+                &file,
+                &VARIANT::from(parameters(6).as_str()),
+                &empty,
+                &VARIANT::from("open"),
+                &empty,
+            )
+            .map_err(|e| {
+                crate::log_error("启动普通权限进程", &e);
+                Error::new(
+                    E_FAIL,
+                    "无法通过桌面重新启动，请从托盘退出后在资源管理器中打开 ST。",
+                )
+            })?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

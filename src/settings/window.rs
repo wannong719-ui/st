@@ -166,7 +166,11 @@ impl Request {
                     _ => {
                         return Err(Error::new(
                             E_FAIL,
-                            "请输入范围内的整数。条数 1–500，天数 1–3650，容量 1–16384 MB。",
+                            match id {
+                                LIMIT => "最大条数应为 1–500 的整数",
+                                DAYS => "保留天数应为 1–3650 的整数",
+                                _ => "最大容量应为 1–16384 MB 的整数",
+                            },
                         ));
                     }
                 }
@@ -277,6 +281,8 @@ struct State {
     plugin_page: Cell<usize>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
+    plugin_busy: Cell<bool>,
+    feedback: RefCell<Option<String>>,
     update: RefCell<updates::Status>,
     update_pending: RefCell<Option<Receiver<updates::Status>>>,
     requests: RefCell<VecDeque<Request>>,
@@ -377,6 +383,8 @@ impl Window {
                 plugin_page: Cell::new(0),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
+                plugin_busy: Cell::default(),
+                feedback: RefCell::default(),
                 update: RefCell::default(),
                 update_pending: RefCell::default(),
                 requests: RefCell::default(),
@@ -513,6 +521,18 @@ impl Window {
     #[cfg(test)]
     fn sync(&self, s: &Settings, usage: Option<(usize, u64)>) -> Result<()> {
         self.sync_with_plugins(s, usage, vec![], "")
+    }
+
+    pub fn showing_extensions(&self) -> bool {
+        self.0.page.get() == Page::Extensions
+    }
+
+    pub fn input_feedback(&self, text: Option<String>) {
+        self.0.feedback.replace(text);
+    }
+
+    pub fn set_plugin_busy(&self, busy: bool) {
+        self.0.plugin_busy.set(busy);
     }
 
     pub fn sync_with_plugins(
@@ -810,8 +830,13 @@ impl State {
             let value = if key == u32::from(VK_BACK.0) || key == u32::from(VK_DELETE.0) {
                 String::new()
             } else {
-                hotkey_name(key, modifiers)
-                    .ok_or_else(|| Error::new(E_FAIL, "请按 F1–F24 或用修饰键搭配字母、数字。"))?
+                let Some(name) = hotkey_name(key, modifiers) else {
+                    self.feedback
+                        .replace(Some("请按 F1–F24 或用修饰键搭配字母、数字。".into()));
+                    self.refresh()?;
+                    return Ok(true);
+                };
+                name
             };
             self.send(Request::Hotkey(index, value))?;
             return Ok(true);
@@ -928,6 +953,7 @@ impl State {
         }
         self.recording.set(None);
         if let Some(&page) = PAGES.get(id.wrapping_sub(NAV)) {
+            self.feedback.take();
             self.page.set(page);
             return self.refresh();
         }
@@ -943,6 +969,7 @@ impl State {
             return self.send(Request::Appearance(appearance));
         }
         if (RECORD..RECORD + 2).contains(&id) {
+            self.feedback.take();
             self.recording.set(Some(id - RECORD));
             return self.refresh();
         }
@@ -969,9 +996,8 @@ impl State {
                 });
                 return self.refresh();
             }
-            IMPORT | REFRESH if self.elevated => {
-                return Err(Error::new(E_FAIL, "请以普通权限启动 ST 后管理插件"));
-            }
+            IMPORT | REFRESH if self.elevated || self.plugin_busy.get() => return Ok(()),
+            AUTO_START if self.startup.get().is_none() => return Ok(()),
             IMPORT => {
                 let Some(path) = crate::output::open_plugin(self.hwnd)? else {
                     return Ok(());
@@ -998,6 +1024,9 @@ impl State {
                 return Ok(());
             }
             n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
+                if self.elevated || self.plugin_busy.get() {
+                    return Ok(());
+                }
                 let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
                     return Ok(());
                 };
@@ -1054,7 +1083,7 @@ impl State {
             }
             RESTORE => Request::Restore,
             AUTO_START => Request::AutoStart(self.startup.get() != Some(startup::Status::On)),
-            RESTART_ADMIN if !self.elevated => Request::RestartAdmin,
+            RESTART_ADMIN => Request::RestartAdmin,
             ALWAYS_ADMIN => Request::AlwaysAdmin,
             CLIPBOARD => Request::Toggle(4),
             HISTORY => Request::History,
@@ -1555,6 +1584,14 @@ mod tests {
             click(RECORD + 1);
             assert!(panel.handle_key(&MSG {
                 message: WM_HOTKEY,
+                lParam: LPARAM((b'A' as isize) << 16),
+                ..Default::default()
+            }));
+            assert!(panel.0.feedback.borrow().is_some());
+            assert!(panel.next_request().is_none());
+            click(RECORD + 1);
+            assert!(panel.handle_key(&MSG {
+                message: WM_HOTKEY,
                 lParam: LPARAM((VK_F8.0 as isize) << 16),
                 ..Default::default()
             }));
@@ -1569,6 +1606,13 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
             click(NAV + 3);
             assert!(visible(PIN) && visible(TOGGLE + 4));
+            panel.set_plugin_busy(true);
+            panel.0.refresh()?;
+            assert!(!visible(IMPORT) && !visible(REFRESH));
+            panel.0.command(REFRESH, 0)?;
+            assert!(panel.next_request().is_none());
+            panel.set_plugin_busy(false);
+            panel.0.refresh()?;
             click(TAB + 3);
             assert!(!visible(TOGGLE) && !visible(TOGGLE + 4));
             assert!(GetDlgItem(Some(hwnd), (TOGGLE + 6) as i32).is_err());
@@ -1657,9 +1701,15 @@ mod tests {
             settings.run_as_admin = true;
             reopened.sync(&settings, None)?;
             assert_eq!(
-                GetWindowLongW(reopened.0.control(RESTART_ADMIN), GWL_STYLE) as u32 & WS_VISIBLE.0,
-                0
+                control_text(reopened.0.control(RESTART_ADMIN)),
+                "以普通用户身份重启"
             );
+            SendMessageW(reopened.0.control(RESTART_ADMIN), BM_CLICK, None, None);
+            assert_eq!(reopened.next_request(), Some(Request::RestartAdmin));
+            reopened.0.startup.set(None);
+            reopened.0.refresh()?;
+            reopened.0.command(AUTO_START, 0)?;
+            assert!(reopened.next_request().is_none());
             reopened.0.startup.set(Some(startup::Status::On));
             reopened.0.refresh()?;
             if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
@@ -1672,6 +1722,23 @@ mod tests {
             }
             SendMessageW(reopened.0.control(AUTO_START), BM_CLICK, None, None);
             assert_eq!(reopened.next_request(), Some(Request::AutoStart(false)));
+            reopened.0.page.set(Page::Extensions);
+            reopened.0.refresh()?;
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    reopened.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("extensions-admin.png")
+                        .into_os_string(),
+                );
+            }
+            for id in [IMPORT, REFRESH] {
+                assert_eq!(
+                    GetWindowLongW(reopened.0.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0,
+                    0
+                );
+                reopened.0.command(id, 0)?;
+            }
             assert!(reopened.next_request().is_none());
         }
         Ok(())

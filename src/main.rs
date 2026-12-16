@@ -191,7 +191,6 @@ thread_local! {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("{error}");
         report_error(None, "ST 启动失败", &error);
         std::process::exit(1);
     }
@@ -1595,20 +1594,31 @@ impl App {
                     report_error(Some(owner), "无法显示插件结果", &e)
                 }
             }
-            Err(e) => report_error(Some(owner), "ST 操作失败", &e),
+            Err(e)
+                if self
+                    .settings_window
+                    .as_ref()
+                    .is_some_and(|w| w.showing_extensions()) =>
+            {
+                log_error("插件操作失败", &e);
+                self.plugin_status = user_message(&e);
+            }
+            Err(e) => report_error(Some(owner), "插件操作失败", &e),
         }
         self.sync_settings();
     }
 
     fn sync_settings(&self) {
-        if let Some(window) = &self.settings_window
-            && let Err(e) = window.sync_with_plugins(
-                &self.options.borrow(),
-                self.history.as_ref().map(history::History::usage),
-                self.plugins.rows(&self.options.borrow()),
-                &self.plugin_status,
-            )
-        {
+        let Some(window) = &self.settings_window else {
+            return;
+        };
+        window.set_plugin_busy(self.pending_plugin.is_some());
+        if let Err(e) = window.sync_with_plugins(
+            &self.options.borrow(),
+            self.history.as_ref().map(history::History::usage),
+            self.plugins.rows(&self.options.borrow()),
+            &self.plugin_status,
+        ) {
             report_error(Some(window.hwnd()), "刷新设置失败", &e);
         }
     }
@@ -1626,6 +1636,14 @@ impl App {
             return;
         };
         let reset = change == Request::Defaults;
+        let input = matches!(
+            change,
+            Request::Directory(_)
+                | Request::Limit(..)
+                | Request::Hotkey(..)
+                | Request::Toggle(4 | 3)
+        );
+        window.input_feedback(None);
         let result = match change {
             Request::Close => {
                 self.settings_window = None;
@@ -1676,7 +1694,7 @@ impl App {
                     || self.pending_plugin.is_some()
                 {
                     self.notify("请先结束截图、画布、插件或识别任务，再重新启动 ST");
-                } else if !admin::elevated() {
+                } else {
                     if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
                         && pin::has_open_pins(self.hwnd)
                         && unsafe {
@@ -1690,12 +1708,17 @@ impl App {
                     {
                         return;
                     }
-                    match admin::restart(hwnd, 6) {
+                    let result = if admin::elevated() {
+                        admin::restart_normal()
+                    } else {
+                        admin::restart(hwnd, 6)
+                    };
+                    match result {
                         Ok(true) => {
                             HOST_EVENTS.with_borrow_mut(|events| events.push_front(HostEvent::Quit))
                         }
                         Ok(false) => {}
-                        Err(err) => report_error(Some(hwnd), "无法以管理员身份重新启动", &err),
+                        Err(err) => report_error(Some(hwnd), "无法切换运行权限", &err),
                     }
                 }
                 return;
@@ -1709,6 +1732,15 @@ impl App {
                     .and_then(|()| self.apply_settings(updated))
             }
         };
+        if input
+            && let Err(err) = &result
+            && let Some(window) = &self.settings_window
+        {
+            log_error("设置未保存", err);
+            window.input_feedback(Some(user_message(err)));
+            self.sync_settings();
+            return;
+        }
         if reset
             && result.is_ok()
             && let Err(err) = startup::set(false)
@@ -2104,8 +2136,57 @@ unsafe extern "system" fn host_proc(
     }
 }
 
+fn log_error(title: &str, error: &Error) {
+    eprintln!("{title}: {error}");
+    // Keep diagnostic codes out of dialogs, and sensitive content out of the log.
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("ST");
+    let path = dir.join("errors.log");
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let reset = path.metadata().is_ok_and(|m| m.len() > 256 * 1024);
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!reset)
+        .truncate(reset)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "{:?} {title} {}",
+            std::time::SystemTime::now(),
+            error.code()
+        );
+    }
+}
+
+fn user_message(error: &Error) -> String {
+    let message = error.message();
+    // Some upstream errors have already been formatted before being wrapped.
+    let mut message = message.trim();
+    while let Some((text, code)) = message.rsplit_once(" (0x") {
+        if code.len() != 9
+            || !code.ends_with(')')
+            || !code.as_bytes()[..8].iter().all(u8::is_ascii_hexdigit)
+        {
+            break;
+        }
+        message = text.trim_end();
+    }
+    if message.is_empty() {
+        return "操作未完成，请重试。".into();
+    }
+    message.to_owned()
+}
+
 fn report_error(owner: Option<HWND>, title: &str, error: &Error) {
-    let text: Vec<u16> = error.to_string().encode_utf16().chain(Some(0)).collect();
+    log_error(title, error);
+    let text: Vec<u16> = user_message(error).encode_utf16().chain(Some(0)).collect();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     unsafe {
         MessageBoxW(
@@ -2178,6 +2259,16 @@ fn set_tray_tip(tray: &mut NOTIFYICONDATAW, options: &settings::Settings) {
 #[cfg(test)]
 mod tray_tests {
     use super::*;
+
+    #[test]
+    fn user_errors_hide_technical_codes() {
+        let err = Error::new(E_FAIL, "请以普通权限启动 ST");
+        assert_eq!(user_message(&err), "请以普通权限启动 ST");
+        assert_eq!(
+            user_message(&Error::new(E_FAIL, err.to_string())),
+            "请以普通权限启动 ST"
+        );
+    }
 
     #[test]
     #[ignore = "opens a native popup and captures the Windows desktop"]
