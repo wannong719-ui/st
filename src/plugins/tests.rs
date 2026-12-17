@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cache = tmp.path().join("catalog.dat");
+    fs::write(&cache, b"previous")?;
+    let requests = std::cell::RefCell::new(Vec::new());
+    let result = Manager::default().apply(tmp.path(), Command::Refresh, |host, path, limit| {
+        assert_eq!(host, "raw.githubusercontent.com");
+        requests.borrow_mut().push((path.to_owned(), limit));
+        Ok(vec![0; package::SIGNATURE_BYTES])
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        requests.into_inner(),
+        [
+            (
+                "/wannong719-ui/st-plugins/refs/heads/catalog/index.sig".to_owned(),
+                package::SIGNATURE_BYTES,
+            ),
+            (
+                "/wannong719-ui/st-plugins/refs/heads/catalog/index.json".to_owned(),
+                package::MAX_INDEX,
+            ),
+        ]
+    );
+    assert_eq!(fs::read(cache)?, b"previous");
+    Ok(())
+}
+
+#[test]
 fn development_is_opt_in() {
     assert!(configure(&["st".into()]).is_ok());
     assert!(!development());
