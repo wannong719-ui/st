@@ -1,0 +1,52 @@
+name: Windows checks
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR title and version
+        shell: pwsh
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./.github/scripts/Release.ps1
+          $tag = Get-ReleaseTag $env:PR_TITLE
+          if ($tag) {
+            Test-ReleaseAvailable $tag
+            "合并后正式发布 $tag" >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            "合并后只构建 Beta" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+  tests:
+    if: github.event.action != 'edited'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test release rules
+        run: ./.github/scripts/Test-Release.ps1
+      - name: Check and test ST
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked
