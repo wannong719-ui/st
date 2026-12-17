@@ -1,7 +1,10 @@
 name: Windows release
 on:
-  push:
-    tags: ['v*']
+  # Use the base repository's workflow for merged PRs, including forks.
+  # Never check out the PR head or run code from an unmerged PR here.
+  pull_request_target:
+    branches: [main]
+    types: [closed]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -13,40 +16,49 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: windows-release-${{ inputs.release_tag || github.ref_name }}
-  cancel-in-progress: false
-
 jobs:
   build:
-    if: github.event_name != 'push' || !github.event.deleted
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.merged == true &&
+       github.event.pull_request.merged_by.login == github.repository_owner &&
+       github.event.pull_request.merge_commit_sha != '') ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+       (!inputs.release_tag || (github.ref == 'refs/heads/main' && github.actor == github.repository_owner)))
     runs-on: windows-latest
     outputs:
       release_tag: ${{ steps.release.outputs.tag }}
-      commit: ${{ steps.source.outputs.commit }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
-      - name: Select release tag
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select Beta, merged release or manual rebuild
         id: release
         shell: pwsh
         env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:REQUESTED_TAG
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if ($tag -and $tag -cne $env:GITHUB_REF_NAME) { throw 'Select main to rebuild a different tag.' }
-            $tag = $env:GITHUB_REF_NAME
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./.github/scripts/Release.ps1
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+            $tag = Get-ReleaseTag $env:PR_TITLE
+            if ($tag) { Test-ReleaseAvailable $tag }
+          } elseif ($env:REQUESTED_TAG) {
+            $tag = $env:REQUESTED_TAG
+            Assert-ReleaseTag $tag
+            git switch --detach "refs/tags/$tag"
           }
-          if (!$tag) { return }
-          if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
-            throw 'Expected a release tag such as v0.1.1.'
+          if ($tag) {
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            "tag=$tag" >> $env:GITHUB_OUTPUT
           }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        id: source
-        with:
-          # A manual rebuild uses the selected tag's source and this workflow's release steps.
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', steps.release.outputs.tag) || github.sha }}
-          persist-credentials: false
+          $commit = git rev-parse HEAD
+          "commit=$commit" >> $env:GITHUB_OUTPUT
       - name: Install Rust
         shell: pwsh
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -104,7 +116,10 @@ jobs:
 
   sign:
     needs: build
-    if: needs.build.outputs.release_tag != ''
+    if: >-
+      needs.build.outputs.release_tag != '' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.ref == 'refs/heads/main' && github.actor == github.repository_owner && inputs.release_tag != ''))
     runs-on: windows-latest
     steps:
       # Use the workflow revision's signer, never scripts from a rebuilt tag.
@@ -137,14 +152,23 @@ jobs:
 
   publish:
     needs: [build, sign]
+    concurrency:
+      group: st-windows-publication
+      queue: max
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/Release.ps1
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: st-windows-x64-signed
-      - name: Upload and verify assets, publish on tag push
+      - name: Create the merged tag, verify assets and publish (manual rebuilds stay drafts)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
@@ -155,14 +179,21 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $repo = $env:GITHUB_REPOSITORY
           $tag = $env:RELEASE_TAG
+          . ./.github/scripts/Release.ps1
+          Assert-ReleaseTag $tag
           $existing = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name'
           if ($existing -ccontains $tag) { throw "A release or draft already exists for $tag." }
-          $commit = gh api "repos/$repo/commits/$tag" --jq .sha
-          if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed after checkout.' }
           $files = @('st.exe', 'SHA256SUMS.txt', 'st.exe.sig')
           foreach ($file in $files) {
             if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Empty asset: $file" }
           }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+            # Recheck inside the publication queue. POST never moves an existing ref.
+            Test-ReleaseAvailable $tag
+            gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:RELEASE_COMMIT" --silent
+          }
+          $commit = gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha
+          if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed after checkout.' }
           gh release create $tag @files --repo $repo --verify-tag --draft --generate-notes
           gh release download $tag --repo $repo --dir verified
           foreach ($file in $files) {
@@ -170,8 +201,8 @@ jobs:
               throw "Release asset mismatch: $file"
             }
           }
-          if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            $commit = gh api "repos/$repo/commits/$tag" --jq .sha
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+            $commit = gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha
             if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed before publication.' }
             gh release edit $tag --repo $repo --draft=false
             "已签名、校验并发布 $tag" >> $env:GITHUB_STEP_SUMMARY

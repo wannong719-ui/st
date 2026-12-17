@@ -77,34 +77,39 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 
 ## 主程序发布
 
-[Windows release](../.github/workflows/release.yml) 根据标签确定正式版本。推送 `v主版本.次版本.修订号` 格式的标签时，工作流从标签去掉前缀 `v`，仅在构建环境中更新主程序的 `Cargo.toml` 和 `Cargo.lock`。例如 `v0.1.1` 对应客户端版本 `0.1.1`。仓库文件和二维码插件版本保持原样。
+[Windows release](../.github/workflows/release.yml) 在仓库所有者合并 PR 到 `main` 时，读取合并当时的 **PR 标题**。如需正式发布，请在合并前编辑 PR 标题，核对版本号与代码。只改合并提交的消息不会改变渠道。
 
 | 构建方式 | 使用的源码和版本 | 构建结果 |
 | --- | --- | --- |
-| 推送新的版本标签 | 该标签的源码与版本号 | 构建、签名、上传、回读校验后自动公开发布 |
-| 在 `main` 手动运行，留空 `release_tag` | `main` 的源码和 `Cargo.toml` 版本 | 上传 `st-beta.exe` 和对应校验和，不创建草稿 |
+| 合并 `[v0.4.0] 改进截图` | 合并到 `main` 的提交，版本 `0.4.0` | 构建、签名、创建 `v0.4.0`、校验附件并公开发布 |
+| 合并 `改进截图` | 合并到 `main` 的提交，使用 `Cargo.toml` 版本 | 上传 Beta，不建标签或 Release |
+| 手动选择分支，留空 `release_tag` | 所选分支和 `Cargo.toml` 版本 | 上传 Beta |
 | 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 自动生成带签名的 Release 草稿，手动确认发布 |
 
 工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。手动刷新已签名插件目录保持可用，本地插件调试模式仅重载本地配置。
 
 ### 发布新版本
 
-把包含工作流、签名脚本和 `plugin-kit/release.blob` 的代码合入 `main` 后，在要发布的提交上创建并推送新的三段式标签。**推送标签会自动公开发布**，请在推送前核对提交和版本。只推送 `main` 不会发布。建议在 GitHub 的标签规则中限制谁能创建或修改 `v*` 标签。
+[Windows checks](../.github/workflows/checks.yml) 在开发分支推送和面向 `main` 的 PR 上运行格式检查、Clippy 和测试。编辑 PR 标题时会重新检查版本。查看 `version` 任务摘要可确认预期渠道。直接推送到 `main`、单独推送标签和关闭未合并的 PR 都不会触发打包。
 
-工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。工作流先创建草稿，上传 `st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读三个附件并比对哈希后再发布。不会覆盖已有 Release 或草稿。签名失败会停止流程，上传或回读失败时请检查是否留有草稿。
+正式版前缀必须是 `[v主版本.次版本.修订号]`，数字不能有多余的前导零。版本须高于已有正式版，标签不能已存在。形如 `[v0.4]` 或 `[v0.4.0-rc1]` 的错误前缀会使检查失败。工作流只在构建环境更新 `Cargo.toml` 和 `Cargo.lock`。不需要手动推送标签。若启用标签保护，需允许发布任务创建新标签。
+
+Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Artifacts → st-windows-x64** 中下载。Beta 不使用正式签名密钥。
+
+工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。签名通过后，发布任务再次检查版本并在本次合并的提交上创建标签。工作流先创建草稿，上传 `st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读三个附件并比对哈希后再发布。不会覆盖已有 Release 或草稿。创建标签前失败可重跑原任务。创建标签后失败请先检查草稿，若仅有标签可按下节补打。
 
 第一次换用独立的主程序公钥时，使用旧公钥或尚不支持自动更新的客户端需要从 [Releases](https://github.com/wannong719-ui/st/releases) 手动下载一次新版。后续正式版可在「关于」页内更新。
 
 ### 补打之前失败的标签
 
-1. 确认新版工作流已经推送到 `main`，目标标签已存在，且 GitHub 上没有这个标签对应的草稿或正式版本。
+1. 确认目标标签已存在，指向 `main` 历史中的提交，且 GitHub 上没有这个标签对应的草稿或正式版本。补打由仓库所有者发起。
 2. 打开 [Actions → Windows release](https://github.com/wannong719-ui/st/actions/workflows/release.yml)，点击 **Run workflow**，分支选择 `main`。
 3. 在 `release_tag` 中输入完整标签（例如 `v0.1.1`），点击 **Run workflow**。原失败记录的 **Re-run jobs** 会继续使用旧工作流。
 4. 构建完成后，核对草稿中的版本和三个附件，再点击 **Publish release**。补打使用原标签的客户端代码，不能为旧客户端补上新的验签逻辑。
 
 ### 发布密钥与本地验证
 
-正常发布只需推送标签。主程序使用 `plugin-kit/release.blob`，插件继续使用 `plugin-kit/publisher.blob`。两个文件都只含公钥。主程序私钥的本机副本由 Windows DPAPI 保护，位于 `%LOCALAPPDATA%\ST-Publisher\release-rsa.dpapi`。请保留原 Windows 账户和密钥，切勿将私钥写入 Git、日志或发布附件。
+主程序使用 `plugin-kit/release.blob`，插件继续使用 `plugin-kit/publisher.blob`。两个文件都只含公钥。主程序私钥的本机副本由 Windows DPAPI 保护，位于 `%LOCALAPPDATA%\ST-Publisher\release-rsa.dpapi`。请保留原 Windows 账户和密钥，切勿将私钥写入 Git、日志或发布附件。
 
 仓库已配置 `ST_RELEASE_SIGNING_KEY` 时无需重复初始化。只有在 Secret 缺失时，才用原 Windows 账户在 PowerShell 7.2 或更新版本登录 GitHub CLI，运行 `./plugin-kit/Initialize-ReleaseKey.ps1 -Upload`。脚本检查本机密钥与仓库公钥是否匹配，使用 GitHub CLI 加密上传，拒绝覆盖已有 Secret。新仓库在公钥和本机密钥均不存在时会创建一对新密钥。切换公钥会影响旧客户端的验签，请提前安排迁移。
 

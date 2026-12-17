@@ -167,7 +167,9 @@ pinned = false
 
 直接执行 `cargo run` 或 `cargo build` 默认使用 Dev，`cargo build --release` 默认使用 Beta。Cargo 在 `target` 下保留包名 `st.exe`，打包脚本会按渠道命名。渠道在编译时确定，重命名不会切换配置或更新来源。
 
-本地版本号包含 Git 提交短哈希，Beta 还会显示构建日期。`dirty` 表示构建时有未提交的更改。只有正式版检查主程序更新。推送新的三段式版本标签（如 `v0.1.3`）后，GitHub Actions 会自动构建、签名、校验附件并公开发布。手动补打已有标签时会保留草稿。详见[主程序发布与补打说明](plugin-kit/README.md#主程序发布)。
+本地版本号包含 Git 提交短哈希，Beta 还会显示构建日期。`dirty` 表示构建时有未提交的更改。只有正式版检查主程序更新。
+
+仓库所有者合并 PR 到 `main` 时，GitHub Actions 根据 **PR 标题**选择渠道。普通标题只构建 Beta，可在 [Windows release](https://github.com/wannong719-ui/st/actions/workflows/release.yml) 下载。标题以 `[v0.4.0]` 这样的三段式版本号开头时，工作流会为合并后的提交创建标签、校验签名和附件并公开发布。详见[主程序发布与补打说明](plugin-kit/README.md#主程序发布)。
 
 重新打包前，请从托盘退出要覆盖的同渠道程序。下面的命令包含会打开原生菜单并捕获桌面的测试，请在已登录的 Windows 桌面会话中串行运行。签名插件的端到端测试需要单独运行 [Test-Plugins.ps1](plugin-kit/Test-Plugins.ps1)，详见[插件测试说明](plugin-kit/README.md)。
 
