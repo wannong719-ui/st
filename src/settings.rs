@@ -34,12 +34,23 @@ impl Appearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OcrEngine {
+    #[default]
+    PaddleOcr,
+    Windows,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
+    pub ocr_engine: OcrEngine,
+    pub ocr_fallback: bool,
     pub capture_hotkey: String,
     pub pin_hotkey: String,
+    pub selection_hotkey: String,
     pub save_directory: String,
     pub format: Format,
     pub history_enabled: bool,
@@ -58,8 +69,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
+            ocr_engine: OcrEngine::default(),
+            ocr_fallback: true,
             capture_hotkey: crate::channel::ID.capture.to_owned(),
             pin_hotkey: crate::channel::ID.pin.to_owned(),
+            selection_hotkey: "Ctrl+Alt+T".into(),
             save_directory: String::new(),
             format: Format::Png,
             history_enabled: true,
@@ -92,13 +106,20 @@ impl Settings {
         }
         Ok(())
     }
-    pub fn hotkeys(&self) -> Result<[Option<Hotkey>; 2]> {
+    pub fn hotkeys(&self) -> Result<[Option<Hotkey>; 3]> {
         let capture = parse_hotkey(&self.capture_hotkey)?;
         let pin = parse_hotkey(&self.pin_hotkey)?;
         if capture.is_some() && capture == pin {
             return Err(Error::new(E_FAIL, "截图和贴图不能使用同一个快捷键"));
         }
-        Ok([capture, pin])
+        let selection = parse_hotkey(&self.selection_hotkey)?;
+        if selection.is_some() && [capture, pin].contains(&selection) {
+            return Err(Error::new(
+                E_FAIL,
+                "划词翻译不能与截图、贴图使用同一个快捷键",
+            ));
+        }
+        Ok([capture, pin, selection])
     }
 
     pub fn load() -> Result<Self> {
@@ -106,15 +127,37 @@ impl Settings {
     }
 
     fn read_path(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                let settings: Self = toml::from_str(&text).map_err(win_error)?;
-                settings.validate()?;
-                Ok(settings)
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(win_error(e)),
+        };
+        let mut settings: Self = toml::from_str(&text).map_err(win_error)?;
+        // Older builds stored the engine preference only in textpick.
+        if !text
+            .lines()
+            .any(|l| l.trim_start().starts_with("ocr_engine"))
+            && let Ok(Some(values)) = crate::plugins::configuration::load("st.textpick")
+        {
+            if values.get("ocr_engine").is_some_and(|v| v == "Windows OCR") {
+                settings.ocr_engine = OcrEngine::Windows;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(win_error(error)),
+            settings.ocr_fallback = values.get("ocr_fallback").is_none_or(|v| v != "false");
         }
+        // Preserve an older custom binding that already uses the new default.
+        if !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("selection_hotkey"))
+            && [
+                parse_hotkey(&settings.capture_hotkey)?,
+                parse_hotkey(&settings.pin_hotkey)?,
+            ]
+            .contains(&parse_hotkey(&settings.selection_hotkey)?)
+        {
+            settings.selection_hotkey.clear();
+        }
+        settings.validate()?;
+        Ok(settings)
     }
 
     pub fn write(&self) -> Result<()> {
@@ -263,7 +306,7 @@ mod tests {
         assert_eq!(version.pre.as_str(), suffix);
         assert_eq!(data_folder(), folder);
         assert!(settings_path()?.ends_with(Path::new(folder).join("settings.toml")));
-        let [capture, pin] = Settings::default().hotkeys()?;
+        let [capture, pin, _] = Settings::default().hotkeys()?;
         assert_eq!(capture.unwrap().modifiers, keys | MOD_NOREPEAT);
         assert_eq!(pin.unwrap().modifiers, keys | MOD_NOREPEAT);
         for key in [ID.clipboard, ID.translation] {
@@ -280,7 +323,7 @@ mod tests {
         let settings: Settings =
             toml::from_str("capture_hotkey = 'Ctrl+Shift+A'\nformat = 'jpeg'\n")
                 .map_err(win_error)?;
-        let [capture, pin] = settings.hotkeys()?;
+        let [capture, pin, _] = settings.hotkeys()?;
         assert_eq!(
             capture.unwrap().modifiers,
             MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT
@@ -300,6 +343,44 @@ mod tests {
             .hotkeys()
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_ocr_settings_override_legacy_textpick() -> Result<()> {
+        if crate::admin::elevated() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        crate::plugins::configuration::save(
+            "st.textpick",
+            [
+                ("ocr_engine".into(), "Windows OCR".into()),
+                ("ocr_fallback".into(), "false".into()),
+            ]
+            .into(),
+        )?;
+        let mut settings = Settings::read_path(&path)?;
+        assert_eq!(settings.ocr_engine, OcrEngine::Windows);
+        assert!(!settings.ocr_fallback);
+        settings.ocr_engine = OcrEngine::PaddleOcr;
+        settings.ocr_fallback = true;
+        settings.write_path(&path)?;
+        assert_eq!(Settings::read_path(&path)?, settings);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_capture_binding_wins_over_new_selection_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "capture_hotkey = 'Alt+Ctrl+T'")?;
+        let settings = Settings::read_path(&path)?;
+        assert_eq!(settings.capture_hotkey, "Alt+Ctrl+T");
+        assert!(settings.hotkeys()?[2].is_none());
+        settings.write_path(&path)?;
+        assert_eq!(Settings::read_path(&path)?, settings);
         Ok(())
     }
 

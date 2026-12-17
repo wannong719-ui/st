@@ -6,7 +6,7 @@ use crate::{
     icon,
     pin::Surface,
     popup::Theme,
-    settings::{Appearance, Settings},
+    settings::{Appearance, OcrEngine, Settings},
     startup, updates,
 };
 use std::{
@@ -32,7 +32,14 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
+mod editor;
 mod paint;
+mod tips;
+use crate::plugins::configuration::{
+    self, Action as ConfigAction, Editor, Kind, MAX_FIELDS, Values,
+};
+use editor::*;
+use tips::{Tip, Tips};
 
 pub const WM_SETTINGS_REQUEST: u32 = WM_APP + 8;
 const WM_UPDATE_READY: u32 = WM_APP + 25;
@@ -46,8 +53,8 @@ const RESTART_ADMIN: usize = 116;
 const ALWAYS_ADMIN: usize = 117;
 const AUTO_START: usize = 118;
 const RECORD: usize = 120;
-const DEFAULT_KEY: usize = 122;
-const CLEAR_KEY: usize = 124;
+const DEFAULT_KEY: usize = 123;
+const CLEAR_KEY: usize = 126;
 const HISTORY: usize = 130;
 const LIMIT: usize = 131;
 const DAYS: usize = 132;
@@ -69,6 +76,10 @@ const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
 const REPOSITORY: usize = 57;
 const DOWNLOAD_APP: usize = 58;
+const OCR_PADDLE: usize = 160;
+const OCR_WINDOWS: usize = 161;
+const OCR_FALLBACK: usize = 162;
+const OCR_MANAGE: usize = 163;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
 const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
@@ -81,13 +92,15 @@ pub enum Page {
     Keys,
     History,
     Extensions,
+    Ocr,
     About,
 }
-const PAGES: [Page; 5] = [
+const PAGES: [Page; 6] = [
     Page::General,
     Page::Keys,
     Page::History,
     Page::Extensions,
+    Page::Ocr,
     Page::About,
 ];
 
@@ -97,12 +110,16 @@ pub enum Request {
     ClearHistory,
     Plugin(crate::plugins::Command),
     PluginImage(String),
+    PluginSettings(String),
+    CheckPlugin(ConfigAction),
     PluginToggle(String, bool),
     Toggle(usize),
     Pin(usize),
     Directory(String),
     Format(Format),
     Appearance(Appearance),
+    Engine(OcrEngine),
+    Fallback,
     Restore,
     RestartAdmin,
     InstallUpdate,
@@ -130,7 +147,10 @@ impl Request {
                     tool.enabled = !tool.enabled;
                 }
             }
-            Self::Plugin(_) | Self::PluginImage(_) => unreachable!(),
+            Self::Plugin(_)
+            | Self::PluginImage(_)
+            | Self::PluginSettings(_)
+            | Self::CheckPlugin(_) => unreachable!(),
             Self::Toggle(id) => {
                 extensions::change(settings, id, false);
             }
@@ -139,17 +159,17 @@ impl Request {
             }
             Self::Format(value) => settings.format = value,
             Self::Appearance(value) => settings.appearance = value,
+            Self::Engine(value) => settings.ocr_engine = value,
+            Self::Fallback => settings.ocr_fallback = !settings.ocr_fallback,
             Self::Directory(path) => settings.save_directory = path,
             Self::Restore => settings.restore_pins = !settings.restore_pins,
             Self::AlwaysAdmin => settings.run_as_admin = !settings.run_as_admin,
             Self::History => settings.history_enabled = !settings.history_enabled,
-            Self::Hotkey(i, key) => {
-                if i == 0 {
-                    settings.capture_hotkey = key
-                } else {
-                    settings.pin_hotkey = key
-                }
-            }
+            Self::Hotkey(i, key) => match i {
+                0 => settings.capture_hotkey = key,
+                1 => settings.pin_hotkey = key,
+                _ => settings.selection_hotkey = key,
+            },
             Self::Defaults => {
                 // Reset built-in tools without re-enabling external programs.
                 *settings = Settings {
@@ -265,6 +285,24 @@ fn hotkey_name(key: u32, mods: HOT_KEY_MODIFIERS) -> Option<String> {
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
+fn plugin_menu(menu: HMENU, p: &crate::plugins::Row, dev: bool) -> Result<()> {
+    unsafe {
+        if p.tool.enabled {
+            AppendMenuW(menu, MF_STRING, 1, w!("从图片运行…"))?;
+        }
+        if !dev {
+            if p.update {
+                AppendMenuW(menu, MF_STRING, 2, w!("下载更新"))?;
+            }
+            if p.rollback {
+                AppendMenuW(menu, MF_STRING, 3, w!("切换到备份版本"))?;
+            }
+            AppendMenuW(menu, MF_STRING, 4, w!("卸载…"))?;
+        }
+        Ok(())
+    }
+}
+
 struct State {
     hwnd: HWND,
     owner: HWND,
@@ -272,6 +310,8 @@ struct State {
     controls: Vec<(usize, HWND)>,
     page: Cell<Page>,
     pointer_at_tab: Cell<Option<POINT>>,
+    hovered: Cell<Option<usize>>,
+    tips: RefCell<Tips>,
     elevated: bool,
     startup: Cell<Option<startup::Status>>,
     usage: Cell<Option<(usize, u64)>>,
@@ -286,6 +326,8 @@ struct State {
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
     plugin_busy: Cell<bool>,
+    editor_load: Cell<EditorLoad>,
+    editor: RefCell<Option<Editor>>,
     feedback: RefCell<Option<String>>,
     update: RefCell<updates::Status>,
     update_pending: RefCell<Option<Receiver<updates::Status>>>,
@@ -374,6 +416,8 @@ impl Window {
                 controls: Vec::new(),
                 page: Cell::new(Page::General),
                 pointer_at_tab: Cell::default(),
+                hovered: Cell::default(),
+                tips: RefCell::new(Tips::new(hwnd, instance)),
                 elevated,
                 startup: Cell::default(),
                 usage: Cell::new(None),
@@ -388,6 +432,8 @@ impl Window {
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
                 plugin_busy: Cell::default(),
+                editor_load: Cell::default(),
+                editor: RefCell::default(),
                 feedback: RefCell::default(),
                 update: RefCell::default(),
                 update_pending: RefCell::default(),
@@ -415,15 +461,9 @@ impl Window {
                 .chain(APPEARANCE..APPEARANCE + Appearance::ALL.len())
                 .chain(DIRECTORY..FORMAT + Format::ALL.len())
                 .chain([AUTO_START, RESTORE, RESTART_ADMIN, ALWAYS_ADMIN])
-                .chain([
-                    RECORD,
-                    CLEAR_KEY,
-                    DEFAULT_KEY,
-                    RECORD + 1,
-                    CLEAR_KEY + 1,
-                    DEFAULT_KEY + 1,
-                ])
+                .chain(RECORD..CLEAR_KEY + 3)
                 .chain(HISTORY..=CLIPBOARD)
+                .chain(OCR_PADDLE..=OCR_MANAGE)
                 .chain(TAB..TAB + TABS.len())
                 .chain([SEARCH])
                 .collect();
@@ -447,9 +487,17 @@ impl Window {
                 CHECK_APP,
                 DOWNLOAD_APP,
             ]);
-            ids.extend(PLUGIN..PLUGIN + 3 * PER_PAGE);
+            for i in 0..PER_PAGE {
+                let base = PLUGIN + 3 * i;
+                ids.extend([CONFIGURE + i, base + 1, base, base + 2]);
+            }
+            ids.push(BACK);
+            for i in 0..MAX_FIELDS {
+                ids.extend([INPUT + i, FIELD + i]);
+            }
+            ids.extend([TEST, CANCEL, SAVE]);
             for id in ids {
-                let hwnd = if EDITS.contains(&id) {
+                let hwnd = if is_edit(id) {
                     let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
                     let edit = child(
                         w!("EDIT"),
@@ -462,7 +510,9 @@ impl Window {
                     SendMessageW(
                         edit,
                         EM_SETLIMITTEXT,
-                        Some(WPARAM(if id == DIRECTORY {
+                        Some(WPARAM(if is_input(id) {
+                            4096
+                        } else if id == DIRECTORY {
                             32767
                         } else if numeric {
                             9
@@ -494,6 +544,7 @@ impl Window {
         // Keep the initial tab stop without showing a keyboard focus cue.
         self.0.focus_cues(None);
         self.0.recording.set(None);
+        self.0.discard_editor()?;
         self.0.page.set(page);
         self.0.refresh()?;
         unsafe {
@@ -542,6 +593,13 @@ impl Window {
     }
 
     pub fn set_plugin_busy(&self, busy: bool) {
+        if busy {
+            self.0.feedback.take();
+        } else if self.0.editor_load.take() != EditorLoad::Idle {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), EDITOR_TIMER);
+            }
+        }
         self.0.plugin_busy.set(busy);
     }
 
@@ -644,7 +702,7 @@ impl State {
                 w!("Microsoft YaHei UI"),
             );
             if !font.is_invalid() {
-                for id in EDITS {
+                for id in EDITS.into_iter().chain(INPUT..INPUT + MAX_FIELDS) {
                     SendMessageW(
                         self.control(id),
                         WM_SETFONT,
@@ -699,32 +757,54 @@ impl State {
             if result.is_err() {
                 *cache = None;
             }
-            result?
+            let controls = result?;
+            let canvas = cache.as_mut().unwrap();
+            self.tips.borrow_mut().sync(self, &mut canvas.tips, scale);
+            controls
         };
-        // The owner-drawn controls retain native tab navigation, focus and activation.
+        // Prepare native labels before starting the deferred layout. Move, show
+        // and hide the child windows as one batch over the finished back buffer.
         unsafe {
-            for &(id, control) in &self.controls {
-                if let Some((_, r, label)) = controls.iter().find(|(key, _, _)| *key == id) {
-                    if !EDITS.contains(&id) && control_text(control) != *label {
+            for (id, _, label) in &controls {
+                if !is_edit(*id) {
+                    let control = self.control(*id);
+                    if control_text(control) != *label {
                         let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
                         SetWindowTextW(control, PCWSTR(label.as_ptr()))?;
                     }
-                    MoveWindow(
+                }
+            }
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+            let mut layout = BeginDeferWindowPos(self.controls.len() as i32)?;
+            for &(id, control) in &self.controls {
+                if let Some((_, r, _)) = controls.iter().find(|(key, _, _)| *key == id) {
+                    layout = DeferWindowPos(
+                        layout,
                         control,
+                        None,
                         r.left,
                         r.top,
                         r.right - r.left,
                         r.bottom - r.top,
-                        false,
+                        flags | SWP_SHOWWINDOW,
                     )?;
-                    let _ = ShowWindow(control, SW_SHOWNA);
-                } else {
+                } else if GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 {
                     if GetFocus() == control {
                         let _ = SetFocus(Some(self.control(NAV + self.page.get() as usize)));
                     }
-                    let _ = ShowWindow(control, SW_HIDE);
+                    layout = DeferWindowPos(
+                        layout,
+                        control,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        flags | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                    )?;
                 }
             }
+            EndDeferWindowPos(layout)?;
             let _ = RedrawWindow(
                 Some(self.hwnd),
                 None,
@@ -784,6 +864,13 @@ impl State {
     }
 
     fn key(&self, msg: &MSG) -> Result<bool> {
+        if matches!(
+            msg.message,
+            WM_MOUSEMOVE | windows::Win32::UI::Controls::WM_MOUSELEAVE
+        ) && self.page.get() == Page::Extensions
+        {
+            self.track_action(msg);
+        }
         let code = msg.wParam.0 as u32;
         let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let tab = msg.message == WM_KEYDOWN && code == u32::from(VK_TAB.0);
@@ -859,6 +946,9 @@ impl State {
             && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() }
         {
             let id = unsafe { GetDlgCtrlID(msg.hwnd) } as usize;
+            if is_input(id) {
+                return Ok(true);
+            }
             if EDITS.contains(&id) {
                 if id != SEARCH {
                     self.commit(id)?;
@@ -964,7 +1054,39 @@ impl State {
         }
     }
 
+    fn plugin_choice(&self, p: crate::plugins::Row, choice: usize, dev: bool) -> Result<()> {
+        use crate::plugins::Command;
+        let request = match choice {
+            1 if p.tool.enabled => Request::PluginImage(p.id),
+            2 if !dev && p.update => Request::Plugin(Command::Download(p.id)),
+            3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
+            4 if !dev => {
+                let text: Vec<u16> = format!("卸载「{}」并删除备份版本？", p.name)
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                if unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        PCWSTR(text.as_ptr()),
+                        w!("卸载插件"),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                    )
+                } != IDYES
+                {
+                    return Ok(());
+                }
+                Request::Plugin(Command::Remove(p.id))
+            }
+            _ => return Ok(()),
+        };
+        self.send(request)
+    }
+
     fn command(&self, id: usize, notification: u32) -> Result<()> {
+        if is_input(id) {
+            return self.input_changed(id, notification);
+        }
         if EDITS.contains(&id) {
             if id == SEARCH && notification == EN_CHANGE {
                 self.plugin_page.set(0);
@@ -986,8 +1108,28 @@ impl State {
         self.recording.set(None);
         if let Some(&page) = PAGES.get(id.wrapping_sub(NAV)) {
             self.feedback.take();
+            self.discard_editor()?;
             self.page.set(page);
             return self.refresh();
+        }
+        if self.editor.borrow().is_some() {
+            return self.editor_command(id);
+        }
+        if (CONFIGURE..CONFIGURE + PER_PAGE).contains(&id) {
+            if !self.elevated
+                && !self.plugin_busy.get()
+                && let Some(Some(row)) = self.plugin_rows.borrow().get(id - CONFIGURE)
+                && row.installed
+            {
+                if row.id == crate::plugins::PADDLE {
+                    self.page.set(Page::Ocr);
+                    return self.refresh();
+                }
+                if row.configurable {
+                    return self.send(Request::PluginSettings(row.id.clone()));
+                }
+            }
+            return Ok(());
         }
         if (TAB..TAB + TABS.len()).contains(&id) {
             self.plugin_page.set(0);
@@ -1000,19 +1142,21 @@ impl State {
         if let Some(&appearance) = Appearance::ALL.get(id.wrapping_sub(APPEARANCE)) {
             return self.send(Request::Appearance(appearance));
         }
-        if (RECORD..RECORD + 2).contains(&id) {
+        if (RECORD..RECORD + 3).contains(&id) {
             self.feedback.take();
             self.recording.set(Some(id - RECORD));
             return self.refresh();
         }
-        if (DEFAULT_KEY..CLEAR_KEY + 2).contains(&id) {
-            let i = (id - DEFAULT_KEY) % 2;
+        if (DEFAULT_KEY..CLEAR_KEY + 3).contains(&id) {
+            let i = (id - DEFAULT_KEY) % 3;
             let value = if id >= CLEAR_KEY {
                 String::new()
             } else if i == 0 {
                 Settings::default().capture_hotkey
-            } else {
+            } else if i == 1 {
                 Settings::default().pin_hotkey
+            } else {
+                Settings::default().selection_hotkey
             };
             return self.send(Request::Hotkey(i, value));
         }
@@ -1022,6 +1166,18 @@ impl State {
             AUTO_START if crate::channel::DEV => return Ok(()),
             IMPORT | RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
                 return Ok(());
+            }
+            OCR_PADDLE => Request::Engine(OcrEngine::PaddleOcr),
+            OCR_WINDOWS => Request::Engine(OcrEngine::Windows),
+            OCR_FALLBACK => Request::Fallback,
+            OCR_MANAGE => {
+                self.page.set(Page::Extensions);
+                self.filter.set(0);
+                self.plugin_page.set(0);
+                unsafe {
+                    SetWindowTextW(self.control(SEARCH), w!(""))?;
+                }
+                return self.refresh();
             }
             2 => return self.close(),
             PREVIOUS | NEXT => {
@@ -1082,52 +1238,30 @@ impl State {
                     return Ok(());
                 };
                 match (n - PLUGIN) % 3 {
-                    0 if crate::plugins::development() => {
-                        if !p.tool.enabled {
+                    0 if !p.installed && !crate::plugins::development() => {
+                        Request::Plugin(Command::Download(p.id))
+                    }
+                    0 if p.installed => {
+                        let dev = crate::plugins::development();
+                        if dev && !p.tool.enabled {
                             return Ok(());
                         }
-                        Request::PluginImage(p.id)
-                    }
-                    0 if !p.installed => Request::Plugin(Command::Download(p.id)),
-                    0 => {
-                        let choice = crate::toolbar::popup_menu(self.hwnd, |menu| unsafe {
-                            if p.tool.enabled {
-                                AppendMenuW(menu, MF_STRING, 1, w!("从图片运行…"))?
-                            }
-                            if p.update {
-                                AppendMenuW(menu, MF_STRING, 2, w!("下载更新"))?
-                            }
-                            if p.rollback {
-                                AppendMenuW(menu, MF_STRING, 3, w!("切换到备份版本"))?
-                            }
-                            AppendMenuW(menu, MF_STRING, 4, w!("卸载…"))
-                        })?;
-                        match choice {
-                            1 => Request::PluginImage(p.id),
-                            2 => Request::Plugin(Command::Download(p.id)),
-                            3 => Request::Plugin(Command::Rollback(p.id)),
-                            4 => {
-                                let text: Vec<u16> = format!("卸载「{}」并删除备份版本？", p.name)
-                                    .encode_utf16()
-                                    .chain(Some(0))
-                                    .collect();
-                                if unsafe {
-                                    MessageBoxW(
-                                        Some(self.hwnd),
-                                        PCWSTR(text.as_ptr()),
-                                        w!("卸载插件"),
-                                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                                    )
-                                } != IDYES
-                                {
-                                    return Ok(());
-                                }
-                                Request::Plugin(Command::Remove(p.id))
-                            }
-                            _ => return Ok(()),
+                        let mut rect = RECT::default();
+                        unsafe {
+                            GetWindowRect(self.control(n), &mut rect)?;
                         }
+                        let anchor = POINT {
+                            x: rect.left,
+                            y: rect.bottom,
+                        };
+                        let choice = crate::toolbar::popup_menu_at(self.hwnd, anchor, |menu| {
+                            plugin_menu(menu, &p, dev)
+                        })?;
+                        return self.plugin_choice(p, choice, dev);
                     }
-                    1 if p.installed && p.tool.enabled => Request::PluginToggle(p.id, true),
+                    1 if p.installed && p.tool.enabled && p.id != crate::plugins::PADDLE => {
+                        Request::PluginToggle(p.id, true)
+                    }
                     2 if p.installed => Request::PluginToggle(p.id, false),
                     _ => return Ok(()),
                 }
@@ -1286,7 +1420,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     && state
                         .controls
                         .iter()
-                        .any(|(id, child)| child.0 as usize == wp.0 && !EDITS.contains(id)) =>
+                        .any(|(id, child)| child.0 as usize == wp.0 && !is_edit(*id)) =>
             {
                 if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
                     SetCursor(Some(cursor));
@@ -1299,6 +1433,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_COMMAND => state.command(wp.0 & 0xffff, (wp.0 >> 16) as u32),
             WM_UPDATE_READY => state.update_ready(),
+            WM_TIMER if wp.0 == EDITOR_TIMER => {
+                let _ = KillTimer(Some(hwnd), EDITOR_TIMER);
+                if state.editor_load.get() == EditorLoad::Waiting {
+                    state.editor_load.set(EditorLoad::Slow);
+                    state.refresh()
+                } else {
+                    Ok(())
+                }
+            }
             WM_CLOSE => state.close(),
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
@@ -1371,7 +1514,20 @@ mod tests {
             panel.0.page.set(Page::Extensions);
             panel.0.refresh()?;
             assert!(!visible(IMPORT) && visible(REFRESH) && visible(PLUGIN));
-            assert_eq!(control_text(panel.0.control(PLUGIN)), "选图运行");
+            assert!(control_text(panel.0.control(PLUGIN)).ends_with("更多操作"));
+            assert!(panel.0.tips.borrow().registered() >= 2);
+            panel.0.key(&MSG {
+                hwnd: panel.0.control(PLUGIN),
+                message: WM_MOUSEMOVE,
+                ..Default::default()
+            })?;
+            assert_eq!(panel.0.hovered.get(), Some(PLUGIN));
+            panel.0.key(&MSG {
+                hwnd: panel.0.control(PLUGIN),
+                message: windows::Win32::UI::Controls::WM_MOUSELEAVE,
+                ..Default::default()
+            })?;
+            assert_eq!(panel.0.hovered.get(), None);
             if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
                 export_preview(
                     panel.0.surface.borrow().as_ref().unwrap(),
@@ -1380,11 +1536,206 @@ mod tests {
                         .into_os_string(),
                 );
             }
-            panel.0.command(PLUGIN, 0)?;
-            assert_eq!(
-                panel.next_request(),
-                Some(Request::PluginImage(manager.rows(&s)[0].id.clone()))
-            );
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                let dark = Settings {
+                    appearance: Appearance::Dark,
+                    ..Default::default()
+                };
+                panel.sync_with_plugins(&dark, None, manager.rows(&s), "")?;
+                export_preview(
+                    panel.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("plugins-dev-dark.png")
+                        .into_os_string(),
+                );
+                panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
+            }
+            for (i, row) in manager.rows(&s).into_iter().take(PER_PAGE).enumerate() {
+                let button = PLUGIN + i * 3;
+                assert!(visible(button));
+                let engine = row.id == crate::plugins::PADDLE;
+                assert_eq!(visible(CONFIGURE + i), row.configurable || engine);
+                if engine {
+                    assert!(!visible(button + 1));
+                    panel.0.command(CONFIGURE + i, 0)?;
+                    assert!(visible(OCR_PADDLE) && visible(OCR_WINDOWS) && visible(OCR_FALLBACK));
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        export_preview(
+                            panel.0.surface.borrow().as_ref().unwrap(),
+                            std::path::PathBuf::from(dir)
+                                .join("ocr-dev.png")
+                                .into_os_string(),
+                        );
+                    }
+                    panel.0.command(OCR_WINDOWS, 0)?;
+                    assert_eq!(
+                        panel.next_request(),
+                        Some(Request::Engine(OcrEngine::Windows))
+                    );
+                    panel.0.command(OCR_FALLBACK, 0)?;
+                    assert_eq!(panel.next_request(), Some(Request::Fallback));
+                    panel.0.command(OCR_MANAGE, 0)?;
+                    assert!(visible(PLUGIN));
+                }
+                assert_eq!(
+                    control_text(panel.0.control(button)),
+                    format!("{}，更多操作", row.name)
+                );
+                let menu = CreatePopupMenu()?;
+                plugin_menu(menu, &row, true)?;
+                assert_eq!(GetMenuItemCount(Some(menu)), 1);
+                let mut label = [0; 32];
+                let len = GetMenuStringW(menu, 0, Some(&mut label), MF_BYPOSITION);
+                assert_eq!(
+                    String::from_utf16_lossy(&label[..len as usize]),
+                    "从图片运行…"
+                );
+                let choice = GetMenuItemID(menu, 0);
+                DestroyMenu(menu)?;
+                panel.0.plugin_choice(row.clone(), choice as usize, true)?;
+                assert_eq!(panel.next_request(), Some(Request::PluginImage(row.id)));
+            }
+            if let Some(i) = manager
+                .rows(&s)
+                .iter()
+                .position(|r| r.id == "st.textpick" && r.configurable)
+            {
+                panel.0.command(CONFIGURE + i, 0)?;
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::PluginSettings("st.textpick".into()))
+                );
+                let preview = |name: &str| {
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        export_preview(
+                            panel.0.surface.borrow().as_ref().unwrap(),
+                            std::path::PathBuf::from(dir).join(name).into_os_string(),
+                        );
+                    }
+                };
+                preview("editor-before.png");
+                panel.begin_editor_load();
+                panel.0.refresh()?;
+                preview("editor-waiting.png");
+                assert_eq!(panel.0.editor_load.get(), EditorLoad::Waiting);
+                SendMessageW(panel.hwnd(), WM_TIMER, Some(WPARAM(EDITOR_TIMER)), None);
+                assert_eq!(panel.0.editor_load.get(), EditorLoad::Slow);
+                preview("editor-slow.png");
+                assert!(
+                    visible(CONFIGURE + i) && visible(PLUGIN) && visible(REFRESH),
+                    "读取配置时不应隐藏扩展列表的操作按钮"
+                );
+                panel.0.command(CONFIGURE + i, 0)?;
+                assert!(panel.next_request().is_none());
+                let crate::plugins::Outcome::Editor(editor) = manager.open_editor("st.textpick")?
+                else {
+                    panic!()
+                };
+                assert_eq!(editor.values["multi_pick"], "false");
+                assert_eq!(editor.values["auto_copy"], "false");
+                assert_eq!(editor.values["separator"], "换行");
+                assert_eq!(editor.values["underline"], "true");
+                assert_eq!(editor.values["notify"], "true");
+                assert!(!editor.values.contains_key("ocr_engine"));
+                panel.edit_plugin(editor)?;
+                assert_eq!(panel.0.editor_load.get(), EditorLoad::Idle);
+                assert!(!panel.0.plugin_busy.get());
+                assert!(visible(SAVE) && !visible(TEST));
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir)
+                            .join("textpick-settings.png")
+                            .into_os_string(),
+                    );
+                }
+                panel.0.command(FIELD, 0)?;
+                panel.0.command(FIELD + 1, 0)?;
+                panel.0.command(SAVE, 0)?;
+                let saved = configuration::load("st.textpick")?.unwrap();
+                assert_eq!(saved["auto_copy"], "true");
+                assert_eq!(saved["multi_pick"], "true");
+                let crate::plugins::Outcome::Editor(reopened) =
+                    manager.open_editor("st.textpick")?
+                else {
+                    panic!()
+                };
+                assert_eq!(reopened.values["multi_pick"], "true");
+                assert_eq!(reopened.values["auto_copy"], "true");
+            }
+            if let Some(i) = manager.rows(&s).iter().position(|r| r.id == "st.translate") {
+                panel.0.command(CONFIGURE + i, 0)?;
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::PluginSettings("st.translate".into()))
+                );
+                panel.begin_editor_load();
+                let crate::plugins::Outcome::Editor(editor) =
+                    manager.open_editor("st.translate")?
+                else {
+                    panic!()
+                };
+                panel.edit_plugin(editor)?;
+                SendMessageW(panel.hwnd(), WM_TIMER, Some(WPARAM(EDITOR_TIMER)), None);
+                assert_eq!(panel.0.editor_load.get(), EditorLoad::Idle);
+                assert!(visible(INPUT) && visible(TEST) && visible(SAVE) && !visible(PLUGIN));
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir)
+                            .join("translate-settings.png")
+                            .into_os_string(),
+                    );
+                }
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    let dark = Settings {
+                        appearance: Appearance::Dark,
+                        ..Default::default()
+                    };
+                    panel.sync_with_plugins(&dark, None, manager.rows(&s), "")?;
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir)
+                            .join("translate-settings-dark.png")
+                            .into_os_string(),
+                    );
+                    panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
+                }
+                panel.0.command(SAVE, 0)?;
+                assert!(panel.0.editor.borrow().as_ref().unwrap().failed);
+                SetWindowTextW(panel.0.control(INPUT), w!("http://127.0.0.1:8080/v1"))?;
+                SetWindowTextW(panel.0.control(INPUT + 1), w!("synthetic-key"))?;
+                SendMessageW(
+                    panel.0.control(INPUT + 1),
+                    EM_SETMODIFY,
+                    Some(WPARAM(1)),
+                    None,
+                );
+                assert!(panel.plugin_values(ConfigAction::Fetch(2)).is_some());
+                SetWindowTextW(panel.0.control(INPUT + 2), w!("example-model"))?;
+                panel.0.command(FIELD + 5, 0)?;
+                panel.0.command(SAVE, 0)?;
+                assert!(!visible(INPUT) && visible(PLUGIN));
+                assert!(control_text(panel.0.control(INPUT + 1)).is_empty());
+                let values = configuration::load("st.translate")?.unwrap();
+                assert_eq!(values["show_original"], "true");
+                assert_eq!(values["input_target"], "英语");
+                assert_eq!(values["auto_replace"], "true");
+                assert_eq!(values["model"], "example-model");
+                let crate::plugins::Outcome::Editor(editor) =
+                    manager.open_editor("st.translate")?
+                else {
+                    panic!()
+                };
+                panel.edit_plugin(editor)?;
+                SetWindowTextW(panel.0.control(INPUT), w!("https://example.com/v1"))?;
+                assert!(panel.plugin_values(ConfigAction::Test).is_none());
+                panel.0.command(CANCEL, 0)?;
+                assert_eq!(
+                    configuration::load("st.translate")?.unwrap()["base_url"],
+                    "http://127.0.0.1:8080/v1"
+                );
+            }
             panel.0.command(REFRESH, 0)?;
             assert_eq!(
                 panel.next_request(),
@@ -1485,6 +1836,7 @@ mod tests {
             Request::Limit(DAYS, "".into()),
             Request::Hotkey(1, s.capture_hotkey.clone()),
             Request::Hotkey(0, "A".into()),
+            Request::Hotkey(2, s.pin_hotkey.clone()),
         ] {
             assert!(change.update(&mut s.clone()).is_err())
         }
@@ -1569,9 +1921,16 @@ mod tests {
                 assert_eq!(GetTextColor(dc), crate::popup::color(theme.text));
                 assert_eq!(GetBkColor(dc), crate::popup::color(theme.bg));
                 let _ = RestoreDC(dc, saved);
-                for (i, name) in ["settings", "hotkeys", "history", "extensions", "about"]
-                    .iter()
-                    .enumerate()
+                for (i, name) in [
+                    "settings",
+                    "hotkeys",
+                    "history",
+                    "extensions",
+                    "ocr",
+                    "about",
+                ]
+                .iter()
+                .enumerate()
                 {
                     click(NAV + i);
                     assert_eq!(panel.0.page.get() as usize, i);
@@ -1723,6 +2082,23 @@ mod tests {
             click(FORMAT + 1);
             assert_eq!(panel.next_request(), Some(Request::Format(Format::Jpeg)));
             click(NAV + 1);
+            click(CLEAR_KEY + 2);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Hotkey(2, String::new()))
+            );
+            click(DEFAULT_KEY + 2);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Hotkey(2, "Ctrl+Alt+T".into()))
+            );
+            click(RECORD + 2);
+            assert!(panel.handle_key(&MSG {
+                message: WM_HOTKEY,
+                lParam: LPARAM((VK_F10.0 as isize) << 16),
+                ..Default::default()
+            }));
+            assert_eq!(panel.next_request(), Some(Request::Hotkey(2, "F10".into())));
             click(RECORD + 1);
             let key = |vk: VIRTUAL_KEY| MSG {
                 message: WM_KEYDOWN,
@@ -1787,6 +2163,7 @@ mod tests {
             );
             let row = crate::plugins::Row {
                 id: "st.qrcode".into(),
+                configurable: false,
                 name: "二维码识别".into(),
                 description: "在本机读取截图中的二维码".into(),
                 version: semver::Version::new(1, 0, 0),
@@ -1811,6 +2188,43 @@ mod tests {
                 );
             }
             SetWindowTextW(control(SEARCH), w!("qr"))?;
+            let mut update = row.clone();
+            update.update = true;
+            update.rollback = true;
+            let menu = CreatePopupMenu()?;
+            plugin_menu(menu, &update, false)?;
+            assert_eq!(GetMenuItemCount(Some(menu)), 4);
+            assert_eq!(GetMenuItemID(menu, 0), 1);
+            assert_eq!(GetMenuItemID(menu, 3), 4);
+            DestroyMenu(menu)?;
+            update.tool.pinned = false;
+            update.description = "从截图或本地图片中识别二维码，支持将识别到的内容复制到剪贴板，也可以直接打开识别到的链接。".into();
+            panel.sync_with_plugins(&settings, None, vec![update.clone()], "")?;
+            assert_eq!(panel.0.tips.borrow().registered(), 3);
+            assert!(control_text(control(PLUGIN + 1)).ends_with("，固定到截图工具栏"));
+            panel.0.key(&MSG {
+                hwnd: control(PLUGIN),
+                message: WM_MOUSEMOVE,
+                ..Default::default()
+            })?;
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    panel.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("plugins-update.png")
+                        .into_os_string(),
+                );
+            }
+            update.tool.enabled = false;
+            let menu = CreatePopupMenu()?;
+            plugin_menu(menu, &update, false)?;
+            assert_eq!(GetMenuItemCount(Some(menu)), 3);
+            assert_eq!(GetMenuItemID(menu, 0), 2);
+            DestroyMenu(menu)?;
+            panel.sync_with_plugins(&settings, None, vec![update], "")?;
+            assert!(visible(PLUGIN) && !visible(PLUGIN + 1));
+            panel.sync_with_plugins(&settings, None, vec![row.clone()], "")?;
+            assert_eq!(panel.0.tips.borrow().registered(), 2);
             click(PLUGIN + 1);
             assert_eq!(
                 panel.next_request(),

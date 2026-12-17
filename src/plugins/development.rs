@@ -1,14 +1,11 @@
 //! Explicit Debug-only catalog. Signed packages and their cache are never opened here.
-use super::{
-    Frame, Manager, Outcome, Row, Settings, error, output, package, require_normal_user, runtime,
-};
+use super::{Manager, Row, Settings, error, package, require_normal_user, runtime};
 use semver::Version;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
 };
 use windows::core::Result;
 
@@ -26,6 +23,8 @@ pub(super) struct Plugin {
     description: String,
     version: Version,
     executable: PathBuf,
+    #[serde(default)]
+    pub(super) configurable: bool,
 }
 
 #[derive(Clone)]
@@ -105,6 +104,7 @@ impl Catalog {
                 description: p.description.clone(),
                 version: p.version.clone(),
                 installed: true,
+                configurable: p.configurable,
                 update: false,
                 rollback: false,
                 tool: settings.plugins.get(&p.id).copied().unwrap_or_default(),
@@ -112,7 +112,7 @@ impl Catalog {
             .collect()
     }
 
-    pub(super) fn run(&self, id: &str, frame: Frame) -> Result<Outcome> {
+    pub(super) fn invoke(&self, id: &str, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
         require_normal_user()?;
         let plugin = self
             .plugins
@@ -125,8 +125,6 @@ impl Catalog {
         command
             .current_dir(program.parent().unwrap())
             .stderr(Stdio::inherit());
-        let text =
-            runtime::communicate(command, output::png_bytes(&frame)?, Duration::from_secs(20))?;
-        Ok(Outcome::Text(plugin.name.clone(), text))
+        runtime::invoke(command, arg, data)
     }
 }

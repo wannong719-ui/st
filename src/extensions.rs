@@ -112,11 +112,11 @@ pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
     let mut items = vec![
         row(
             0,
-            "系统 OCR",
+            "文字识别",
             if cfg!(feature = "legacy-tools") {
                 "在本机识别文字和二维码"
             } else {
-                "使用 Windows 已安装的语言包离线识别文字"
+                "使用默认引擎离线识别截图和图片中的文字"
             },
             "F7",
             p.ocr.enabled,
@@ -182,6 +182,9 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
     if rows.iter().any(|r| r.id == "st.qrcode") {
         entries.retain(|e| e.id != 6)
     }
+    if !installed(3) && rows.iter().any(|r| r.id == "st.translate") {
+        entries.retain(|e| e.id != 3)
+    }
     for row in rows {
         let e = Entry {
             id: 7,
@@ -189,8 +192,8 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
             description: "",
             shortcut: "",
             active: row.installed && row.tool.enabled,
-            pinned: row.tool.pinned,
-            pinnable: true,
+            pinned: row.tool.pinned && row.id != crate::plugins::PADDLE,
+            pinnable: row.id != crate::plugins::PADDLE,
             installed: row.installed,
             plugin: Some(row),
         };

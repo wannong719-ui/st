@@ -1,7 +1,10 @@
+pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
 mod package;
+mod recognition;
 mod runtime;
+pub(crate) use recognition::{LayoutReply, PADDLE, Recognition};
 #[cfg(test)]
 mod tests;
 
@@ -147,6 +150,10 @@ pub enum Command {
 pub enum Outcome {
     Updated(Manager, String),
     Text(String, String),
+    Selection(Option<String>),
+    Layout(usize, Result<LayoutReply>),
+    Editor(configuration::Editor),
+    Checked(configuration::Action, Vec<String>),
 }
 
 #[derive(Clone)]
@@ -162,6 +169,7 @@ pub struct Row {
     pub description: String,
     pub version: Version,
     pub installed: bool,
+    pub configurable: bool,
     pub update: bool,
     pub rollback: bool,
     pub tool: Tool,
@@ -244,6 +252,7 @@ impl Manager {
                 description: m.description.clone(),
                 version: m.version.clone(),
                 installed: self.installed.contains_key(&m.id),
+                configurable: m.api_version == 2,
                 update: self
                     .catalog
                     .get(&m.id)
@@ -272,7 +281,7 @@ impl Manager {
         }
         let make = |id: &String, name: &String| {
             let tool = s.plugins.get(id).copied().unwrap_or_default();
-            tool.enabled.then(|| Shortcut {
+            (tool.enabled && id != PADDLE).then(|| Shortcut {
                 id: id.clone(),
                 name: name.clone(),
                 pinned: tool.pinned,
@@ -292,16 +301,133 @@ impl Manager {
             .collect()
     }
 
-    pub fn run(&self, id: &str, frame: Frame) -> Result<Outcome> {
+    pub fn configurable(&self, id: &str) -> bool {
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return local.run(id, frame);
+            return local.plugins.get(id).is_some_and(|p| p.configurable);
+        }
+        self.installed.get(id).is_some_and(|m| m.api_version == 2)
+    }
+
+    pub fn plugin_name(&self, id: &str) -> Result<String> {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local
+                .plugins
+                .get(id)
+                .map(|p| p.name.clone())
+                .ok_or_else(|| error("未配置该本地插件"));
+        }
+        self.installed
+            .get(id)
+            .map(|m| m.name.clone())
+            .ok_or_else(|| error("插件未安装"))
+    }
+
+    fn invoke(&self, id: &str, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
+        require_normal_user()?;
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.invoke(id, arg, data);
         }
         let m = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
-        let path = Self::directory()?.join(format!("{id}.stplugin"));
+        runtime::installed(
+            &Self::directory()?.join(format!("{id}.stplugin")),
+            m,
+            arg,
+            data,
+        )
+    }
+
+    pub fn can_translate(&self, settings: &Settings) -> bool {
+        self.configurable("st.translate")
+            && settings
+                .plugins
+                .get("st.translate")
+                .is_none_or(|tool| tool.enabled)
+    }
+
+    pub fn translate_selection(&self, request: crate::selection::Request) -> Result<Outcome> {
+        const ID: &str = "st.translate";
+        require_normal_user()?;
+        let Some(values) = configuration::load(ID)? else {
+            return self.open_editor(ID);
+        };
+        let replace = values
+            .get("auto_replace")
+            .is_none_or(|value| value == "true");
+        request
+            .translate(replace, |text, editable| {
+                self.translate_text(&values, text, editable)
+            })
+            .map(Outcome::Selection)
+    }
+
+    fn translate_text(
+        &self,
+        values: &configuration::Values,
+        text: &str,
+        editable: bool,
+    ) -> Result<String> {
+        if text.len() > 48 * 1024 || text.trim().is_empty() {
+            return Err(error("请选择有效文字，最多 48 KiB"));
+        }
+        let mut data = configuration::encode(values)?;
+        data.push(b'\n');
+        data.extend_from_slice(text.as_bytes());
+        let mode = if editable { "--st-input" } else { "--st-text" };
+        runtime::text(&self.invoke("st.translate", Some(mode), data)?)
+    }
+
+    pub fn translate_picked(&self, text: &str) -> Result<Outcome> {
+        require_normal_user()?;
+        let values = configuration::load("st.translate")?
+            .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
+        let translated = self.translate_text(&values, text, false)?;
+        Ok(Outcome::Text("取词翻译".into(), translated))
+    }
+
+    pub fn run(&self, id: &str, frame: &Frame, engine: Recognition) -> Result<Outcome> {
+        let name = self.plugin_name(id)?;
+        let (mut data, arg) = if self.configurable(id) {
+            let values = match configuration::load(id)? {
+                Some(values) => values,
+                None if id == "st.textpick" => configuration::Values::new(),
+                None => return self.open_editor(id),
+            };
+            if matches!(id, "st.textpick" | "st.translate")
+                && let Some(original) = engine.text(self, frame)?
+            {
+                let text = if id == "st.translate" && !original.trim().is_empty() {
+                    // Only recognized text goes to the translator. A translation error
+                    // must not trigger a second request through the OCR fallback.
+                    let translated = self.translate_text(&values, &original, false)?;
+                    if values.get("show_original").is_some_and(|v| v == "true") {
+                        let source = original.replace("\r\n", "\n").replace('\n', "\r\n");
+                        format!("译文\r\n{translated}\r\n\r\n原文\r\n{source}")
+                    } else {
+                        translated
+                    }
+                } else {
+                    original
+                };
+                return Ok(Outcome::Text(name, text));
+            }
+            let mut line = configuration::encode(&values)?;
+            line.push(b'\n');
+            (line, Some("--st-run"))
+        } else {
+            (vec![], None)
+        };
+        let png = output::png_bytes(frame)?;
+        if data.is_empty() {
+            data = png;
+        } else {
+            data.extend_from_slice(&png);
+        }
         Ok(Outcome::Text(
-            m.name.clone(),
-            runtime::run(&path, m, frame)?,
+            name,
+            runtime::text(&self.invoke(id, arg, data)?)?,
         ))
     }
 

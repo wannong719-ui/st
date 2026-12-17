@@ -1,3 +1,4 @@
+use crate::protection::protect;
 use crate::{capture::Frame, clipboard, output, settings::Settings};
 use std::{
     fs,
@@ -6,11 +7,8 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HINSTANCE, HLOCAL, HWND, LPARAM, LRESULT, LocalFree, WPARAM},
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH},
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
         System::DataExchange::GetClipboardSequenceNumber,
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, SetFocus},
@@ -312,40 +310,6 @@ fn history_files(path: &Path) -> Result<Vec<(PathBuf, SystemTime, usize)>> {
 
 fn error(reason: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, reason.to_string())
-}
-
-fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    unsafe {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: bytes.len() as u32,
-            pbData: bytes.as_ptr().cast_mut(),
-        };
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        if encrypt {
-            CryptProtectData(
-                &input,
-                w!("ST Clipboard"),
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )?;
-        } else {
-            CryptUnprotectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )?;
-        }
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        Ok(bytes)
-    }
 }
 
 pub struct Window {

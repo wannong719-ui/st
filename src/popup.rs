@@ -108,12 +108,13 @@ pub enum Font {
     Title,
     Icon,
     Chevron,
+    Reading,
 }
 
 pub struct Style {
     pub scale: f32,
     pub theme: Theme,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; 6],
 }
 
 impl Style {
@@ -126,6 +127,7 @@ impl Style {
             (16, 700, text),
             (16, 400, icons),
             (11, 400, icons),
+            (16, 400, text),
         ]
         .map(|(size, weight, face)| unsafe {
             CreateFontW(
@@ -154,6 +156,10 @@ impl Style {
             return Err(Error::from_thread());
         }
         Ok(style)
+    }
+
+    pub fn reading_font(&self) -> HFONT {
+        self.fonts[Font::Reading as usize]
     }
 
     pub fn px(&self, dip: i32) -> i32 {

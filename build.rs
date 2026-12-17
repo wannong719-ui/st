@@ -105,28 +105,33 @@ fn icon(name: &str, channel: &str) -> io::Result<String> {
     Ok(out.to_string_lossy().replace('\\', "/"))
 }
 
-// Primer Octicons mark-github-24, a single closed SVG path. Keep the SVG
-// parser out of st.exe and let Direct2D rasterize the curves at the window DPI.
-fn github_mark() -> io::Result<()> {
-    let data = include_str!("assets/github.svg")
-        .split_once(" d=\"")
-        .and_then(|(_, tail)| tail.split_once('"'))
-        .expect("missing GitHub SVG path")
-        .0;
-    let path = kurbo::BezPath::from_svg(data).expect("invalid GitHub SVG path");
-    let curves: Vec<_> = path
-        .segments()
-        .map(|segment| {
-            let c = segment.to_cubic();
-            [c.p0, c.p1, c.p2, c.p3].map(|p| [p.x as f32, p.y as f32])
-        })
-        .collect();
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("github_path.rs");
-    std::fs::write(out, format!("{curves:?}"))
+// One figure per <path>. Keep SVG parsing out of st.exe and let
+// Direct2D rasterize the geometry at the window DPI.
+fn svg_icon(name: &str) -> io::Result<()> {
+    let svg = std::fs::read_to_string(format!("assets/{name}.svg"))?;
+    let mut figures = Vec::new();
+    for path in svg.split(" d=\"").skip(1) {
+        let data = path.split_once('"').unwrap().0;
+        let path = kurbo::BezPath::from_svg(data).expect("invalid SVG path");
+        let curves: Vec<_> = path
+            .segments()
+            .map(|segment| {
+                let c = segment.to_cubic();
+                [c.p0, c.p1, c.p2, c.p3].map(|p| [p.x as f32, p.y as f32])
+            })
+            .collect();
+        assert!(!curves.is_empty());
+        figures.push(format!("({}, &{curves:?})", data.ends_with(['Z', 'z'])));
+    }
+    assert!(!figures.is_empty());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}_path.rs"));
+    std::fs::write(out, format!("[{}]", figures.join(",")))
 }
 
 fn main() -> io::Result<()> {
-    github_mark()?;
+    for name in ["github", "settings", "pin", "textpick"] {
+        svg_icon(name)?;
+    }
     for path in [
         "src",
         "assets",

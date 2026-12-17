@@ -68,6 +68,135 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     assert_eq!(next.rows(&s)[0].name, "新名称");
     assert!(!next.rows(&s)[0].tool.enabled);
     assert!(next.installed.is_empty() && next.catalog.is_empty());
+    assert!(crate::active_keys(&s, &next)?[2].is_none());
+    fs::write(
+        &config,
+        entry
+            .replace("st.test", "st.translate")
+            .replace("name =", "configurable = true\nname ="),
+    )?;
+    let translation = Manager::local(&config)?;
+    assert!(crate::active_keys(&s, &translation)?[2].is_some());
+    s.plugins.entry("st.translate".into()).or_default().enabled = false;
+    assert!(crate::active_keys(&s, &translation)?[2].is_none());
+    Ok(())
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+#[ignore = "run st-plugins/Dev.ps1 -Test in a dedicated process"]
+fn local_picked_translation() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    let Ok(path) = std::env::var("ST_DEV_TEST_CONFIG") else {
+        return Ok(());
+    };
+    configure(&["st".into(), "--dev-plugins".into(), path])?;
+    let manager = Manager::load()?;
+    assert!(manager.translate_picked("test").is_err());
+    let mock_translation = |expected: String, status: &'static str| -> Result<_> {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        configuration::save(
+            "st.translate",
+            configuration::Values::from([
+                (
+                    "base_url".into(),
+                    format!("http://{}/v1", server.local_addr()?),
+                ),
+                ("model".into(), "test".into()),
+                ("api_key".into(), String::new()),
+                ("target".into(), "简体中文".into()),
+                ("input_target".into(), "英语".into()),
+                ("show_original".into(), "true".into()),
+            ]),
+        )?;
+        let mock = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut data = vec![];
+            let mut chunk = [0; 4096];
+            loop {
+                let n = conn.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                    && let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&data[i + 4..])
+                {
+                    assert_eq!(msg["messages"][1]["content"], expected);
+                    assert!(
+                        msg["messages"][0]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("简体中文")
+                    );
+                    break;
+                }
+            }
+            let body = r#"{"choices":[{"message":{"content":"你好，世界"}}]}"#;
+            write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        Ok(mock)
+    };
+    let mock = mock_translation("Hello\r\nworld".into(), "200 OK")?;
+    let Outcome::Text(_, text) = manager.translate_picked("Hello\r\nworld")? else {
+        panic!()
+    };
+    assert_eq!(text, "你好，世界");
+    mock.join().unwrap();
+    if let Some(path) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
+        let frame = output::decode_image(&fs::read(path)?, image::ImageFormat::Png)?;
+        let mut settings = Settings::default();
+        let engine = manager.recognition(&settings);
+        assert_eq!(engine, Recognition::Paddle { fallback: true });
+        assert!(manager.shortcuts(&settings).iter().all(|p| p.id != PADDLE));
+        let original = crate::ocr::recognize_content(&frame, |f| engine.text(&manager, f))?;
+        assert!(original.contains("Hello world"), "{original}");
+        let Outcome::Text(_, text) = manager.run("st.textpick", &frame, engine)? else {
+            panic!()
+        };
+        assert_eq!(text.replace("\r\n", "\n"), original.replace("\r\n", "\n"));
+        let original = text;
+        let mock = mock_translation(original.clone(), "200 OK")?;
+        let Outcome::Text(_, text) = manager.run("st.translate", &frame, engine)? else {
+            panic!()
+        };
+        mock.join().unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "译文\r\n你好，世界\r\n\r\n原文\r\n{}",
+                original.replace('\n', "\r\n")
+            )
+        );
+        let mock = mock_translation(original, "429 Too Many Requests")?;
+        let Err(err) = manager.run("st.translate", &frame, engine) else {
+            panic!()
+        };
+        mock.join().unwrap();
+        assert!(err.message().contains("额度"));
+        settings.plugins.entry(PADDLE.into()).or_default().enabled = false;
+        assert_eq!(manager.recognition(&settings), Recognition::Windows);
+        let mut missing = manager.clone();
+        missing.local.as_mut().unwrap().plugins.remove(PADDLE);
+        assert_eq!(
+            missing.recognition(&Settings::default()),
+            Recognition::Windows
+        );
+        assert_eq!(engine.text(&missing, &frame)?, None);
+        assert!(
+            Recognition::Paddle { fallback: false }
+                .text(&missing, &frame)
+                .is_err()
+        );
+    }
     Ok(())
 }
 
@@ -85,7 +214,7 @@ fn local_qrcode() -> Result<()> {
     let png = fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
     let run = |manager: &Manager| -> Result<String> {
         let frame = output::decode_image(&png, image::ImageFormat::Png)?;
-        let Outcome::Text(_, text) = manager.run("st.qrcode", frame)? else {
+        let Outcome::Text(_, text) = manager.run("st.qrcode", &frame, Recognition::Windows)? else {
             panic!()
         };
         Ok(text)
@@ -193,7 +322,12 @@ fn signed_plugin_lifecycle() -> Result<()> {
     let png = fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
     let frame = output::decode_image(&png, image::ImageFormat::Png)?;
     assert_eq!(
-        runtime::run(&path, &current.installed[&id], frame)?,
+        runtime::text(&runtime::installed(
+            &path,
+            &current.installed[&id],
+            None,
+            output::png_bytes(&frame)?
+        )?)?,
         "ST local plugin test"
     );
     let active = fs::read(&path)?;

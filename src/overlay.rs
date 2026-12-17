@@ -35,6 +35,7 @@ use windows::{
 };
 
 mod hints;
+mod textpick;
 
 pub const WM_SNIP_DONE: u32 = WM_APP + 3;
 pub const COPY_SELECTION: usize = 1;
@@ -46,6 +47,8 @@ pub const RECORD_SELECTION: usize = 6;
 pub const THROUGH_CANVAS: usize = 7;
 pub const TRANSLATE_SELECTION: usize = 8;
 pub const PLUGIN_SELECTION: usize = 9;
+pub const TEXT_PICK: usize = 10;
+pub const TRANSLATE_PICKED: usize = 11;
 const OVERLAY_CLASS: windows::core::PCWSTR = w!("StSnipOverlay");
 const CARET_TIMER: usize = 1;
 const WM_CONTROLS_READY: u32 = WM_APP + 22;
@@ -74,6 +77,7 @@ struct OverlayState {
     renderer: Renderer,
     actions: RefCell<std::rc::Rc<Actions>>,
     plugin: RefCell<Option<String>>,
+    text_pick: RefCell<Option<textpick::Pick>>,
     presentation: Option<bool>,
     layer: Option<crate::pin::Surface>,
 }
@@ -272,6 +276,7 @@ impl Overlay {
                 renderer,
                 actions: RefCell::new(Actions::new(Default::default(), presentation).into()),
                 plugin: RefCell::default(),
+                text_pick: RefCell::default(),
                 presentation,
                 layer,
             });
@@ -484,6 +489,9 @@ impl OverlayState {
     }
 
     fn render(&self) -> Result<()> {
+        if let Some(pick) = self.text_pick.borrow().as_ref() {
+            return pick.draw(&self.renderer, &self.regions);
+        }
         self.renderer.draw(
             &self.frame,
             &self.selection.borrow(),
@@ -761,8 +769,17 @@ impl OverlayState {
             || (editor.magnifier == Mode::Live && moved)
             || (moved
                 && self.presentation.is_none()
-                && hints::placement(&self.regions, &selection, previous)
-                    != hints::placement(&self.regions, &selection, Some(point)))
+                && hints::placement(
+                    &self.regions,
+                    &selection,
+                    previous,
+                    self.actions.borrow().text_pick(),
+                ) != hints::placement(
+                    &self.regions,
+                    &selection,
+                    Some(point),
+                    self.actions.borrow().text_pick(),
+                ))
     }
 
     fn release(&self, point: POINT) -> Option<Action> {
@@ -800,6 +817,13 @@ impl OverlayState {
     fn activate(&self, action: Action) {
         let actions = self.actions.borrow().clone();
         if !actions.available(action) {
+            return;
+        }
+        if let Action::Plugin(index) = action
+            && actions.plugin_id(index) == Some("st.textpick")
+        {
+            self.editor.borrow_mut().commit();
+            self.finish(TEXT_PICK);
             return;
         }
         if action == Action::More {
@@ -1688,6 +1712,10 @@ unsafe extern "system" fn window_proc(
             overlay.editor.borrow_mut().picker_shift_pending = false;
         }
 
+        let taking_text = overlay.text_pick.borrow().is_some();
+        if taking_text && overlay.pick_message(message, wparam, lparam) {
+            return LRESULT(1);
+        }
         let updates_text = matches!(
             message,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_CHAR | WM_KEYDOWN | WM_RBUTTONUP
@@ -1804,6 +1832,14 @@ unsafe extern "system" fn window_proc(
                     overlay.activate(Action::Copy);
                 } else if control && key == u16::from(b'S') {
                     overlay.activate(Action::Save);
+                } else if key == VK_F6.0
+                    && !text_active
+                    && !repeat
+                    && overlay.presentation.is_none()
+                    && GetCapture() != hwnd
+                    && overlay.actions.borrow().text_pick()
+                {
+                    overlay.finish(TEXT_PICK);
                 } else if key == VK_F7.0 && !text_active {
                     overlay.activate(Action::Recognize);
                 } else if key == VK_F8.0 && !text_active && overlay.presentation.is_none() {
@@ -1875,6 +1911,7 @@ struct Renderer {
     bitmap: ID2D1Bitmap,
     shade: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
+    scan_gradient: std::cell::OnceCell<Option<ID2D1LinearGradientBrush>>,
     chrome: ID2D1SolidColorBrush,
     write: IDWriteFactory,
     text: RefCell<Option<(u32, IDWriteTextFormat)>>,
@@ -1943,6 +1980,7 @@ impl Renderer {
                 bitmap,
                 shade,
                 border,
+                scan_gradient: Default::default(),
                 chrome,
                 write,
                 text: RefCell::new(None),
@@ -2036,7 +2074,7 @@ impl Renderer {
         );
         let hints =
             if presentation.is_none() && editor.draft.is_none() && editor.object_drag.is_none() {
-                hints::placement(regions, selection, editor.pointer)
+                hints::placement(regions, selection, editor.pointer, actions.text_pick())
             } else {
                 None
             };
@@ -3148,7 +3186,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_overlay(screen: RECT, window: RECT, control: RECT) -> Result<Overlay> {
+    pub(super) fn test_overlay(screen: RECT, window: RECT, control: RECT) -> Result<Overlay> {
         let regions = RegionSnapshot::test_window(screen, window, control);
         let frame = Frame {
             bounds: screen,
@@ -3162,6 +3200,183 @@ mod tests {
             .get_or_init(|| Overlay::register(instance))
             .clone()?;
         Overlay::create(instance, HWND::default(), frame, regions, None)
+    }
+
+    #[test]
+    fn text_pick_on_frozen_screen_and_region_leaves_the_image_intact() -> Result<()> {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        let overlay = test_overlay(screen, screen, screen)?;
+        let state = unsafe { overlay.state.as_ref() };
+        let key = |vk: VIRTUAL_KEY| unsafe {
+            SendMessageW(overlay.hwnd(), WM_KEYDOWN, Some(WPARAM(vk.0.into())), None);
+        };
+        let request = || {
+            let mut event = MSG::default();
+            let received =
+                unsafe { PeekMessageW(&mut event, None, WM_SNIP_DONE, WM_SNIP_DONE, PM_REMOVE) };
+            received.as_bool().then_some(event.wParam.0)
+        };
+        key(VK_F6);
+        assert_eq!(request(), None);
+        overlay.set_extensions(
+            Default::default(),
+            vec![crate::plugins::Shortcut {
+                id: "st.textpick".into(),
+                name: "截图取词".into(),
+                pinned: true,
+            }],
+        );
+        key(VK_F6);
+        assert_eq!(request(), Some(TEXT_PICK));
+        let (old, full) = overlay.start_text_pick()?;
+        assert_eq!((full.width, full.height), (1000, 600));
+        state.render()?;
+        key(VK_ESCAPE);
+        assert!(state.text_pick.borrow().is_none());
+        assert_eq!(request(), None);
+        send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+        send_mouse(&overlay, WM_MOUSEMOVE, 800, 300);
+        send_mouse(&overlay, WM_LBUTTONUP, 800, 300);
+        let layout = state
+            .layout(&state.selection.borrow(), &state.editor.borrow())
+            .unwrap();
+        let y = (layout.bar.top + layout.bar.bottom) / 2;
+        let x = (layout.bar.left..layout.bar.right)
+            .find(|&x| layout.button_at(POINT { x, y }) == Some(Action::Plugin(0)))
+            .unwrap();
+        send_mouse(&overlay, WM_LBUTTONDOWN, x as u16, y as u16);
+        send_mouse(&overlay, WM_LBUTTONUP, x as u16, y as u16);
+        assert_eq!(request(), Some(TEXT_PICK));
+        let (id, region) = overlay.start_text_pick()?;
+        assert_eq!((region.width, region.height), (700, 200));
+        let bytes = r#"{"lines":[[[10,10,60,30,false,"Hello"],[70,10,120,30,true,"world"]],[[10,45,30,65,false,"中"],[30,45,50,65,false,"文"]]]}"#.as_bytes();
+        overlay.text_pick_ready(id, crate::plugins::LayoutReply::parse(bytes, 700, 200));
+        overlay.text_pick_ready(old, crate::plugins::LayoutReply::parse(&[], 700, 200));
+        let text = || state.text_pick.borrow().as_ref().unwrap().text();
+        send_mouse(&overlay, WM_LBUTTONDOWN, 125, 120);
+        send_mouse(&overlay, WM_LBUTTONUP, 125, 120);
+        assert_eq!(text(), "Hello");
+        send_mouse(&overlay, WM_LBUTTONDBLCLK, 125, 120);
+        send_mouse(&overlay, WM_LBUTTONUP, 125, 120);
+        assert_eq!(text(), "Hello world");
+        send_mouse(&overlay, WM_LBUTTONDOWN, 144, 155);
+        send_mouse(&overlay, WM_MOUSEMOVE, 131, 120);
+        send_mouse(&overlay, WM_LBUTTONUP, 131, 120);
+        assert_eq!(text(), "llo world\r\n中文");
+        state.render()?;
+        key(VK_ESCAPE);
+        assert!(state.text_pick.borrow().is_none());
+        assert_eq!(request(), None);
+        assert_eq!(overlay.image()?.unwrap().pixels, region.pixels);
+        let (id, _) = overlay.start_text_pick()?;
+        overlay.text_pick_ready(id, crate::plugins::LayoutReply::parse(bytes, 700, 200));
+        send_mouse(&overlay, WM_LBUTTONDOWN, 110, 120);
+        send_mouse(&overlay, WM_MOUSEMOVE, 149, 155);
+        send_mouse(&overlay, WM_LBUTTONUP, 149, 155);
+        let mut clipboard = String::new();
+        state.copy_picked_text(textpick::CopyMode::Exit, |value| {
+            clipboard = value.to_owned();
+            Ok(())
+        })?;
+        assert_eq!(clipboard, "Hello world\r\n中文");
+        assert_eq!(request(), Some(0));
+        Ok(())
+    }
+
+    #[cfg(st_channel = "dev")]
+    #[test]
+    #[ignore = "requires ST_DEV_TEST_CONFIG and synthetic ST_TEXT_PICK_FIXTURE"]
+    fn local_text_pick_preview() -> Result<()> {
+        let (Ok(config), Ok(fixture)) = (
+            std::env::var("ST_DEV_TEST_CONFIG"),
+            std::env::var("ST_TEXT_PICK_FIXTURE"),
+        ) else {
+            return Ok(());
+        };
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        }
+        let _apartment = crate::ComApartment;
+        crate::plugins::configure(&["st".into(), "--dev-plugins".into(), config])?;
+        let manager = crate::plugins::Manager::load()?;
+        let mut frame = output::decode_image(&std::fs::read(fixture)?, image::ImageFormat::Png)?;
+        let overlay = test_overlay(frame.bounds, frame.bounds, frame.bounds)?;
+        overlay.set_extensions(Default::default(), manager.shortcuts(&Default::default()));
+        let (id, _) = overlay.start_text_pick()?;
+        overlay.text_pick_ready(
+            id,
+            manager.text_layout(frame.clone(), manager.recognition(&Default::default())),
+        );
+        let state = unsafe { overlay.state.as_ref() };
+        send_mouse(&overlay, WM_LBUTTONDOWN, 107, 100);
+        send_mouse(&overlay, WM_MOUSEMOVE, 430, 165);
+        send_mouse(&overlay, WM_LBUTTONUP, 430, 165);
+        let pick = state.text_pick.borrow();
+        let pick = pick.as_ref().unwrap();
+        assert_eq!(
+            pick.text().to_lowercase(),
+            "hello world\r\n这是测试文字，支持复制"
+        );
+        let (surface, target) = output::surface_target(frame.width, frame.height)?;
+        let renderer = Renderer::from_target(target, &frame)?;
+        pick.draw(&renderer, &state.regions)?;
+        if let Some(path) = std::env::var_os("ST_TEXT_PICK_PREVIEW") {
+            unsafe {
+                surface.CopyPixels(std::ptr::null(), frame.width * 4, &mut frame.pixels)?;
+            }
+            std::fs::write(path, output::png_bytes(&frame)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clicking_translation_posts_the_configured_plugin_for_the_selected_region() -> Result<()> {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        let overlay = test_overlay(screen, screen, screen)?;
+        overlay.set_extensions(
+            Default::default(),
+            ["st.qrcode", "st.translate"]
+                .map(|id| crate::plugins::Shortcut {
+                    id: id.into(),
+                    name: id.into(),
+                    pinned: true,
+                })
+                .to_vec(),
+        );
+        send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+        send_mouse(&overlay, WM_MOUSEMOVE, 800, 300);
+        send_mouse(&overlay, WM_LBUTTONUP, 800, 300);
+        let state = unsafe { overlay.state.as_ref() };
+        let layout = state
+            .layout(&state.selection.borrow(), &state.editor.borrow())
+            .unwrap();
+        let y = (layout.bar.top + layout.bar.bottom) / 2;
+        let x = (layout.bar.left..layout.bar.right)
+            .find(|&x| layout.button_at(POINT { x, y }) == Some(Action::Plugin(1)))
+            .unwrap();
+        send_mouse(&overlay, WM_LBUTTONDOWN, x as u16, y as u16);
+        send_mouse(&overlay, WM_LBUTTONUP, x as u16, y as u16);
+        let mut msg = MSG::default();
+        assert!(
+            unsafe { PeekMessageW(&mut msg, None, WM_SNIP_DONE, WM_SNIP_DONE, PM_REMOVE) }
+                .as_bool()
+        );
+        assert_eq!(msg.wParam.0, PLUGIN_SELECTION);
+        assert_eq!(msg.lParam.0, overlay.hwnd().0 as isize);
+        assert_eq!(overlay.take_plugin().as_deref(), Some("st.translate"));
+        let image = overlay.image()?.unwrap();
+        assert_eq!((image.width, image.height), (700, 200));
+        Ok(())
     }
 
     #[test]
@@ -3635,7 +3850,7 @@ mod tests {
         Ok(())
     }
 
-    fn send_mouse(overlay: &Overlay, message: u32, x: u16, y: u16) {
+    pub(super) fn send_mouse(overlay: &Overlay, message: u32, x: u16, y: u16) {
         let coordinates = (isize::from(y as i16) << 16) | isize::from(x as i16);
         unsafe {
             SendMessageW(overlay.hwnd(), message, None, Some(LPARAM(coordinates)));

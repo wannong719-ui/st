@@ -17,11 +17,13 @@ mod overlay;
 mod pin;
 mod plugins;
 mod popup;
+mod protection;
 #[cfg(feature = "legacy-tools")]
 mod recording;
 mod regions;
 #[cfg(feature = "legacy-tools")]
 mod scroll_capture;
+mod selection;
 mod settings;
 mod signature;
 mod startup;
@@ -43,7 +45,10 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     rc::Rc,
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, channel},
+    },
     thread::JoinHandle,
 };
 use windows::{
@@ -65,6 +70,8 @@ const WM_CAPTURE_READY: u32 = WM_APP + 2;
 const HOTKEY_SNIP: i32 = 1;
 const HOTKEY_PIN: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
+const HOTKEY_SELECTION: i32 = 5;
+const GLOBAL_KEYS: [i32; 3] = [HOTKEY_SNIP, HOTKEY_PIN, HOTKEY_SELECTION];
 #[cfg(feature = "legacy-tools")]
 const HOTKEY_TRANSLATE: i32 = 4;
 const MENU_SNIP: usize = 1;
@@ -117,6 +124,7 @@ enum CaptureMode {
 enum HostEvent {
     StartCapture,
     PastePin,
+    TranslateSelection,
     CaptureMode(CaptureMode),
     ShowSettings,
     ShowExtensions,
@@ -138,7 +146,6 @@ enum HostEvent {
     },
     #[cfg(feature = "legacy-tools")]
     TranslateClipboard,
-    #[cfg(feature = "legacy-tools")]
     TranslateOcr(isize),
     #[cfg(feature = "legacy-tools")]
     TranslationCommand {
@@ -347,11 +354,13 @@ struct App {
     instance: HINSTANCE,
     hwnd: HWND,
     tray: NOTIFYICONDATAW,
-    hotkey_registered: [bool; 2],
+    hotkey_registered: [bool; 3],
     pending: Option<Pending<CaptureScene>>,
-    pending_ocr: Option<Pending<(String, bool)>>,
+    pending_ocr: Option<OcrJob>,
     plugins: plugins::Manager,
-    pending_plugin: Option<Pending<plugins::Outcome>>,
+    pending_plugin: Option<PluginJob>,
+    plugin_window: Option<ocr::PluginWindow>,
+    selection_progress: Option<selection::Progress>,
     installed: Option<updates::Installed>,
     plugin_status: String,
     #[cfg(feature = "legacy-tools")]
@@ -380,6 +389,18 @@ struct App {
 struct Pending<T> {
     receiver: Receiver<Result<T>>,
     worker: JoinHandle<()>,
+}
+
+struct OcrJob {
+    task: Pending<String>,
+    window: Option<ocr::PluginWindow>,
+}
+
+struct PluginJob {
+    task: Pending<plugins::Outcome>,
+    // A gear click belongs to an existing window. An unconfigured tool may
+    // instead need to open settings from a capture or a global shortcut.
+    editor_owner: Option<HWND>,
 }
 
 struct CaptureScene {
@@ -497,7 +518,8 @@ impl App {
                 return Err(error);
             }
 
-            let hotkey_registered = register_startup_hotkeys(hwnd, options.hotkeys()?);
+            let hotkey_registered =
+                register_startup_hotkeys(hwnd, active_keys(&options, &plugins)?);
             let history = match history::History::open().and_then(|mut history| {
                 history.prune(&options)?;
                 Ok(history)
@@ -540,6 +562,8 @@ impl App {
                 pending_ocr: None,
                 plugins,
                 pending_plugin: None,
+                plugin_window: None,
+                selection_progress: None,
                 installed: None,
                 plugin_status: String::new(),
                 #[cfg(feature = "legacy-tools")]
@@ -613,6 +637,7 @@ impl App {
                     match event {
                         HostEvent::StartCapture => self.start_capture(),
                         HostEvent::PastePin => self.pin_from_clipboard(),
+                        HostEvent::TranslateSelection => self.translate_selection(),
                         HostEvent::CaptureMode(mode) => self.start_capture_with(mode),
                         HostEvent::ShowSettings => self.show_settings(settings::Page::General),
                         HostEvent::ShowExtensions => self.show_settings(settings::Page::Extensions),
@@ -639,11 +664,28 @@ impl App {
                         }
                         #[cfg(feature = "legacy-tools")]
                         HostEvent::TranslateClipboard => self.translate_clipboard(),
-                        #[cfg(feature = "legacy-tools")]
                         HostEvent::TranslateOcr(id) => {
                             let hwnd = HWND(id as *mut _);
                             if IsWindow(Some(hwnd)).as_bool() {
-                                self.show_translation(ocr::result_text(hwnd));
+                                let text = ocr::result_text(hwnd);
+                                if self.plugins.can_translate(&self.options.borrow()) {
+                                    let result = text.and_then(|text| {
+                                        self.run_plugin_window(
+                                            "st.translate",
+                                            "正在翻译识别文字…",
+                                            None,
+                                            move |manager| manager.translate_picked(&text),
+                                        )
+                                    });
+                                    if let Err(e) = result {
+                                        report_error(Some(hwnd), "无法翻译识别文字", &e)
+                                    }
+                                } else {
+                                    #[cfg(feature = "legacy-tools")]
+                                    self.show_translation(text);
+                                    #[cfg(not(feature = "legacy-tools"))]
+                                    self.notify("请先启用 AI 翻译插件");
+                                }
                             }
                         }
                         #[cfg(feature = "legacy-tools")]
@@ -802,6 +844,46 @@ impl App {
             self.overlay = None;
             return;
         }
+        if action == overlay::TRANSLATE_PICKED {
+            let Some(text) = overlay.take_picked_translation() else {
+                return;
+            };
+            if self.plugins.can_translate(&self.options.borrow())
+                && let Err(error) = self.run_plugin_window(
+                    "st.translate",
+                    "正在翻译选中的文字…",
+                    None,
+                    move |manager| manager.translate_picked(&text),
+                )
+            {
+                report_error(Some(self.hwnd), "无法翻译选中文字", &error);
+            }
+            return;
+        }
+        if action == overlay::TEXT_PICK {
+            if self.pending_plugin.is_some() {
+                self.notify("已有插件任务正在运行，请稍后再试");
+                return;
+            }
+            match overlay.start_text_pick() {
+                Ok((id, frame)) => {
+                    let engine = self.plugins.recognition(&self.options.borrow());
+                    self.plugin_task("正在识别截图文字…", move |manager| {
+                        Ok(plugins::Outcome::Layout(
+                            id,
+                            manager.text_layout(frame, engine),
+                        ))
+                    });
+                    if self.pending_plugin.is_none()
+                        && let Some(overlay) = &self.overlay
+                    {
+                        overlay.text_pick_ready(id, Err(Error::new(E_FAIL, "无法启动取词任务")));
+                    }
+                }
+                Err(error) => report_error(Some(overlay.hwnd()), "无法启动截图取词", &error),
+            }
+            return;
+        }
         if action == THROUGH_CANVAS {
             if let Err(error) = overlay.click_through(true) {
                 report_error(Some(overlay.hwnd()), "无法启用鼠标穿透", &error);
@@ -901,9 +983,10 @@ impl App {
                     Ok(true)
                 }
                 overlay::PLUGIN_SELECTION => {
-                    if let Some(id) = overlay.take_plugin() {
-                        self.run_plugin(id, image)
-                    }
+                    let id = overlay
+                        .take_plugin()
+                        .ok_or_else(|| Error::new(E_FAIL, "找不到选中的插件，请重新截图"))?;
+                    self.run_plugin(id, image)?;
                     Ok(false)
                 }
                 OCR_SELECTION | overlay::TRANSLATE_SELECTION => {
@@ -1349,10 +1432,34 @@ impl App {
         }
         let (sender, receiver) = channel();
         let owner = self.hwnd.0 as usize;
+        let manager = self.plugins.clone();
+        let engine = manager.recognition(&self.options.borrow());
+        let frame = Arc::new(frame);
+        let window = if translate {
+            None
+        } else {
+            let mut view = ocr::View::plain(self.options.borrow().appearance.light());
+            view.image = Some(frame.clone());
+            view.translate = manager.can_translate(&self.options.borrow())
+                || (cfg!(feature = "legacy-tools") && self.options.borrow().extensions.translation);
+            match ocr::PluginWindow::open(
+                self.instance,
+                self.hwnd,
+                "文字识别",
+                "正在本机识别文字…",
+                view,
+            ) {
+                Ok(window) => Some(window),
+                Err(err) => {
+                    report_error(Some(self.hwnd), "无法打开文字识别", &err);
+                    return;
+                }
+            }
+        };
         match std::thread::Builder::new()
             .name("offline-ocr".to_owned())
             .spawn(move || {
-                let result = ocr::recognize_content(frame).map(|text| (text, translate));
+                let result = ocr::recognize_content(&frame, |frame| engine.text(&manager, frame));
                 if sender.send(result).is_ok() {
                     unsafe {
                         let _ = PostMessageW(
@@ -1364,7 +1471,12 @@ impl App {
                     }
                 }
             }) {
-            Ok(worker) => self.pending_ocr = Some(Pending { receiver, worker }),
+            Ok(worker) => {
+                self.pending_ocr = Some(OcrJob {
+                    task: Pending { receiver, worker },
+                    window,
+                })
+            }
             Err(error) => report_error(
                 Some(self.hwnd),
                 "无法启动文字识别",
@@ -1470,30 +1582,28 @@ impl App {
     }
 
     fn ocr_ready(&mut self) {
-        let Some(pending) = self.pending_ocr.take() else {
+        let Some(OcrJob { task, window }) = self.pending_ocr.take() else {
             return;
         };
-        let Ok(result) = pending.receiver.recv() else {
-            return;
-        };
-        let _ = pending.worker.join();
-        let owner = self.overlay.as_ref().map_or(self.hwnd, Overlay::hwnd);
-        match result {
-            Ok((text, _)) if text.trim().is_empty() => self.notify("没有识别到文字"),
-            #[cfg(feature = "legacy-tools")]
-            Ok((text, true)) if self.options.borrow().extensions.translation => {
-                self.show_translation(Ok(text));
-            }
-            Ok((text, _)) => {
-                let translation =
-                    cfg!(feature = "legacy-tools") && self.options.borrow().extensions.translation;
-                if let Err(error) =
-                    ocr::show_result(self.instance, self.hwnd, &text, translation, "离线文字识别")
-                {
-                    report_error(Some(owner), "无法显示识别结果", &error);
+        let result = task
+            .receiver
+            .recv()
+            .unwrap_or_else(|_| Err(Error::new(E_FAIL, "识别任务已中止")));
+        let _ = task.worker.join();
+        if let Some(window) = window {
+            let display = match result {
+                Ok(text) if text.trim().is_empty() => {
+                    window.complete("未识别到文字，请框选更清晰的区域。", false)
                 }
+                Ok(text) => window.complete(&text, true),
+                Err(err) => window.complete(&user_message(&err), false),
+            };
+            if let Err(err) = display {
+                report_error(Some(self.hwnd), "无法显示识别结果", &err);
             }
-            Err(error) => report_error(Some(owner), "文字识别失败", &error),
+        } else {
+            #[cfg(feature = "legacy-tools")]
+            self.show_translation(result);
         }
     }
 
@@ -1543,19 +1653,83 @@ impl App {
         overlay.set_extensions(s.extensions, self.plugins.shortcuts(&s));
     }
 
-    fn run_plugin(&mut self, id: String, frame: Frame) {
+    fn translate_selection(&mut self) {
+        if !self.hotkey_registered[2] || !self.plugins.can_translate(&self.options.borrow()) {
+            return;
+        }
+        if self.pending_plugin.is_some() {
+            self.notify("已有插件任务正在运行");
+            return;
+        }
+        match selection::Progress::start(self.instance) {
+            Ok((progress, request)) => {
+                self.plugin_task("正在翻译选中文字…", move |m| {
+                    m.translate_selection(request)
+                });
+                if self.pending_plugin.is_some() {
+                    self.selection_progress = Some(progress);
+                }
+            }
+            Err(error) => self.notify(&user_message(&error)),
+        }
+    }
+
+    fn run_plugin(&mut self, id: String, frame: Frame) -> Result<()> {
+        let progress = if id == "st.translate" {
+            "正在识别选区文字并翻译，请稍候…"
+        } else {
+            "正在处理图片，请稍候…"
+        };
+        let plugin_id = id.clone();
+        let engine = self.plugins.recognition(&self.options.borrow());
+        let frame = Arc::new(frame);
+        let image = matches!(
+            id.as_str(),
+            "st.textpick" | "st.translate" | plugins::PADDLE
+        )
+        .then(|| frame.clone());
+        self.run_plugin_window(&plugin_id, progress, image, move |manager| {
+            manager.run(&id, &frame, engine)
+        })
+    }
+
+    fn run_plugin_window(
+        &mut self,
+        id: &str,
+        progress: &str,
+        image: Option<Arc<Frame>>,
+        job: impl FnOnce(plugins::Manager) -> Result<plugins::Outcome> + Send + 'static,
+    ) -> Result<()> {
+        if let Some(window) = &self.plugin_window {
+            window.focus();
+            return Ok(());
+        }
+        if self.pending_plugin.is_some() {
+            return Err(Error::new(E_FAIL, "已有插件任务正在运行，请稍后重试"));
+        }
         if self
             .options
             .borrow()
             .plugins
-            .get(&id)
+            .get(id)
             .is_some_and(|t| !t.enabled)
         {
-            return;
+            return Err(Error::new(E_FAIL, "插件已停用，请在扩展管理中启用"));
         }
-        self.plugin_task("正在处理图片…", move |manager| {
-            manager.run(&id, frame)
-        })
+        let name = self.plugins.plugin_name(id)?;
+        let mut view = ocr::View::plain(self.options.borrow().appearance.light());
+        view.image = image;
+        view.translate = matches!(id, "st.textpick" | plugins::PADDLE)
+            && self.plugins.can_translate(&self.options.borrow());
+        if id == "st.translate" {
+            view.label = "翻译结果";
+        }
+        let window = ocr::PluginWindow::open(self.instance, self.hwnd, &name, progress, view)?;
+        self.plugin_task(progress, job);
+        if self.pending_plugin.is_some() {
+            self.plugin_window = Some(window);
+        }
+        Ok(())
     }
 
     fn plugin_task(
@@ -1563,9 +1737,35 @@ impl App {
         status: &str,
         job: impl FnOnce(plugins::Manager) -> Result<plugins::Outcome> + Send + 'static,
     ) {
+        if let Some(task) = self.spawn_plugin_task(job) {
+            self.pending_plugin = Some(PluginJob {
+                task,
+                editor_owner: None,
+            });
+            self.plugin_status = status.to_owned();
+            self.sync_settings();
+        }
+    }
+
+    fn open_plugin_settings(&mut self, id: String) {
+        if let Some(window) = &self.settings_window
+            && let Some(task) = self.spawn_plugin_task(move |m| m.open_editor(&id))
+        {
+            self.pending_plugin = Some(PluginJob {
+                task,
+                editor_owner: Some(window.hwnd()),
+            });
+            window.begin_editor_load();
+        }
+    }
+
+    fn spawn_plugin_task(
+        &self,
+        job: impl FnOnce(plugins::Manager) -> Result<plugins::Outcome> + Send + 'static,
+    ) -> Option<Pending<plugins::Outcome>> {
         if self.pending_plugin.is_some() {
             self.notify("已有插件任务正在运行");
-            return;
+            return None;
         }
         let (sender, receiver) = channel();
         let host = self.hwnd.0 as usize;
@@ -1587,12 +1787,11 @@ impl App {
                     }
                 }
             }) {
-            Ok(worker) => {
-                self.pending_plugin = Some(Pending { receiver, worker });
-                self.plugin_status = status.to_owned();
-                self.sync_settings();
+            Ok(worker) => Some(Pending { receiver, worker }),
+            Err(e) => {
+                report_error(Some(self.hwnd), "无法启动插件任务", &e.into());
+                None
             }
-            Err(e) => self.notify(&e.to_string()),
         }
     }
 
@@ -1600,11 +1799,31 @@ impl App {
         let Some(pending) = self.pending_plugin.as_ref() else {
             return;
         };
-        let Ok(outcome) = pending.receiver.try_recv() else {
+        let Ok(outcome) = pending.task.receiver.try_recv() else {
             return;
         };
+        let editor_owner = pending.editor_owner;
         self.pending_plugin = None;
+        let window = self.plugin_window.take();
+        let selection = self.selection_progress.take().is_some();
         self.plugin_status.clear();
+        if let Some(hwnd) = editor_owner {
+            // Do not reopen settings or switch back if the user left the page.
+            let Some(window) = &self.settings_window else {
+                return;
+            };
+            if window.hwnd() != hwnd || !window.showing_extensions() {
+                self.sync_settings();
+                return;
+            }
+            if let Ok(plugins::Outcome::Editor(editor)) = outcome {
+                if let Err(e) = window.edit_plugin(editor) {
+                    self.sync_settings();
+                    report_error(Some(hwnd), "打开插件设置失败", &e);
+                }
+                return;
+            }
+        }
         let owner = self
             .overlay
             .as_ref()
@@ -1613,19 +1832,99 @@ impl App {
             .unwrap_or(self.hwnd);
         match outcome {
             Ok(plugins::Outcome::Updated(manager, msg)) => {
+                let options = self.options.borrow();
+                if self.plugins.can_translate(&options) != manager.can_translate(&options) {
+                    if self.hotkey_registered[2] {
+                        unsafe {
+                            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_SELECTION);
+                        }
+                    }
+                    let key = active_keys(&options, &manager).ok().and_then(|k| k[2]);
+                    self.hotkey_registered[2] =
+                        register_startup_hotkeys(self.hwnd, [None, None, key])[2];
+                }
                 self.plugins = manager;
                 self.plugin_status = msg;
                 if let Some(overlay) = &self.overlay {
                     self.configure_overlay(overlay)
                 }
             }
-            Ok(plugins::Outcome::Text(name, text)) => {
-                if text.trim().is_empty() {
-                    self.notify("插件未识别到内容")
-                } else if let Err(e) =
-                    ocr::show_result(self.instance, self.hwnd, &text, false, &name)
+            Ok(plugins::Outcome::Editor(editor)) => {
+                drop(window);
+                self.show_settings(settings::Page::Extensions);
+                if let Some(window) = &self.settings_window
+                    && let Err(e) = window.edit_plugin(editor)
                 {
+                    report_error(Some(window.hwnd()), "打开插件设置失败", &e);
+                }
+            }
+            Ok(plugins::Outcome::Checked(action, options)) => {
+                if let Some(window) = &self.settings_window
+                    && let Err(e) = window.plugin_checked(action, options)
+                {
+                    report_error(Some(window.hwnd()), "插件设置操作失败", &e);
+                }
+            }
+            Ok(plugins::Outcome::Layout(id, result)) => {
+                if let Some(overlay) = &self.overlay {
+                    overlay.text_pick_ready(id, result);
+                }
+            }
+            Ok(plugins::Outcome::Selection(text)) => {
+                if let Some(text) = text
+                    && let Err(e) = ocr::preview(
+                        self.instance,
+                        self.hwnd,
+                        &text,
+                        "划词翻译 · 译文",
+                        self.options.borrow().appearance.light(),
+                    )
+                {
+                    self.notify(&user_message(&e));
+                }
+            }
+            Err(e) if selection => {
+                let message = user_message(&e);
+                if ocr::preview(
+                    self.instance,
+                    self.hwnd,
+                    &message,
+                    "划词翻译 · 未完成",
+                    self.options.borrow().appearance.light(),
+                )
+                .is_err()
+                {
+                    self.notify(&message);
+                }
+            }
+            Ok(plugins::Outcome::Text(name, text)) => {
+                let ready = !text.trim().is_empty();
+                let message = if ready {
+                    &text
+                } else {
+                    "未识别到内容。请框选清晰的文字或图案后重试。"
+                };
+                let result = match window {
+                    Some(w) => w.complete(message, ready),
+                    None => ocr::show_result(
+                        self.instance,
+                        self.hwnd,
+                        message,
+                        self.options.borrow().appearance.light(),
+                        &name,
+                    ),
+                };
+                if let Err(e) = result {
                     report_error(Some(owner), "无法显示插件结果", &e)
+                }
+            }
+            Err(e) if window.is_some() => {
+                log_error("图片插件运行失败", &e);
+                let message = format!("处理失败\r\n\r\n{}", user_message(&e));
+                if let Some(w) = window
+                    && let Err(err) = w.complete(&message, false)
+                {
+                    report_error(Some(owner), "无法显示插件错误", &err);
                 }
             }
             Err(e)
@@ -1636,6 +1935,9 @@ impl App {
             {
                 log_error("插件操作失败", &e);
                 self.plugin_status = user_message(&e);
+                if let Some(window) = &self.settings_window {
+                    window.plugin_error(&self.plugin_status);
+                }
             }
             Err(e) => report_error(Some(owner), "插件操作失败", &e),
         }
@@ -1715,9 +2017,36 @@ impl App {
                 self.plugin_task(status, move |m| m.execute(cmd));
                 return;
             }
+            Request::PluginSettings(id) => {
+                self.open_plugin_settings(id);
+                return;
+            }
+            Request::CheckPlugin(action) => {
+                if let Some((id, values, field)) = window.plugin_values(action) {
+                    let status = match action {
+                        plugins::configuration::Action::Test => "正在测试连接…",
+                        _ => "正在获取选项…",
+                    };
+                    self.plugin_task(status, move |m| {
+                        m.check_settings(&id, action, values, field)
+                    });
+                }
+                return;
+            }
             Request::PluginImage(id) => {
+                if id != "st.textpick"
+                    && self.plugins.configurable(&id)
+                    && !matches!(plugins::configuration::load(&id), Ok(Some(_)))
+                {
+                    self.open_plugin_settings(id);
+                    return;
+                }
                 match output::open_image(hwnd) {
-                    Ok(Some(frame)) => self.run_plugin(id, frame),
+                    Ok(Some(frame)) => {
+                        if let Err(e) = self.run_plugin(id, frame) {
+                            report_error(Some(hwnd), "无法运行插件", &e);
+                        }
+                    }
                     Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
                     Ok(None) => {}
                 }
@@ -1806,12 +2135,12 @@ impl App {
     }
 
     fn apply_settings(&mut self, new: settings::Settings) -> Result<()> {
-        let new_keys = new.hotkeys()?;
+        let new_keys = active_keys(&new, &self.plugins)?;
         let old = self.options.borrow().clone();
         if old == new {
             return Ok(());
         }
-        let old_keys = old.hotkeys()?;
+        let old_keys = active_keys(&old, &self.plugins)?;
         let old_clipboard = old.clipboard_history;
         let rebind_clipboard = new.clipboard_history != old_clipboard;
         let limits_changed = old.history_days != new.history_days
@@ -1837,8 +2166,8 @@ impl App {
             }
         }
         let old_registered = self.hotkey_registered;
-        let ids = [HOTKEY_SNIP, HOTKEY_PIN];
-        let changed: [bool; 2] = std::array::from_fn(|i| new_keys[i] != old_keys[i]);
+        let ids = GLOBAL_KEYS;
+        let changed: [bool; 3] = std::array::from_fn(|i| new_keys[i] != old_keys[i]);
         for (i, id) in ids.into_iter().enumerate() {
             if changed[i] && old_registered[i] {
                 unsafe {
@@ -2014,6 +2343,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.selection_progress = None;
         self.backup_pins();
         self.overlay = None;
         #[cfg(feature = "legacy-tools")]
@@ -2030,7 +2360,7 @@ impl Drop for App {
             let _ = pending.worker.join();
         }
         if let Some(pending) = self.pending_ocr.take() {
-            let _ = pending.worker.join();
+            let _ = pending.task.worker.join();
         }
         #[cfg(feature = "legacy-tools")]
         if let Some(pending) = self.pending_scroll.take() {
@@ -2045,10 +2375,7 @@ impl Drop for App {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
             #[cfg(feature = "legacy-tools")]
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TRANSLATE);
-            for (id, registered) in [HOTKEY_SNIP, HOTKEY_PIN]
-                .into_iter()
-                .zip(self.hotkey_registered)
-            {
+            for (id, registered) in GLOBAL_KEYS.into_iter().zip(self.hotkey_registered) {
                 if registered {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
@@ -2110,7 +2437,6 @@ unsafe extern "system" fn host_proc(
             pin::WM_PIN_OCR => HostEvent::PinOcr(lparam.0),
             WM_OCR_READY => HostEvent::OcrReady,
             WM_PLUGIN_READY => HostEvent::PluginReady,
-            #[cfg(feature = "legacy-tools")]
             ocr::WM_TRANSLATE_OCR => HostEvent::TranslateOcr(lparam.0),
             #[cfg(feature = "legacy-tools")]
             translation::WM_COMMAND_TRANSLATION => HostEvent::TranslationCommand {
@@ -2154,6 +2480,7 @@ unsafe extern "system" fn host_proc(
                 HostEvent::StartCapture
             }
             WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PastePin,
+            WM_HOTKEY if wparam.0 == HOTKEY_SELECTION as usize => HostEvent::TranslateSelection,
             WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,
             #[cfg(feature = "legacy-tools")]
             WM_HOTKEY if wparam.0 == HOTKEY_TRANSLATE as usize => HostEvent::TranslateClipboard,
@@ -2257,12 +2584,23 @@ fn report_error(owner: Option<HWND>, title: &str, error: &Error) {
     }
 }
 
-fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 2]) -> [bool; 2] {
-    if !channel::hotkeys_enabled() {
-        return [false; 2];
+fn active_keys(
+    options: &settings::Settings,
+    plugins: &plugins::Manager,
+) -> Result<[Option<settings::Hotkey>; 3]> {
+    let mut keys = options.hotkeys()?;
+    if !plugins.can_translate(options) {
+        keys[2] = None;
     }
-    let ids = [HOTKEY_SNIP, HOTKEY_PIN];
-    let names = ["截图", "贴图"];
+    Ok(keys)
+}
+
+fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 3]) -> [bool; 3] {
+    if !channel::hotkeys_enabled() {
+        return [false; 3];
+    }
+    let ids = GLOBAL_KEYS;
+    let names = ["截图", "贴图", "划词翻译"];
     std::array::from_fn(|index| {
         let Some(key) = keys[index] else {
             return false;
@@ -2272,7 +2610,7 @@ fn register_startup_hotkeys(hwnd: HWND, keys: [Option<settings::Hotkey>; 2]) -> 
             Err(error) => {
                 report_error(
                     Some(hwnd),
-                    &format!("{}快捷键无法注册，可通过托盘操作", names[index]),
+                    &format!("{}快捷键无法注册，请在设置中更换", names[index]),
                     &error,
                 );
                 false

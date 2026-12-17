@@ -32,6 +32,7 @@ pub enum Action {
     Style(Choice),
     Recognize,
     Plugin(usize),
+    TextPick,
     Translate,
     LongCapture,
     Record,
@@ -77,6 +78,7 @@ impl Action {
             Self::Clear => "清空标注",
             Self::Style(choice) => choice.label(),
             Self::Plugin(_) => "图片插件",
+            Self::TextPick => "截图取词（F6）",
             Self::Recognize => "文字识别（F7）",
             Self::Translate => "识别并打开翻译",
             Self::LongCapture => "滚动长截图（F8）",
@@ -187,10 +189,29 @@ impl Actions {
         self.plugins.get(index).map(|p| p.id.as_str())
     }
 
+    pub fn translate_available(&self) -> bool {
+        self.plugins.iter().any(|p| p.id == "st.translate")
+    }
+
+    pub fn text_pick(&self) -> bool {
+        self.plugins.iter().any(|p| p.id == "st.textpick")
+    }
+
+    fn icon(&self, action: Action) -> Action {
+        match action {
+            Action::Plugin(i) if self.plugin_id(i) == Some("st.textpick") => Action::TextPick,
+            Action::Plugin(i) if self.plugin_id(i) == Some("st.translate") => Action::Translate,
+            _ => action,
+        }
+    }
+
     fn label(&self, a: Action) -> &str {
         if let Action::Plugin(index) = a
             && let Some(plugin) = self.plugins.get(index)
         {
+            if plugin.id == "st.textpick" {
+                return Action::TextPick.label();
+            }
             return &plugin.name;
         }
         a.label()
@@ -217,12 +238,20 @@ impl Actions {
 }
 
 pub(crate) fn popup_menu(hwnd: HWND, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<usize> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt)? };
+    popup_menu_at(hwnd, pt, fill)
+}
+
+pub(crate) fn popup_menu_at(
+    hwnd: HWND,
+    pt: POINT,
+    fill: impl FnOnce(HMENU) -> Result<()>,
+) -> Result<usize> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let result = (|| {
             fill(menu)?;
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt)?;
             Ok(TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -467,7 +496,7 @@ pub fn draw(
         icon.draw(if active {
             Action::Draw(buttons.tool.unwrap())
         } else {
-            action
+            layout.actions.icon(action)
         });
     }
 
@@ -704,6 +733,14 @@ impl Icon<'_> {
                 ]);
             }
             Action::Redo | Action::Clear | Action::Style(_) => {}
+            Action::TextPick => {
+                self.path(&[(-8., -6.), (1., -6.)]);
+                self.path(&[(-8., 0.), (1., 0.)]);
+                self.path(&[(-8., 6.), (-2., 6.)]);
+                self.path(&[(4., -8.), (9., -8.)]);
+                self.path(&[(6.5, -8.), (6.5, 8.)]);
+                self.path(&[(4., 8.), (9., 8.)]);
+            }
             Action::Plugin(_) => {
                 for (x, y) in [(-8., -8.), (2., -8.), (-8., 2.)] {
                     self.path(&[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.), (x, y)]);
@@ -846,7 +883,7 @@ mod tests {
                 pinned: false,
             },
             crate::plugins::Shortcut {
-                id: "st.b".into(),
+                id: "st.translate".into(),
                 name: "插件 B".into(),
                 pinned: true,
             },
@@ -855,7 +892,8 @@ mod tests {
         assert!(actions.visible().contains(&Action::Plugin(1)));
         assert!(actions.more.contains(&Action::Plugin(0)));
         assert_eq!(actions.label(Action::Plugin(0)), "插件 A");
-        assert_eq!(actions.plugin_id(1), Some("st.b"));
+        assert_eq!(actions.plugin_id(1), Some("st.translate"));
+        assert_eq!(actions.icon(Action::Plugin(1)), Action::Translate);
         assert!(
             !Actions::with_plugins(Default::default(), Some(true), tools)
                 .available(Action::Plugin(1))

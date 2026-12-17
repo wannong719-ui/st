@@ -5,6 +5,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'out'),
     [string]$KeyFile = (Join-Path $env:LOCALAPPDATA 'ST-Publisher\plugin-rsa.dpapi'),
     [string]$Executable,
+    [switch]$Configurable,
     [string]$Id = 'st.qrcode',
     [string]$Name = '二维码识别',
     [string]$Description = '在本机读取截图中的二维码',
@@ -54,7 +55,7 @@ try {
     $exe = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Executable).Path)
     $manifest = [ordered]@{
         id=$Id; name=$Name; description=$Description; version=$Version
-        api_version=1; min_st_version='0.1.0'; platform='windows-x86_64'
+        api_version=$(if ($Configurable) { 2 } else { 1 }); min_st_version='0.1.0'; platform='windows-x86_64'
         action='image-to-text'; executable_sha256=(Get-PluginHash $exe)
     }
     [byte[]]$json = ConvertTo-PluginJson $manifest

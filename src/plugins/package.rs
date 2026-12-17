@@ -59,7 +59,7 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
     }
     if !cfg!(target_arch = "x86_64")
         || manifest.platform != "windows-x86_64"
-        || manifest.api_version != 1
+        || !matches!(manifest.api_version, 1 | 2)
         || manifest.action != "image-to-text"
         || manifest.min_st_version > semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
     {

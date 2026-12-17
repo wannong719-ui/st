@@ -26,6 +26,15 @@ const SELECT: &[Hint] = &[
     SAVE,
     CANCEL,
 ];
+const SELECT_TEXT: &[Hint] = &[
+    SELECT[0],
+    SELECT[1],
+    SELECT[2],
+    (&[("F6", 25)], "拖选并复制截图文字"),
+    COPY,
+    SAVE,
+    CANCEL,
+];
 const ADJUST: &[Hint] = &[
     (
         &[("←", 20), ("↑", 20), ("↓", 20), ("→", 20)],
@@ -88,6 +97,7 @@ pub(super) fn placement(
     regions: &RegionSnapshot,
     selection: &Selection,
     pointer: Option<POINT>,
+    text_pick: bool,
 ) -> Option<Hints> {
     let (anchor, mut keys) = match selection.mode {
         SelectionMode::Hover => {
@@ -98,10 +108,11 @@ pub(super) fn placement(
                 right: p.x + 1,
                 bottom: p.y + 1,
             };
+            let list = if text_pick { SELECT_TEXT } else { SELECT };
             let keys = if selection.level().is_some() {
-                SELECT
+                list
             } else {
-                &SELECT[1..]
+                &list[1..]
             };
             (anchor, keys)
         }
@@ -308,14 +319,16 @@ mod tests {
             ],
         );
         let selection = Selection::default();
-        let secondary = placement(&regions, &selection, Some(POINT { x: 400, y: 80 })).unwrap();
+        let secondary =
+            placement(&regions, &selection, Some(POINT { x: 400, y: 80 }), false).unwrap();
         assert_eq!(
             (secondary.dpi, secondary.rect.left, secondary.rect.bottom),
             (144, 20, 585)
         );
         assert!(secondary.rect.right <= 776);
         assert!(secondary.keys.contains(&COPY) && secondary.keys.contains(&CANCEL));
-        let primary = placement(&regions, &selection, Some(POINT { x: 1350, y: 80 })).unwrap();
+        let primary =
+            placement(&regions, &selection, Some(POINT { x: 1350, y: 80 }), false).unwrap();
         assert_eq!(
             (primary.dpi, primary.rect.left, primary.rect.bottom),
             (96, 813, 1070)
@@ -327,7 +340,7 @@ mod tests {
             right: 320,
             bottom: 200,
         });
-        let compact = placement(&small, &selection, None).unwrap();
+        let compact = placement(&small, &selection, None, false).unwrap();
         assert_eq!(compact.keys, &[COPY, CANCEL]);
     }
 
@@ -342,10 +355,10 @@ mod tests {
         let regions = RegionSnapshot::empty(screen);
         let mut selection = Selection::default();
         selection.update_hover(&regions, POINT { x: 500, y: 400 });
-        let hints = placement(&regions, &selection, None).unwrap();
+        let hints = placement(&regions, &selection, None, false).unwrap();
         assert!(hints.obscures(Some(hints.rect), None));
         assert!(hints.obscures(None, Some(hints.rect)));
         selection.lock();
-        assert!(placement(&regions, &selection, None).is_none());
+        assert!(placement(&regions, &selection, None, false).is_none());
     }
 }

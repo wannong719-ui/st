@@ -1,6 +1,6 @@
 # ST 插件与发布
 
-ST 主程序和图片插件各自发布。主程序仓库维护插件接口、签名打包脚本和集成测试。[st-plugins](https://github.com/wannong719-ui/st-plugins) 保存插件源码、开发配置和签名目录，Releases 存放安装包。开发二维码插件和运行下面的脚本时，请将两个仓库放在同一父目录。单独构建 ST 无需克隆插件仓库。
+ST 主程序和图片插件各自发布。主程序仓库维护插件接口、签名打包脚本和集成测试。[st-plugins](https://github.com/wannong719-ui/st-plugins) 保存插件源码、开发配置和签名目录，Releases 存放安装包。开发插件和运行下面的脚本时，请将两个仓库放在同一父目录。单独构建 ST 无需克隆插件仓库。
 
 ## 本地调试
 
@@ -10,7 +10,7 @@ ST 主程序和图片插件各自发布。主程序仓库维护插件接口、�
 ..\st-plugins\Dev.ps1
 ```
 
-脚本编译二维码插件并启动 `dist\dev\st-dev.exe`。打开的「扩展管理」页面会显示「本地开发」。点击「选图运行」或按 Ctrl+Shift+F1 截图后点击二维码图标。需要让出全局快捷键时，启动脚本可加 `-NoHotkeys`。修改插件源码后，在另一个终端运行 `..\st-plugins\Dev.ps1 -BuildOnly`，再次调用即可。只有修改了 `dev.toml` 才需要点「重载配置」。执行 `..\st-plugins\Dev.ps1 -Test` 可用生成的二维码验证整个调用流程，已有 ST 实例也能测试。
+脚本编译二维码、截图取词、PaddleOCR 和 AI 翻译插件并启动 `dist\dev\st-dev.exe`。打开的「扩展管理」页面会显示「本地开发」。选择「⋯ → 从图片运行…」或按 Ctrl+Shift+F1 截图后点击对应的插件图标。在截图中按 F6 使用截图取词，默认 Ctrl+C 复制后退出。首次编译 PaddleOCR 插件需要联网获取 PP-OCRv5 Mobile 模型和 ONNX Runtime，运行时可离线识别。在截图取词设置中开启「多次选词」后，可按住 Ctrl 多选，Ctrl+C 复制后继续取词，Ctrl+Shift+C 追加，Enter 复制并退出。AI 翻译需要先[配置 OpenAI 兼容服务](https://github.com/wannong719-ui/st-plugins#ai-翻译)，仅发送本机 OCR 识别或主动选中的文字。在输入框中选中文字后按 Ctrl+Alt+T 可翻译并替换选区。需要让出全局快捷键时，启动脚本可加 `-NoHotkeys`。修改插件源码后，在另一个终端运行 `..\st-plugins\Dev.ps1 -BuildOnly`，再次调用即可。只有修改了 `dev.toml` 才需要点「重载配置」。执行 `..\st-plugins\Dev.ps1 -Test` 可运行翻译接口模拟测试并用生成的二维码验证插件调用流程，已有 ST 实例也能测试。
 
 需要手动启动或接入 IDE 时，在插件编译完成后运行以下命令。
 
@@ -69,6 +69,12 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 - 每次调用已安装的 `image-to-text` 插件都会验证 EXE，启动一个独立进程，向标准输入写入一张 PNG 后关闭管道。插件仅向标准输出写入 UTF-8 JSON，例如 `{"text":"识别结果"}`，再以退出码 0 结束。空文本表示无结果。标准输出上限 64 KiB，执行超时 20 秒。插件不会在 ST 启动时执行。
 - 图片插件不处理录屏、长截图或常驻快捷键。这些功能需要独立的会话协议。
 
+## 可配置插件接口 v2
+
+在开发配置中增加 `configurable = true`，打包时加 `-Configurable`。ST 验证已安装插件后，通过 `--st-schema` 获取声明、绘制设置页。测试连接和获取选项使用当前输入，不自动保存。运行时通过标准输入传入配置和图片。详见[协议和字段说明](https://github.com/wannong719-ui/st-plugins#可配置插件接口-v2)。
+
+配置由 Windows DPAPI 保护，按用户、渠道、来源和插件 ID 分开保存。路径为 `%LOCALAPPDATA%\<渠道目录>\plugins\settings\<来源>\<插件 ID>.dpapi`。来源为本地调试的 `local` 或安装的 `installed`。卸载时保留配置，如需清除可手动删除对应文件。插件运行时可以读取自己的配置，请仅使用可信插件。
+
 ## 主程序发布
 
 [Windows release](../.github/workflows/release.yml) 根据标签确定正式版本。推送 `v主版本.次版本.修订号` 格式的标签时，工作流从标签去掉前缀 `v`，仅在构建环境中更新主程序的 `Cargo.toml` 和 `Cargo.lock`。例如 `v0.1.1` 对应客户端版本 `0.1.1`。仓库文件和二维码插件版本保持原样。
@@ -111,3 +117,12 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 脚本检查产品版本、SHA-256 和 `release.blob`，在指定目录生成 `st.exe.sig`。Actions 会自动执行同一套检查。
 
 客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仍支持手动下载。
+
+## 离线识别引擎
+
+ST 通过 `st.paddleocr` 调用独立的 PaddleOCR 插件。它使用现有 `image-to-text` 协议（API 1），不固定到截图工具栏。扩展管理中的设置按钮打开 ST 的「文字识别」页。引擎只接收 PNG，不接收翻译接口配置、密钥或其他插件的设置。
+
+- 无参数时，标准输出为 `{"text":"Hello"}`，最多 64 KiB。用于 F7、从图片运行和图片翻译。ST 通过 `--st-text` 把识别出的文字送入 AI 翻译插件，保留截图的原文显示偏好。
+- `--st-layout` 返回原图坐标，供 F6 选词。PaddleOCR 和截图取词的 Windows OCR 路径均支持此接口，返回不超过 2 MiB 的 UTF-8 JSON，例如 `{"lines":[[[10,20,80,42,false,"Hello"]]]}`。词条依次包含左、上、右、下边界（右下不含）、前置空格标志和文字。
+
+PaddleOCR 未安装或已停用时，调用方沿用各自的 Windows OCR 路径。失败回退只作用于识别阶段，翻译请求失败不会触发第二次翻译。截图取词、翻译和 PaddleOCR 可分别安装。
