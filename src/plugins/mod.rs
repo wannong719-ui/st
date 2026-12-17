@@ -469,7 +469,7 @@ impl Manager {
                 let fetch = |name: &str, limit| {
                     get(
                         "raw.githubusercontent.com",
-                        &format!("/wannong719-ui/st-plugins/main/{name}"),
+                        &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{name}"),
                         limit,
                     )
                 };
