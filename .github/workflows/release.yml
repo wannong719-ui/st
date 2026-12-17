@@ -1,10 +1,7 @@
 name: Windows release
 on:
-  # Use the base repository's workflow for merged PRs, including forks.
-  # Never check out the PR head or run code from an unmerged PR here.
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -17,36 +14,44 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  plan:
     if: >-
-      (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.merged == true &&
-       github.event.pull_request.merged_by.login == github.repository_owner &&
-       github.event.pull_request.merge_commit_sha != '') ||
+      (github.event_name == 'push' && !github.event.deleted && !github.event.created &&
+       !github.event.forced && github.actor == github.repository_owner) ||
       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
        (!inputs.release_tag || (github.ref == 'refs/heads/main' && github.actor == github.repository_owner)))
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      package: ${{ steps.release.outputs.package }}
       release_tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Select Beta, merged release or manual rebuild
         id: release
         shell: pwsh
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           . ./.github/scripts/Release.ps1
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
-            $tag = Get-ReleaseTag $env:PR_TITLE
+          $tag = ''
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $pr = Get-MergedRelease $env:GITHUB_REPOSITORY $env:GITHUB_SHA
+            if (!$pr) {
+              "未找到与本次提交匹配的已合并 PR，跳过打包。" >> $env:GITHUB_STEP_SUMMARY
+              return
+            }
+            "已核对合并到 main 的 PR #$($pr.number)" >> $env:GITHUB_STEP_SUMMARY
+            $tag = $pr.Tag
             if ($tag) { Test-ReleaseAvailable $tag }
           } elseif ($env:REQUESTED_TAG) {
             $tag = $env:REQUESTED_TAG
@@ -59,14 +64,31 @@ jobs:
           }
           $commit = git rev-parse HEAD
           "commit=$commit" >> $env:GITHUB_OUTPUT
+          "package=true" >> $env:GITHUB_OUTPUT
+          $channel = if (!$tag) { 'Beta' } elseif ($env:REQUESTED_TAG) { "补打草稿 $tag" } else { "正式发布 $tag" }
+          "构建渠道为 $channel，提交为 $commit" >> $env:GITHUB_STEP_SUMMARY
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.package == 'true'
+    runs-on: windows-latest
+    outputs:
+      release_tag: ${{ needs.plan.outputs.release_tag }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: source
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
       - name: Install Rust
         shell: pwsh
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Set ST version from release tag
-        if: steps.release.outputs.tag != ''
+        if: needs.plan.outputs.release_tag != ''
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:RELEASE_TAG.Substring(1)
@@ -85,7 +107,7 @@ jobs:
       - name: Check Windows builds
         shell: pwsh
         env:
-          ST_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          ST_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo +stable fmt --all -- --check
@@ -118,8 +140,8 @@ jobs:
     needs: build
     if: >-
       needs.build.outputs.release_tag != '' &&
-      (github.event_name == 'pull_request_target' ||
-       (github.ref == 'refs/heads/main' && github.actor == github.repository_owner && inputs.release_tag != ''))
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      (github.event_name == 'push' || inputs.release_tag != '')
     runs-on: windows-latest
     steps:
       # Use the workflow revision's signer, never scripts from a rebuilt tag.
@@ -187,8 +209,9 @@ jobs:
           foreach ($file in $files) {
             if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Empty asset: $file" }
           }
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
             # Recheck inside the publication queue. POST never moves an existing ref.
+            if ($env:RELEASE_COMMIT -cne $env:GITHUB_SHA) { throw 'Build does not match the main push.' }
             Test-ReleaseAvailable $tag
             gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:RELEASE_COMMIT" --silent
           }
@@ -201,7 +224,7 @@ jobs:
               throw "Release asset mismatch: $file"
             }
           }
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
             $commit = gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha
             if ($commit -cne $env:RELEASE_COMMIT) { throw 'The tag changed before publication.' }
             gh release edit $tag --repo $repo --draft=false
