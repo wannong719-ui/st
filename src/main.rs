@@ -358,6 +358,8 @@ struct App {
     pending: Option<Pending<CaptureScene>>,
     pending_ocr: Option<OcrJob>,
     plugins: plugins::Manager,
+    pending_catalog: Option<Pending<plugins::Catalog>>,
+    catalog_status: String,
     pending_plugin: Option<PluginJob>,
     plugin_window: Option<ocr::PluginWindow>,
     selection_progress: Option<selection::Progress>,
@@ -561,6 +563,8 @@ impl App {
                 pending: None,
                 pending_ocr: None,
                 plugins,
+                pending_catalog: None,
+                catalog_status: String::new(),
                 pending_plugin: None,
                 plugin_window: None,
                 selection_progress: None,
@@ -650,7 +654,10 @@ impl App {
                             }
                         }
                         HostEvent::OcrReady => self.ocr_ready(),
-                        HostEvent::PluginReady => self.plugin_ready(),
+                        HostEvent::PluginReady => {
+                            self.catalog_ready();
+                            self.plugin_ready();
+                        }
                         HostEvent::ClipboardChanged => self.clipboard_changed(),
                         HostEvent::ShowClipboard => self.show_clipboard(),
                         HostEvent::History { window, action, id } => {
@@ -1767,15 +1774,27 @@ impl App {
             self.notify("已有插件任务正在运行");
             return None;
         }
+        let manager = self.plugins.clone();
+        match self.plugin_worker(move || job(manager)) {
+            Ok(task) => Some(task),
+            Err(e) => {
+                report_error(Some(self.hwnd), "无法启动插件任务", &e.into());
+                None
+            }
+        }
+    }
+
+    fn plugin_worker<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> std::io::Result<Pending<T>> {
         let (sender, receiver) = channel();
         let host = self.hwnd.0 as usize;
-        let manager = self.plugins.clone();
-        match std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("st-plugin".into())
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(manager)))
-                        .unwrap_or_else(|_| Err(Error::new(E_FAIL, "插件任务意外中止")));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .unwrap_or_else(|_| Err(Error::new(E_FAIL, "插件任务意外中止")));
                 if sender.send(result).is_ok() {
                     unsafe {
                         let _ = PostMessageW(
@@ -1786,13 +1805,43 @@ impl App {
                         );
                     }
                 }
-            }) {
-            Ok(worker) => Some(Pending { receiver, worker }),
-            Err(e) => {
-                report_error(Some(self.hwnd), "无法启动插件任务", &e.into());
-                None
-            }
+            })?;
+        Ok(Pending { receiver, worker })
+    }
+
+    fn refresh_catalog(&mut self) {
+        if self.pending_catalog.is_some() {
+            return;
         }
+        if self.pending_plugin.is_none() {
+            self.plugin_status.clear();
+        }
+        self.catalog_status = match self.plugin_worker(plugins::refresh_catalog) {
+            Ok(task) => {
+                self.pending_catalog = Some(task);
+                "正在更新插件目录…".into()
+            }
+            Err(_) => "无法启动目录刷新，请稍后重新进入扩展管理".into(),
+        };
+        self.sync_settings();
+    }
+
+    fn catalog_ready(&mut self) {
+        let Some(task) = &self.pending_catalog else {
+            return;
+        };
+        let Ok(result) = task.receiver.try_recv() else {
+            return;
+        };
+        self.pending_catalog = None;
+        self.catalog_status = match result {
+            Ok(catalog) => self.plugins.set_catalog(catalog),
+            Err(err) => {
+                log_error("更新插件目录失败", &err);
+                "目录更新失败，已保留原列表。请稍后重新进入扩展管理。".into()
+            }
+        };
+        self.sync_settings();
     }
 
     fn plugin_ready(&mut self) {
@@ -1843,7 +1892,7 @@ impl App {
                     self.hotkey_registered[2] =
                         register_startup_hotkeys(self.hwnd, [None, None, key])[2];
                 }
-                self.plugins = manager;
+                self.plugins.update_installed(manager);
                 self.plugin_status = msg;
                 if let Some(overlay) = &self.overlay {
                     self.configure_overlay(overlay)
@@ -1953,7 +2002,11 @@ impl App {
             &self.options.borrow(),
             self.history.as_ref().map(history::History::usage),
             self.plugins.rows(&self.options.borrow()),
-            &self.plugin_status,
+            if self.plugin_status.is_empty() {
+                &self.catalog_status
+            } else {
+                &self.plugin_status
+            },
         ) {
             report_error(Some(window.hwnd()), "刷新设置失败", &e);
         }
@@ -1985,16 +2038,15 @@ impl App {
                 self.settings_window = None;
                 return;
             }
+            Request::RefreshCatalog => {
+                self.refresh_catalog();
+                return;
+            }
             Request::Plugin(cmd) => {
-                let prompt = match &cmd {
-                    plugins::Command::Download(id) => self.plugins.download_prompt(id),
-                    plugins::Command::Import(path) => Some(format!(
-                        "导入「{}」？\n\n只接受 ST 签名的 Windows x64 插件。调用时，插件会收到选区或所选图片，并以当前用户权限运行，未使用沙箱。",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )),
-                    _ => None,
-                };
-                if let Some(prompt) = prompt {
+                if let plugins::Command::Download(id) = &cmd {
+                    let Some(prompt) = self.plugins.download_prompt(id) else {
+                        return;
+                    };
                     let text: Vec<_> = prompt.encode_utf16().chain(Some(0)).collect();
                     if unsafe {
                         MessageBoxW(
@@ -2009,8 +2061,7 @@ impl App {
                     }
                 }
                 let status = match &cmd {
-                    plugins::Command::Refresh if plugins::development() => "正在重载本地插件配置…",
-                    plugins::Command::Refresh => "正在从 GitHub 获取插件目录…",
+                    plugins::Command::ReloadLocal => "正在重载本地插件配置…",
                     plugins::Command::Download(_) => "正在下载并校验插件…",
                     _ => "正在处理插件…",
                 };

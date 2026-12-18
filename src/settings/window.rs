@@ -69,8 +69,7 @@ const TAB: usize = 20;
 const TOGGLE: usize = 30;
 const PIN: usize = 40;
 const RESET: usize = 50;
-const IMPORT: usize = 51;
-const REFRESH: usize = 52;
+const RELOAD_LOCAL: usize = 52;
 const PREVIOUS: usize = 53;
 const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
@@ -108,6 +107,7 @@ const PAGES: [Page; 6] = [
 pub enum Request {
     Close,
     ClearHistory,
+    RefreshCatalog,
     Plugin(crate::plugins::Command),
     PluginImage(String),
     PluginSettings(String),
@@ -147,7 +147,8 @@ impl Request {
                     tool.enabled = !tool.enabled;
                 }
             }
-            Self::Plugin(_)
+            Self::RefreshCatalog
+            | Self::Plugin(_)
             | Self::PluginImage(_)
             | Self::PluginSettings(_)
             | Self::CheckPlugin(_) => unreachable!(),
@@ -313,6 +314,7 @@ struct State {
     hovered: Cell<Option<usize>>,
     tips: RefCell<Tips>,
     elevated: bool,
+    plugins_available: bool,
     startup: Cell<Option<startup::Status>>,
     usage: Cell<Option<(usize, u64)>>,
     recording: Cell<Option<usize>>,
@@ -419,6 +421,7 @@ impl Window {
                 hovered: Cell::default(),
                 tips: RefCell::new(Tips::new(hwnd, instance)),
                 elevated,
+                plugins_available: crate::plugins::available(),
                 startup: Cell::default(),
                 usage: Cell::new(None),
                 recording: Cell::new(None),
@@ -467,10 +470,7 @@ impl Window {
                 .chain(TAB..TAB + TABS.len())
                 .chain([SEARCH])
                 .collect();
-            for item in entries(Default::default(), false)
-                .into_iter()
-                .filter(|e| e.installed)
-            {
+            for item in entries(Default::default(), false) {
                 if item.pinnable {
                     ids.push(PIN + item.id)
                 }
@@ -479,14 +479,15 @@ impl Window {
             ids.extend([
                 RESET,
                 DEFAULTS,
-                IMPORT,
-                REFRESH,
                 PREVIOUS,
                 NEXT,
                 REPOSITORY,
                 CHECK_APP,
                 DOWNLOAD_APP,
             ]);
+            if crate::plugins::development() {
+                ids.push(RELOAD_LOCAL);
+            }
             for i in 0..PER_PAGE {
                 let base = PLUGIN + 3 * i;
                 ids.extend([CONFIGURE + i, base + 1, base, base + 2]);
@@ -545,8 +546,7 @@ impl Window {
         self.0.focus_cues(None);
         self.0.recording.set(None);
         self.0.discard_editor()?;
-        self.0.page.set(page);
-        self.0.refresh()?;
+        self.0.navigate(page)?;
         unsafe {
             let hwnd = self.hwnd();
             if IsIconic(hwnd).as_bool() {
@@ -628,9 +628,7 @@ impl Window {
         self.0.settings.replace(s.clone());
         let mut items = entries(s.extensions, s.clipboard_history);
         extensions::add_plugins(&mut items, plugins);
-        if crate::plugins::development() {
-            items.sort_by_key(|item| item.plugin.is_none());
-        }
+        extensions::sort_entries(&mut items, crate::plugins::development());
         self.0.items.replace(items);
         self.0.plugin_status.replace(status.to_string());
         for (id, text) in [
@@ -679,6 +677,28 @@ impl Drop for Window {
 }
 
 impl State {
+    fn navigate(&self, page: Page) -> Result<()> {
+        let previous = self.page.replace(page);
+        self.refresh()?;
+        if page == Page::Extensions
+            && previous != page
+            && self.plugins_available
+            && !crate::plugins::development()
+        {
+            self.send(Request::RefreshCatalog)?;
+        }
+        Ok(())
+    }
+
+    fn installed_paddle(&self) -> Option<crate::extensions::Tool> {
+        self.items
+            .borrow()
+            .iter()
+            .filter_map(|entry| entry.plugin.as_ref())
+            .find(|p| p.id == crate::plugins::PADDLE && p.installed)
+            .map(|p| p.tool)
+    }
+
     fn resize(&self) -> Result<()> {
         unsafe {
             let mut r = RECT::default();
@@ -1109,21 +1129,19 @@ impl State {
         if let Some(&page) = PAGES.get(id.wrapping_sub(NAV)) {
             self.feedback.take();
             self.discard_editor()?;
-            self.page.set(page);
-            return self.refresh();
+            return self.navigate(page);
         }
         if self.editor.borrow().is_some() {
             return self.editor_command(id);
         }
         if (CONFIGURE..CONFIGURE + PER_PAGE).contains(&id) {
-            if !self.elevated
+            if self.plugins_available
                 && !self.plugin_busy.get()
                 && let Some(Some(row)) = self.plugin_rows.borrow().get(id - CONFIGURE)
                 && row.installed
             {
                 if row.id == crate::plugins::PADDLE {
-                    self.page.set(Page::Ocr);
-                    return self.refresh();
+                    return self.navigate(Page::Ocr);
                 }
                 if row.configurable {
                     return self.send(Request::PluginSettings(row.id.clone()));
@@ -1164,20 +1182,28 @@ impl State {
         let request = match id {
             CHECK_APP | DOWNLOAD_APP if !crate::channel::STABLE => return Ok(()),
             AUTO_START if crate::channel::DEV => return Ok(()),
-            IMPORT | RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
+            RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
+                return Ok(());
+            }
+            OCR_PADDLE | OCR_WINDOWS | OCR_FALLBACK
+                if !self.plugins_available
+                    || !self.installed_paddle().is_some_and(|tool| tool.enabled) =>
+            {
+                return Ok(());
+            }
+            OCR_FALLBACK if self.settings.borrow().ocr_engine != OcrEngine::PaddleOcr => {
                 return Ok(());
             }
             OCR_PADDLE => Request::Engine(OcrEngine::PaddleOcr),
             OCR_WINDOWS => Request::Engine(OcrEngine::Windows),
             OCR_FALLBACK => Request::Fallback,
             OCR_MANAGE => {
-                self.page.set(Page::Extensions);
                 self.filter.set(0);
                 self.plugin_page.set(0);
                 unsafe {
                     SetWindowTextW(self.control(SEARCH), w!(""))?;
                 }
-                return self.refresh();
+                return self.navigate(Page::Extensions);
             }
             2 => return self.close(),
             PREVIOUS | NEXT => {
@@ -1189,15 +1215,15 @@ impl State {
                 });
                 return self.refresh();
             }
-            IMPORT | REFRESH if self.elevated || self.plugin_busy.get() => return Ok(()),
-            AUTO_START if self.startup.get().is_none() => return Ok(()),
-            IMPORT => {
-                let Some(path) = crate::output::open_plugin(self.hwnd)? else {
-                    return Ok(());
-                };
-                Request::Plugin(Command::Import(path))
+            RELOAD_LOCAL
+                if !crate::plugins::development()
+                    || !self.plugins_available
+                    || self.plugin_busy.get() =>
+            {
+                return Ok(());
             }
-            REFRESH => Request::Plugin(Command::Refresh),
+            AUTO_START if self.startup.get().is_none() => return Ok(()),
+            RELOAD_LOCAL => Request::Plugin(Command::ReloadLocal),
             CHECK_APP => return self.check_update(None),
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
@@ -1231,7 +1257,7 @@ impl State {
                 return Ok(());
             }
             n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
-                if self.elevated || self.plugin_busy.get() {
+                if !self.plugins_available || self.plugin_busy.get() {
                     return Ok(());
                 }
                 let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
@@ -1511,9 +1537,9 @@ mod tests {
                 |id| GetWindowLongW(panel.0.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
             panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
             assert!(!visible(AUTO_START) && !visible(RESTART_ADMIN) && !visible(ALWAYS_ADMIN));
-            panel.0.page.set(Page::Extensions);
-            panel.0.refresh()?;
-            assert!(!visible(IMPORT) && visible(REFRESH) && visible(PLUGIN));
+            panel.0.navigate(Page::Extensions)?;
+            assert!(panel.next_request().is_none());
+            assert!(visible(RELOAD_LOCAL) && visible(PLUGIN));
             assert!(control_text(panel.0.control(PLUGIN)).ends_with("更多操作"));
             assert!(panel.0.tips.borrow().registered() >= 2);
             panel.0.key(&MSG {
@@ -1622,7 +1648,7 @@ mod tests {
                 assert_eq!(panel.0.editor_load.get(), EditorLoad::Slow);
                 preview("editor-slow.png");
                 assert!(
-                    visible(CONFIGURE + i) && visible(PLUGIN) && visible(REFRESH),
+                    visible(CONFIGURE + i) && visible(PLUGIN) && visible(RELOAD_LOCAL),
                     "读取配置时不应隐藏扩展列表的操作按钮"
                 );
                 panel.0.command(CONFIGURE + i, 0)?;
@@ -1736,10 +1762,10 @@ mod tests {
                     "http://127.0.0.1:8080/v1"
                 );
             }
-            panel.0.command(REFRESH, 0)?;
+            panel.0.command(RELOAD_LOCAL, 0)?;
             assert_eq!(
                 panel.next_request(),
-                Some(Request::Plugin(crate::plugins::Command::Refresh))
+                Some(Request::Plugin(crate::plugins::Command::ReloadLocal))
             );
         }
         Ok(())
@@ -1934,6 +1960,10 @@ mod tests {
                 {
                     click(NAV + i);
                     assert_eq!(panel.0.page.get() as usize, i);
+                    if i == Page::Extensions as usize {
+                        assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
+                    }
+                    assert!(panel.next_request().is_none());
                     if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
                         let path =
                             std::path::PathBuf::from(dir).join(format!("{name}{suffix}.png"));
@@ -2133,13 +2163,12 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
             click(NAV + 3);
             assert!(visible(PIN) && visible(TOGGLE + 4));
-            panel.set_plugin_busy(true);
+            assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
+            assert!(GetDlgItem(Some(hwnd), RELOAD_LOCAL as i32).is_err());
+            click(NAV + 3);
             panel.0.refresh()?;
-            assert!(!visible(IMPORT) && !visible(REFRESH));
-            panel.0.command(REFRESH, 0)?;
+            panel.0.command(RELOAD_LOCAL, 0)?;
             assert!(panel.next_request().is_none());
-            panel.set_plugin_busy(false);
-            panel.0.refresh()?;
             click(TAB + 3);
             assert!(!visible(TOGGLE) && !visible(TOGGLE + 4));
             assert!(GetDlgItem(Some(hwnd), (TOGGLE + 6) as i32).is_err());
@@ -2156,11 +2185,7 @@ mod tests {
             settings.history_enabled = true;
             panel.sync(&settings, None)?;
             assert!(visible(TOGGLE) && !visible(PIN));
-            click(REFRESH);
-            assert_eq!(
-                panel.next_request(),
-                Some(Request::Plugin(crate::plugins::Command::Refresh))
-            );
+            assert!(panel.next_request().is_none());
             let row = crate::plugins::Row {
                 id: "st.qrcode".into(),
                 configurable: false,
@@ -2172,7 +2197,132 @@ mod tests {
                 rollback: false,
                 tool: Default::default(),
             };
+            // A catalog entry alone must never appear as an installed engine.
+            click(NAV + Page::Ocr as usize);
+            let mut paddle = crate::plugins::Row {
+                id: crate::plugins::PADDLE.into(),
+                name: "PaddleOCR".into(),
+                installed: false,
+                ..row.clone()
+            };
+            let mut ocr = settings.clone();
+            ocr.ocr_engine = OcrEngine::PaddleOcr;
+            let check_windows = || {
+                assert!(visible(OCR_WINDOWS) && visible(OCR_MANAGE));
+                assert_eq!(control_text(control(OCR_WINDOWS)), "Windows OCR，已选中");
+                assert!(!visible(OCR_FALLBACK));
+            };
+            panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
+            assert!(!visible(OCR_PADDLE));
+            check_windows();
+            panel.0.command(OCR_PADDLE, 0)?;
+            panel.0.command(OCR_FALLBACK, 0)?;
+            assert!(panel.next_request().is_none());
+            paddle.installed = true;
+            panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
+            assert!(visible(OCR_PADDLE) && visible(OCR_FALLBACK));
+            assert_eq!(control_text(control(OCR_PADDLE)), "PaddleOCR，已选中");
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    panel.0.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join("ocr-installed.png")
+                        .into_os_string(),
+                );
+            }
+            click(OCR_WINDOWS);
+            panel.next_request().unwrap().update(&mut ocr)?;
+            panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
+            assert!(visible(OCR_PADDLE));
+            check_windows();
+            click(OCR_PADDLE);
+            panel.next_request().unwrap().update(&mut ocr)?;
+            paddle.tool.enabled = false;
+            panel.sync_with_plugins(&ocr, None, vec![paddle], "")?;
+            assert!(!visible(OCR_PADDLE));
+            check_windows();
+            panel.sync(&ocr, None)?;
+            assert!(!visible(OCR_PADDLE));
+            check_windows();
+            assert_eq!(ocr.ocr_engine, OcrEngine::PaddleOcr);
+            click(OCR_MANAGE);
+            assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
             SetWindowTextW(control(SEARCH), w!(""))?;
+            // Seven real entries fit on one page. Add a catalog entry to check
+            // that paging and row actions still work without placeholders.
+            #[cfg(not(feature = "legacy-tools"))]
+            {
+                let mut plugins = vec![row.clone()];
+                for (id, name, description) in [
+                    (
+                        "st.paddleocr",
+                        "PaddleOCR",
+                        "离线识别中英文，为取词、图片翻译和 F7 提供文字",
+                    ),
+                    ("st.textpick", "截图取词", "在截图中选取文字"),
+                    ("st.translate", "AI 翻译", "翻译截图或选中的文字"),
+                ] {
+                    plugins.push(crate::plugins::Row {
+                        id: id.into(),
+                        name: name.into(),
+                        description: description.into(),
+                        version: semver::Version::new(0, 1, 0),
+                        configurable: id != crate::plugins::PADDLE,
+                        installed: id == crate::plugins::PADDLE,
+                        ..row.clone()
+                    });
+                }
+                panel.sync_with_plugins(&settings, None, plugins.clone(), "")?;
+                assert!(!visible(NEXT) && !visible(PREVIOUS));
+                click(PLUGIN + 5 * 3);
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::Plugin(crate::plugins::Command::Download(
+                        "st.textpick".into()
+                    )))
+                );
+                let mut extended = plugins.clone();
+                extended.push(crate::plugins::Row {
+                    id: "st.demo".into(),
+                    name: "示例插件".into(),
+                    installed: false,
+                    ..row.clone()
+                });
+                panel.sync_with_plugins(&settings, None, extended, "")?;
+                click(NEXT);
+                click(PLUGIN);
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::Plugin(crate::plugins::Command::Download(
+                        "st.demo".into()
+                    )))
+                );
+                plugins[2].installed = true;
+                plugins[3].installed = true;
+                panel.sync_with_plugins(
+                    &settings,
+                    None,
+                    plugins,
+                    "目录已刷新，共 4 个兼容插件，0 个可更新",
+                )?;
+                assert!(!visible(PREVIOUS) && !visible(NEXT));
+                click(TAB + 3);
+                assert!(visible(RESET) && !visible(PLUGIN));
+                click(RESET);
+                assert!(visible(TOGGLE) && visible(TOGGLE + 4));
+                assert_eq!(
+                    panel.0.plugin_rows.borrow()[3].as_ref().unwrap().id,
+                    "st.textpick"
+                );
+                if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                    export_preview(
+                        panel.0.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir)
+                            .join("extensions-sorted.png")
+                            .into_os_string(),
+                    );
+                }
+            }
             panel.sync_with_plugins(
                 &settings,
                 None,
@@ -2262,7 +2412,8 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::Close));
             drop(panel);
             assert!(!IsWindow(Some(hwnd)).as_bool());
-            let reopened = Window::new_with_role(instance, HWND::default(), true)?;
+            let mut reopened = Window::new_with_role(instance, HWND::default(), true)?;
+            reopened.0.plugins_available = true;
             settings.run_as_admin = true;
             reopened.sync(&settings, None)?;
             assert_eq!(
@@ -2290,8 +2441,10 @@ mod tests {
                 reopened.next_request(),
                 (!crate::channel::DEV).then_some(Request::AutoStart(false))
             );
-            reopened.0.page.set(Page::Extensions);
-            reopened.0.refresh()?;
+            reopened.show(Page::Extensions)?;
+            assert_eq!(reopened.next_request(), Some(Request::RefreshCatalog));
+            reopened.show(Page::Extensions)?;
+            assert!(reopened.next_request().is_none());
             if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
                 export_preview(
                     reopened.0.surface.borrow().as_ref().unwrap(),
@@ -2300,13 +2453,9 @@ mod tests {
                         .into_os_string(),
                 );
             }
-            for id in [IMPORT, REFRESH] {
-                assert_eq!(
-                    GetWindowLongW(reopened.0.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0,
-                    0
-                );
-                reopened.0.command(id, 0)?;
-            }
+            reopened.0.plugins_available = false;
+            reopened.0.navigate(Page::General)?;
+            reopened.0.navigate(Page::Extensions)?;
             assert!(reopened.next_request().is_none());
         }
         Ok(())

@@ -56,8 +56,7 @@ impl Default for Preferences {
     }
 }
 
-// Availability is independent of user preferences. Only built-in tools can
-// run until a verified package provider is connected.
+// Saved preferences cannot enable a built-in tool missing from this build.
 pub fn installed(id: usize) -> bool {
     matches!(id, 0 | 4 | 5) || (cfg!(feature = "legacy-tools") && (1..=3).contains(&id))
 }
@@ -95,19 +94,16 @@ pub fn change(settings: &mut Settings, id: usize, pin: bool) -> bool {
 }
 
 pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
-    let row = |id, label, description, shortcut, active, pinned: Option<bool>| {
-        let installed = installed(id);
-        Entry {
-            plugin: None,
-            id,
-            label,
-            description,
-            shortcut: if installed { shortcut } else { "" },
-            active: installed && active,
-            installed,
-            pinnable: installed && pinned.is_some(),
-            pinned: installed && pinned.unwrap_or(false),
-        }
+    let row = |id, label, description, shortcut, active, pinned: Option<bool>| Entry {
+        plugin: None,
+        id,
+        label,
+        description,
+        shortcut,
+        active,
+        installed: true,
+        pinnable: pinned.is_some(),
+        pinned: pinned.unwrap_or(false),
     };
     let mut items = vec![
         row(
@@ -139,52 +135,38 @@ pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
             None,
         ),
     ];
-    if !cfg!(feature = "legacy-tools") {
-        items.push(row(
-            6,
-            "二维码识别",
-            "从截图或本地图片中读取二维码内容",
-            "",
-            false,
-            None,
-        ));
+    if cfg!(feature = "legacy-tools") {
+        items.extend([
+            row(
+                1,
+                "滚动长截图",
+                "手动滚动，拼接网页或文档的多屏内容",
+                "F8",
+                p.scroll.enabled,
+                Some(p.scroll.pinned),
+            ),
+            row(
+                2,
+                "GIF 录屏",
+                "录制选区并导出 GIF 动图",
+                "F9",
+                p.recording.enabled,
+                Some(p.recording.pinned),
+            ),
+            row(
+                3,
+                "快捷翻译",
+                "点击翻译后，将文本发送到指定的翻译服务",
+                crate::channel::ID.translation,
+                p.translation,
+                Some(p.translation_pinned),
+            ),
+        ]);
     }
-    items.extend([
-        row(
-            1,
-            "滚动长截图",
-            "手动滚动，拼接网页或文档的多屏内容",
-            "F8",
-            p.scroll.enabled,
-            Some(p.scroll.pinned),
-        ),
-        row(
-            2,
-            "GIF 录屏",
-            "录制选区并导出 GIF 动图",
-            "F9",
-            p.recording.enabled,
-            Some(p.recording.pinned),
-        ),
-        row(
-            3,
-            "快捷翻译",
-            "点击翻译后，将文本发送到指定的翻译服务",
-            crate::channel::ID.translation,
-            p.translation,
-            Some(p.translation_pinned),
-        ),
-    ]);
     items
 }
 
 pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Row>) {
-    if rows.iter().any(|r| r.id == "st.qrcode") {
-        entries.retain(|e| e.id != 6)
-    }
-    if !installed(3) && rows.iter().any(|r| r.id == "st.translate") {
-        entries.retain(|e| e.id != 3)
-    }
     for row in rows {
         let e = Entry {
             id: 7,
@@ -201,6 +183,20 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
     }
 }
 
+pub(crate) fn sort_entries(items: &mut [Entry], development: bool) {
+    // Stable within each group, including the original order of local plugins.
+    items.sort_by_key(|item| {
+        let group = if item.active {
+            0
+        } else if item.installed {
+            1
+        } else {
+            2
+        };
+        (group, development && item.plugin.is_none())
+    });
+}
+
 pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
     if (filter == 1 && !entry.active)
         || (filter == 2 && (!entry.installed || entry.active))
@@ -215,7 +211,6 @@ pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
         "translate",
         "clipboard",
         "canvas",
-        "qr",
     ];
     let keyword = query.trim().to_ascii_lowercase().replace(' ', "");
     if let Some(p) = &entry.plugin {
@@ -239,17 +234,72 @@ mod tests {
 
     #[cfg(not(feature = "legacy-tools"))]
     #[test]
-    fn pending_downloads_cannot_be_enabled_from_settings() {
+    fn enabled_then_disabled_then_catalog_downloads() {
+        let plugin = |id: &str, installed, enabled| crate::plugins::Row {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            version: semver::Version::new(1, 0, 0),
+            installed,
+            configurable: false,
+            update: false,
+            rollback: false,
+            tool: Tool {
+                enabled,
+                pinned: false,
+            },
+        };
+        let mut items = entries(Preferences::default(), false);
+        add_plugins(
+            &mut items,
+            vec![
+                plugin("st.translate", false, true),
+                plugin("st.textpick", true, false),
+                plugin("st.paddleocr", true, true),
+                plugin("st.qrcode", true, true),
+            ],
+        );
+        sort_entries(&mut items, false);
+        let names = |filter| {
+            items
+                .iter()
+                .filter(|item| matches(item, filter, ""))
+                .map(|item| item.plugin.as_ref().map_or(item.label, |p| p.id.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(0),
+            [
+                "文字识别",
+                "演示画布",
+                "st.paddleocr",
+                "st.qrcode",
+                "剪贴板历史",
+                "st.textpick",
+                "st.translate",
+            ]
+        );
+        assert_eq!(names(3), ["st.translate"]);
+        sort_entries(&mut items, true);
+        assert_eq!(items[0].plugin.as_ref().unwrap().id, "st.paddleocr");
+        assert!(items[..4].iter().all(|item| item.active));
+    }
+
+    #[cfg(not(feature = "legacy-tools"))]
+    #[test]
+    fn unavailable_tools_are_absent_even_with_saved_preferences() {
         let mut s: Settings =
             toml::from_str("[extensions]\ntranslation=true\n[extensions.scroll]\nenabled=true")
                 .unwrap();
         let items = entries(s.extensions, s.clipboard_history);
-        assert_eq!(items.iter().filter(|row| row.installed).count(), 3);
-        assert_eq!(items.iter().filter(|row| matches(row, 3, "")).count(), 4);
-        for item in items.iter().filter(|row| !row.installed) {
-            assert!(!item.active && !item.pinnable && !matches(item, 2, ""));
-            assert!(!change(&mut s, item.id, false));
-            assert!(!change(&mut s, item.id, true));
+        assert_eq!(
+            items.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [0, 4, 5]
+        );
+        assert!(!items.iter().any(|row| matches(row, 3, "")));
+        for id in [1, 2, 3, 6] {
+            assert!(!change(&mut s, id, false));
+            assert!(!change(&mut s, id, true));
         }
     }
 

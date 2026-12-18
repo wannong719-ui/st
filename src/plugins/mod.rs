@@ -4,7 +4,10 @@ mod development;
 mod package;
 mod recognition;
 mod runtime;
+mod user;
 pub(crate) use recognition::{LayoutReply, PADDLE, Recognition};
+use user::User;
+pub(crate) use user::can_replace_in;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +27,13 @@ use windows::{
 fn error(e: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, e.to_string())
 }
+pub(crate) fn available() -> bool {
+    User::current()
+        .and_then(|user| user.files(|| Ok(())))
+        .is_ok()
+}
+
+#[cfg(st_channel = "dev")]
 fn require_normal_user() -> Result<()> {
     if crate::admin::elevated() {
         return Err(error("请以普通权限启动 ST 后管理或运行插件"));
@@ -139,10 +149,50 @@ pub struct Manager {
     catalog: BTreeMap<String, Release>,
     backups: std::collections::BTreeSet<String>,
 }
+
+// Only the catalog crosses back from a background refresh. An installation
+// or rollback may have changed the active plugins in the meantime.
+pub struct Catalog(BTreeMap<String, Release>);
+
+fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+    match network::get(host, path, limit)? {
+        network::Response::Body(body) => Ok(body),
+        network::Response::Status(404) => {
+            Err(error("GitHub 上暂时找不到该文件，请稍后重新进入扩展管理"))
+        }
+        network::Response::Status(status) => Err(error(format!("GitHub 返回 HTTP {status}"))),
+    }
+}
+
+pub fn refresh_catalog() -> Result<Catalog> {
+    User::current()?.files(|| {
+        let dir = Manager::directory()?;
+        fs::create_dir_all(&dir)?;
+        fetch_catalog(&dir, download)
+    })
+}
+
+fn fetch_catalog(
+    dir: &Path,
+    get: impl Fn(&str, &str, usize) -> Result<Vec<u8>>,
+) -> Result<Catalog> {
+    let fetch = |name: &str, limit| {
+        get(
+            "raw.githubusercontent.com",
+            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{name}"),
+            limit,
+        )
+    };
+    let mut bytes = fetch("index.sig", package::SIGNATURE_BYTES)?;
+    bytes.extend(fetch("index.json", package::MAX_INDEX)?);
+    let entries = catalog(&bytes)?;
+    output::write_image(&dir.join("catalog.dat"), &bytes)?;
+    Ok(Catalog(entries))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    Refresh,
-    Import(PathBuf),
+    ReloadLocal,
     Download(String),
     Remove(String),
     Rollback(String),
@@ -176,6 +226,29 @@ pub struct Row {
 }
 
 impl Manager {
+    pub fn set_catalog(&mut self, catalog: Catalog) -> String {
+        self.catalog = catalog.0;
+        let updates = self
+            .installed
+            .values()
+            .filter(|m| {
+                self.catalog
+                    .get(&m.id)
+                    .is_some_and(|r| r.manifest.version > m.version)
+            })
+            .count();
+        format!(
+            "目录已刷新，共 {} 个兼容插件，{updates} 个可更新",
+            self.catalog.len()
+        )
+    }
+
+    pub fn update_installed(&mut self, mut updated: Self) {
+        // Keep a newer catalog if it arrived while a plugin task was running.
+        updated.catalog = std::mem::take(&mut self.catalog);
+        *self = updated;
+    }
+
     fn directory() -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os("LOCALAPPDATA").ok_or_else(|| error("无法定位插件目录"))?,
@@ -189,11 +262,9 @@ impl Manager {
         if let Some(path) = DEV_CONFIG.get() {
             return Self::local(path);
         }
-        if crate::admin::elevated() {
-            return Ok(Self::default());
-        }
-        Ok(Self::directory()
-            .map(|dir| Self::at(&dir))
+        // A missing UAC pair must not prevent the built-in tools from starting.
+        Ok(User::current()
+            .and_then(|user| user.files(|| Ok(Self::at(&Self::directory()?))))
             .unwrap_or_default())
     }
 
@@ -267,7 +338,7 @@ impl Manager {
         let candidate = self.catalog.get(id)?;
         let m = &candidate.manifest;
         Some(format!(
-            "下载安装「{}」v{}（{:.1} KiB）？\n\n{}\n\n适用于 Windows x64。调用时会将选区或所选图片传给插件，返回文字。插件以当前用户权限运行，未使用沙箱。",
+            "下载安装「{}」v{}（{:.1} KiB）？\n\n{}\n\n适用于 Windows x64。调用时会将选区或所选图片传给插件，返回文字。插件以普通用户权限运行，未使用沙箱。",
             m.name,
             m.version,
             candidate.size as f64 / 1024.,
@@ -276,9 +347,6 @@ impl Manager {
     }
 
     pub fn shortcuts(&self, s: &Settings) -> Vec<Shortcut> {
-        if crate::admin::elevated() {
-            return vec![];
-        }
         let make = |id: &String, name: &String| {
             let tool = s.plugins.get(id).copied().unwrap_or_default();
             (tool.enabled && id != PADDLE).then(|| Shortcut {
@@ -325,7 +393,6 @@ impl Manager {
     }
 
     fn invoke(&self, id: &str, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
-        require_normal_user()?;
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
             return local.invoke(id, arg, data);
@@ -349,7 +416,6 @@ impl Manager {
 
     pub fn translate_selection(&self, request: crate::selection::Request) -> Result<Outcome> {
         const ID: &str = "st.translate";
-        require_normal_user()?;
         let Some(values) = configuration::load(ID)? else {
             return self.open_editor(ID);
         };
@@ -380,7 +446,6 @@ impl Manager {
     }
 
     pub fn translate_picked(&self, text: &str) -> Result<Outcome> {
-        require_normal_user()?;
         let values = configuration::load("st.translate")?
             .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
         let translated = self.translate_text(&values, text, false)?;
@@ -432,10 +497,9 @@ impl Manager {
     }
 
     pub fn execute(self, cmd: Command) -> Result<Outcome> {
-        require_normal_user()?;
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            if cmd != Command::Refresh {
+            if cmd != Command::ReloadLocal {
                 return Err(error("开发模式仅支持重新加载本地插件配置"));
             }
             return Ok(Outcome::Updated(
@@ -443,19 +507,13 @@ impl Manager {
                 "本地插件配置已重载".into(),
             ));
         }
+        User::current()?.files(|| self.execute_installed(cmd))
+    }
+
+    fn execute_installed(self, cmd: Command) -> Result<Outcome> {
         let dir = Self::directory()?;
         fs::create_dir_all(&dir)?;
-        self.apply(&dir, cmd, |host, path, limit| {
-            match network::get(host, path, limit)? {
-                network::Response::Body(body) => Ok(body),
-                network::Response::Status(404) => {
-                    Err(error("GitHub 尚未发布该文件，可以离线导入已签名的插件"))
-                }
-                network::Response::Status(status) => {
-                    Err(error(format!("GitHub 返回 HTTP {status}")))
-                }
-            }
-        })
+        self.apply(&dir, cmd, download)
     }
 
     fn apply(
@@ -465,42 +523,12 @@ impl Manager {
         get: impl Fn(&str, &str, usize) -> Result<Vec<u8>>,
     ) -> Result<Outcome> {
         let status = match cmd {
-            Command::Refresh => {
-                let fetch = |name: &str, limit| {
-                    get(
-                        "raw.githubusercontent.com",
-                        &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{name}"),
-                        limit,
-                    )
-                };
-                let mut bytes = fetch("index.sig", package::SIGNATURE_BYTES)?;
-                bytes.extend(fetch("index.json", package::MAX_INDEX)?);
-                let entries = catalog(&bytes)?;
-                output::write_image(&dir.join("catalog.dat"), &bytes)?;
-                self.catalog = entries;
-                let updates = self
-                    .installed
-                    .values()
-                    .filter(|m| {
-                        self.catalog
-                            .get(&m.id)
-                            .is_some_and(|r| r.manifest.version > m.version)
-                    })
-                    .count();
-                format!(
-                    "目录已刷新，共 {} 个兼容插件，{updates} 个可更新",
-                    self.catalog.len()
-                )
-            }
-            Command::Import(path) => {
-                let bytes = package::read(&path, package::MAX_PACKAGE)?;
-                self.install(dir, bytes, None, false)?
-            }
+            Command::ReloadLocal => return Err(error("只有本地开发模式可以重载配置")),
             Command::Download(id) => {
                 let r = self
                     .catalog
                     .get(&id)
-                    .ok_or_else(|| error("请先刷新插件目录"))?
+                    .ok_or_else(|| error("插件目录已变化，请重新进入扩展管理"))?
                     .clone();
                 let bytes = get("github.com", &r.path(), r.size)?;
                 self.install(dir, bytes, Some(&r), false)?

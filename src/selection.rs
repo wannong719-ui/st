@@ -298,7 +298,12 @@ impl Request {
         if text.trim().is_empty() {
             return Err(error("没有收到有效译文，已保留原文"));
         }
-        if replace && self.guarded && selection.editable && self.current() {
+        if replace
+            && self.guarded
+            && selection.editable
+            && self.current()
+            && crate::plugins::can_replace_in(self.focus.process)
+        {
             // A fast local model can finish before the shortcut is released.
             for _ in 0..30 {
                 if !modifiers_down() {

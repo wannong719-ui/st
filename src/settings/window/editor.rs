@@ -236,7 +236,7 @@ impl State {
             }
             return Ok(());
         }
-        if self.plugin_busy.get() || self.elevated {
+        if self.plugin_busy.get() || !self.plugins_available {
             return Ok(());
         }
         if id == SAVE {

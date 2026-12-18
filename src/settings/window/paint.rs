@@ -378,16 +378,10 @@ impl Canvas {
             self.text(item.shortcut, 4, x, y - 10., width, t.muted);
         }
         self.text(item.description, 0, 276., y + 11., 346., t.muted);
-        if item.installed {
-            if item.active && item.pinnable {
-                self.action(PIN + item.id, item.label, y, Action::Pin(item.pinned));
-            }
-            self.switch(TOGGLE + item.id, item.label, y, item.active);
-        } else {
-            self.fill(718., y - 14., 81., 28., 7., t.hover);
-            self.text("\u{e896}", 5, 724., y, 22., t.muted);
-            self.text("待发布", 0, 750., y, 46., t.muted);
+        if item.active && item.pinnable {
+            self.action(PIN + item.id, item.label, y, Action::Pin(item.pinned));
         }
+        self.switch(TOGGLE + item.id, item.label, y, item.active);
     }
 
     fn card(&self, y: f32, h: f32) {
@@ -558,8 +552,10 @@ impl Canvas {
         self.fill(307., 428., 70., 22., 6., tint);
         self.text(role, 4, 307., 439., 70., tone);
         self.text(
-            if elevated {
-                "外部插件和自动更新需要普通权限"
+            if elevated && state.plugins_available {
+                "外部插件以普通权限运行，自动更新需切回普通用户"
+            } else if elevated {
+                "当前无法获取普通用户权限，外部插件和自动更新已停用"
             } else {
                 "管理员权限可改善任务管理器等窗口中的快捷键响应"
             },
@@ -746,74 +742,77 @@ impl Canvas {
 
     fn ocr(&mut self, s: &Settings, state: &State) {
         let t = self.theme;
-        let items = state.items.borrow();
-        let paddle = items
-            .iter()
-            .filter_map(|item| item.plugin.as_ref())
-            .find(|p| p.id == crate::plugins::PADDLE && p.installed);
-        let status = match paddle {
-            _ if state.elevated => "管理员模式下使用 Windows OCR",
-            None => "未安装 PaddleOCR，当前使用 Windows OCR",
-            Some(p) if !p.tool.enabled => "PaddleOCR 已停用，当前使用 Windows OCR",
-            Some(_) if s.ocr_engine == OcrEngine::Windows => "当前使用 Windows OCR",
-            Some(_) => "当前使用 PaddleOCR",
-        };
+        let paddle = state.installed_paddle();
+        let enabled = state.plugins_available && paddle.is_some_and(|tool| tool.enabled);
+        let use_paddle = enabled && s.ocr_engine == OcrEngine::PaddleOcr;
+        let windows_y = if paddle.is_some() { 225. } else { 146. };
+        let bottom = windows_y + 99.;
         self.text("默认识别引擎", 6, 209., 86., 320., t.muted);
-        self.card(106., 218.);
-        self.line(185.);
-        self.line(264.);
-        for (engine, id, y, title, detail) in [
-            (
-                OcrEngine::PaddleOcr,
-                OCR_PADDLE,
-                146.,
-                "PaddleOCR",
-                "适合中英文小字和混排内容，需要安装并启用插件",
-            ),
-            (
-                OcrEngine::Windows,
-                OCR_WINDOWS,
-                225.,
-                "Windows OCR",
-                "使用 Windows 已安装的识别语言包，适合快速取字",
-            ),
-        ] {
-            let selected = s.ocr_engine == engine;
-            self.label(title, detail, y);
-            self.fill(
-                775.,
-                y - 10.,
-                20.,
-                20.,
-                10.,
-                if selected { t.accent } else { t.muted },
-            );
-            let r = if selected { 5. } else { 8.5 };
-            self.fill(785. - r, y - r, 2. * r, 2. * r, r, t.bg);
-            self.button(
-                id,
-                &format!("{title}{}", if selected { "，已选中" } else { "" }),
-                219.,
-                y - 35.,
-                588.,
-                70.,
-            );
+        self.card(106., bottom - 106.);
+        if paddle.is_some() {
+            if enabled {
+                self.ocr_option(
+                    OCR_PADDLE,
+                    "PaddleOCR",
+                    "适合中英文小字和混排内容",
+                    146.,
+                    use_paddle,
+                );
+            } else {
+                self.text("PaddleOCR", 1, 230., 135., 330., t.muted);
+                self.text(
+                    if state.plugins_available {
+                        "已停用，可在扩展管理中启用"
+                    } else {
+                        "暂不可用"
+                    },
+                    0,
+                    230.,
+                    159.,
+                    338.,
+                    t.muted,
+                );
+            }
+            self.line(185.);
         }
-        self.text(status, 0, 230., 294., 446., t.muted);
-        self.link(OCR_MANAGE, "管理扩展", 696., 294., 100.);
-        self.text("识别失败时", 6, 209., 357., 320., t.muted);
-        self.card(377., 80.);
-        self.label(
-            "自动使用 Windows OCR",
-            "PaddleOCR 出错或未识别到文字时，再用系统引擎识别",
-            417.,
+        self.ocr_option(
+            OCR_WINDOWS,
+            "Windows OCR",
+            "使用 Windows 已安装的识别语言包，适合快速取字",
+            windows_y,
+            !use_paddle,
         );
-        self.switch(OCR_FALLBACK, "自动使用 Windows OCR", 417., s.ocr_fallback);
+        self.line(windows_y + 39.);
+        let status = if use_paddle {
+            "当前使用 PaddleOCR"
+        } else {
+            "当前使用 Windows OCR"
+        };
+        self.text(status, 0, 230., bottom - 30., 446., t.muted);
+        self.link(OCR_MANAGE, "管理扩展", 696., bottom - 30., 100.);
+        let note_y = if use_paddle {
+            self.text("识别失败时", 6, 209., bottom + 33., 320., t.muted);
+            self.card(bottom + 53., 80.);
+            self.label(
+                "自动使用 Windows OCR",
+                "PaddleOCR 出错或未识别到文字时，再用系统引擎识别",
+                bottom + 93.,
+            );
+            self.switch(
+                OCR_FALLBACK,
+                "自动使用 Windows OCR",
+                bottom + 93.,
+                s.ocr_fallback,
+            );
+            bottom + 161.
+        } else {
+            bottom + 28.
+        };
         self.text(
             "截图取词、图片翻译和 F7 共用此设置。文字识别在本机完成。",
             0,
             210.,
-            485.,
+            note_y,
             608.,
             t.muted,
         );
@@ -821,9 +820,32 @@ impl Canvas {
             "使用 AI 翻译时，识别出的文字会发送给你配置的翻译服务。",
             0,
             210.,
-            510.,
+            note_y + 25.,
             608.,
             t.muted,
+        );
+    }
+
+    fn ocr_option(&mut self, id: usize, title: &str, detail: &str, y: f32, selected: bool) {
+        let t = self.theme;
+        self.label(title, detail, y);
+        self.fill(
+            775.,
+            y - 10.,
+            20.,
+            20.,
+            10.,
+            if selected { t.accent } else { t.muted },
+        );
+        let r = if selected { 5. } else { 8.5 };
+        self.fill(785. - r, y - r, 2. * r, 2. * r, r, t.bg);
+        self.button(
+            id,
+            &format!("{title}{}", if selected { "，已选中" } else { "" }),
+            219.,
+            y - 35.,
+            588.,
+            70.,
         );
     }
 
@@ -1063,20 +1085,13 @@ impl Canvas {
         let dev = crate::plugins::development();
         let loading = state.editor_load.get();
         let busy = state.plugin_busy.get() && loading == EditorLoad::Idle;
-        if state.elevated || busy {
-            for (label, x, w) in [
-                (if dev { "本地开发" } else { "导入插件" }, 605., 99.),
-                (if dev { "重载配置" } else { "刷新目录" }, 715., 103.),
-            ] {
-                self.fill(x, 29., w, 30., 7., t.hover);
-                self.text(label, 4, x, 44., w, t.muted);
-            }
-        } else if dev {
+        if dev {
             self.text("本地开发", 3, 605., 44., 99., t.accent);
-            self.link(REFRESH, "重载配置", 715., 44., 103.);
-        } else {
-            self.link(IMPORT, "导入插件", 605., 44., 99.);
-            self.link(REFRESH, "刷新目录", 715., 44., 103.);
+            if state.plugins_available && !busy {
+                self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
+            } else {
+                self.text("重载配置", 4, 715., 44., 103., t.muted);
+            }
         }
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
         self.fill(587., 81., 231., 38., 9., t.line);
@@ -1120,12 +1135,12 @@ impl Canvas {
             "正在读取插件设置…"
         } else if let Some(message) = feedback.as_ref() {
             message.as_str()
-        } else if state.elevated {
-            "外部插件已停用，请在「常规」中以普通用户身份重启 ST"
+        } else if !state.plugins_available {
+            "无法获取普通用户权限，请在「常规」中以普通用户身份重启 ST"
         } else if dev && status.is_empty() {
             "本地 EXE 未签名，重新编译后下次运行即生效"
-        } else if status.is_empty() {
-            "刷新目录可检查更新，也可以导入已签名的 .stplugin 文件"
+        } else if state.elevated && status.is_empty() {
+            "ST 正以管理员身份运行，外部插件使用普通用户权限"
         } else {
             status.as_str()
         };

@@ -1,15 +1,23 @@
-use super::{Manifest, error, package};
+use super::{Manifest, User, error, package, user};
 
 use std::{
     fs,
     io::{Read, Write},
-    os::windows::process::CommandExt,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
-use windows::core::Result;
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::*,
+    },
+    core::{Error, Owned, PCWSTR, PWSTR, Result},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn installed(
     path: &Path,
@@ -17,20 +25,30 @@ pub fn installed(
     arg: Option<&str>,
     data: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    super::require_normal_user()?;
-    let bytes = package::read(path, package::MAX_PACKAGE)?;
-    let (manifest, exe) = package::inspect(&bytes, None)?;
-    if &manifest != expected {
-        return Err(error("插件已变更，请重新打开 ST"));
-    }
-    let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
+    let user = User::current()?;
+    let dir = user.files(|| {
+        let bytes = package::read(path, package::MAX_PACKAGE)?;
+        let (manifest, exe) = package::inspect(&bytes, None)?;
+        if &manifest != expected {
+            return Err(error("插件已变更，请重新打开 ST"));
+        }
+        let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
+        fs::File::create_new(dir.path().join("plugin.exe"))?.write_all(&exe)?;
+        Ok(dir)
+    })?;
     let program = dir.path().join("plugin.exe");
-    fs::write(&program, exe)?;
+    if let Some(token) = user.token() {
+        // Never let TempDir recursively clean a user-writable tree as admin.
+        let path = dir.keep();
+        let result = invoke_limited(token, &program, arg, data);
+        let _ = user.files(|| Ok(fs::remove_dir_all(path)?));
+        return result;
+    }
     let mut command = Command::new(&program);
     command
         .current_dir(dir.path())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000); // CREATE_NO_WINDOW
+        .creation_flags(CREATE_NO_WINDOW.0);
     invoke(command, arg, data)
 }
 
@@ -65,12 +83,86 @@ pub(super) fn invoke(mut cmd: Command, arg: Option<&str>, data: Vec<u8>) -> Resu
     if let Some(arg) = arg {
         cmd.arg(arg);
     }
-    let limit = if arg == Some("--st-layout") {
+    communicate(cmd, data, TIMEOUT, output_limit(arg))
+}
+
+fn output_limit(arg: Option<&str>) -> usize {
+    if arg == Some("--st-layout") {
         2 * 1024 * 1024
     } else {
         65536
+    }
+}
+
+// Command::spawn always inherits the process token, even on an impersonating
+// thread. Start suspended with the explicit UAC token and verify before resume.
+fn invoke_limited(
+    token: HANDLE,
+    program: &Path,
+    arg: Option<&str>,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let (stdin, input) = std::io::pipe()?;
+    let (output, stdout) = std::io::pipe()?;
+    let stderr = fs::File::create("NUL")?;
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+        hStdInput: HANDLE(stdin.as_raw_handle()),
+        hStdOutput: HANDLE(stdout.as_raw_handle()),
+        hStdError: HANDLE(stderr.as_raw_handle()),
+        ..Default::default()
     };
-    communicate(cmd, data, Duration::from_secs(20), limit)
+    let file: Vec<_> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+    let folder: Vec<_> = program
+        .parent()
+        .unwrap()
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // Only a single protocol switch is accepted. Images and secrets use stdin.
+    let mut args = String::from("plugin.exe");
+    if let Some(arg) = arg {
+        if !arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b))
+        {
+            return Err(error("插件参数无效"));
+        }
+        args.push(' ');
+        args.push_str(arg);
+    }
+    let mut args: Vec<_> = args.encode_utf16().chain(Some(0)).collect();
+    let mut child = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            token,
+            CREATE_PROCESS_LOGON_FLAGS::default(),
+            PCWSTR(file.as_ptr()),
+            Some(PWSTR(args.as_mut_ptr())),
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            None,
+            PCWSTR(folder.as_ptr()),
+            &startup,
+            &mut child,
+        )?;
+    }
+    let process = unsafe { Owned::new(child.hProcess) };
+    let thread = unsafe { Owned::new(child.hThread) };
+    drop((stdin, stdout, stderr));
+    if user::check_child(*process).is_err() || unsafe { ResumeThread(*thread) } == u32::MAX {
+        terminate(*process);
+        return Err(error("无法确认插件以普通用户权限运行，已停止启动"));
+    }
+    exchange(*process, input, output, data, TIMEOUT, output_limit(arg))
+}
+
+fn terminate(process: HANDLE) {
+    unsafe {
+        let _ = TerminateProcess(process, 1);
+        WaitForSingleObject(process, 1000);
+    }
 }
 
 fn communicate(
@@ -80,8 +172,26 @@ fn communicate(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut input = child.stdin.take().unwrap();
+    let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
+    exchange(
+        HANDLE(child.as_raw_handle()),
+        input,
+        output,
+        data,
+        timeout,
+        limit,
+    )
+}
+
+fn exchange(
+    process: HANDLE,
+    mut input: impl Write + Send + 'static,
+    output: impl Read + Send + 'static,
+    data: Vec<u8>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
     let io = (|| {
@@ -106,23 +216,22 @@ fn communicate(
         if buf.len() > limit {
             return Err(error("插件返回的内容过长"));
         }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err(plugin_failure(&buf));
-                }
-                break;
+        let remaining = timeout.saturating_sub(start.elapsed()).as_millis() as u32;
+        let mut code = 0;
+        unsafe {
+            match WaitForSingleObject(process, remaining) {
+                WAIT_OBJECT_0 => GetExitCodeProcess(process, &mut code)?,
+                WAIT_TIMEOUT => return Err(error("插件未按时退出")),
+                _ => return Err(Error::from_thread()),
             }
-            if start.elapsed() >= timeout {
-                return Err(error("插件未按时退出"));
-            }
-            thread::sleep(Duration::from_millis(20));
+        }
+        if code != 0 {
+            return Err(plugin_failure(&buf));
         }
         Ok(buf)
     })();
     if io.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate(process);
     }
     io
 }
