@@ -130,6 +130,16 @@ jobs:
           Copy-Item -LiteralPath target/release/st.exe -Destination "dist/package/$file"
           $hash = (Get-FileHash "dist/package/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Encoding ascii -Path dist/package/SHA256SUMS.txt -Value "$hash  $file"
+      - name: Build and test the per-user Windows installer
+        if: needs.plan.outputs.release_tag != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # A manual rebuild of a tag predating the installer keeps its original asset set.
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and !(Test-Path installer/Build-Setup.ps1)) { return }
+          ./installer/Test-Setup.ps1 -Executable dist/package/st.exe
+          ./installer/Build-Setup.ps1 -Executable dist/package/st.exe -OutputDirectory "$PWD/dist/package"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: st-windows-x64
@@ -170,6 +180,8 @@ jobs:
             package/st.exe
             package/SHA256SUMS.txt
             package/st.exe.sig
+            package/ST-Setup.exe
+            package/ST-Setup.exe.sha256
           if-no-files-found: error
 
   publish:
@@ -206,6 +218,15 @@ jobs:
           $existing = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name'
           if ($existing -ccontains $tag) { throw "A release or draft already exists for $tag." }
           $files = @('st.exe', 'SHA256SUMS.txt', 'st.exe.sig')
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -or (Test-Path ST-Setup.exe)) {
+            $setup = Get-Item -LiteralPath 'ST-Setup.exe'
+            if ("v$($setup.VersionInfo.ProductVersion)" -cne $tag) { throw 'Unexpected installer version' }
+            $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ((Get-Content -LiteralPath 'ST-Setup.exe.sha256' -Raw).TrimEnd() -cne "$hash  ST-Setup.exe") {
+              throw 'Installer checksum mismatch.'
+            }
+            $files += @('ST-Setup.exe', 'ST-Setup.exe.sha256')
+          }
           foreach ($file in $files) {
             if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Empty asset: $file" }
           }

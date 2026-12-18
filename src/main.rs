@@ -106,6 +106,9 @@ const START_MODES: [&str; 6] = [
 ];
 const WM_OCR_READY: u32 = WM_APP + 11;
 const WM_PLUGIN_READY: u32 = WM_APP + 24;
+// WM_CLOSE remains compatible with older ST releases. This marker lets newer
+// hosts decline setup requests while a capture or edit is in progress.
+const SETUP_CLOSE: usize = 0x5354;
 #[cfg(feature = "legacy-tools")]
 const WM_SCROLL_READY: u32 = WM_APP + 13;
 #[cfg(feature = "legacy-tools")]
@@ -177,6 +180,7 @@ enum HostEvent {
     RefreshTray {
         restore: bool,
     },
+    ExitForSetup,
     Quit,
 }
 
@@ -318,6 +322,12 @@ fn run() -> Result<()> {
     }
     let mut app = App::new(options)?;
     match startup {
+        0 if channel::STABLE && admin::resuming_update(&arguments) => {
+            app.show_settings(settings::Page::About);
+            if let Some(window) = &app.settings_window {
+                window.resume_update()?;
+            }
+        }
         0 if channel::STABLE && updates::cleanup(&arguments) => {
             app.show_settings(settings::Page::About)
         }
@@ -733,6 +743,30 @@ impl App {
                                 if Shell_NotifyIconW(action, &tray).as_bool() {
                                     self.tray = tray;
                                 }
+                            }
+                        }
+                        HostEvent::ExitForSetup => {
+                            if self.capture_busy()
+                                || self.pending_ocr.is_some()
+                                || self.pending_plugin.is_some()
+                                || self
+                                    .settings_window
+                                    .as_ref()
+                                    .is_some_and(settings::Window::busy_for_setup)
+                            {
+                                self.notify("请先完成当前任务或关闭编辑窗口，再继续安装或卸载。");
+                            } else if pin::has_open_pins(self.hwnd)
+                                && (!self.options.borrow().restore_pins
+                                    || !self.pin_backup_ready
+                                    || pin::backup_all(self.hwnd, true).is_err())
+                            {
+                                self.notify("当前贴图无法自动恢复，请先保存或关闭贴图。");
+                            } else {
+                                if pin::has_open_pins(self.hwnd) {
+                                    // The backup already succeeded. Skip the second write in Drop.
+                                    self.pin_backup_ready = false;
+                                }
+                                return Ok(());
                             }
                         }
                         HostEvent::Quit => return Ok(()),
@@ -1642,7 +1676,13 @@ impl App {
 
     fn show_settings(&mut self, page: settings::Page) {
         if self.settings_window.is_none() {
-            match settings::Window::new(self.instance, self.hwnd) {
+            // At sign-in the tray host may start before the desktop is ready.
+            if self.plugins.access_error().is_some()
+                && let Ok(manager) = plugins::Manager::load()
+            {
+                self.update_plugins(manager);
+            }
+            match settings::Window::new(self.instance, self.hwnd, self.plugins.access_error()) {
                 Ok(w) => self.settings_window = Some(w),
                 Err(e) => return report_error(Some(self.hwnd), "打开设置失败", &e),
             }
@@ -1652,6 +1692,23 @@ impl App {
             && let Err(e) = window.show(page)
         {
             report_error(Some(self.hwnd), "显示设置失败", &e);
+        }
+    }
+
+    fn update_plugins(&mut self, manager: plugins::Manager) {
+        let options = self.options.borrow();
+        if self.plugins.can_translate(&options) != manager.can_translate(&options) {
+            if self.hotkey_registered[2] {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_SELECTION);
+                }
+            }
+            let key = active_keys(&options, &manager).ok().and_then(|k| k[2]);
+            self.hotkey_registered[2] = register_startup_hotkeys(self.hwnd, [None, None, key])[2];
+        }
+        self.plugins.update_installed(manager);
+        if let Some(overlay) = &self.overlay {
+            self.configure_overlay(overlay)
         }
     }
 
@@ -1881,22 +1938,8 @@ impl App {
             .unwrap_or(self.hwnd);
         match outcome {
             Ok(plugins::Outcome::Updated(manager, msg)) => {
-                let options = self.options.borrow();
-                if self.plugins.can_translate(&options) != manager.can_translate(&options) {
-                    if self.hotkey_registered[2] {
-                        unsafe {
-                            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_SELECTION);
-                        }
-                    }
-                    let key = active_keys(&options, &manager).ok().and_then(|k| k[2]);
-                    self.hotkey_registered[2] =
-                        register_startup_hotkeys(self.hwnd, [None, None, key])[2];
-                }
-                self.plugins.update_installed(manager);
+                self.update_plugins(manager);
                 self.plugin_status = msg;
-                if let Some(overlay) = &self.overlay {
-                    self.configure_overlay(overlay)
-                }
             }
             Ok(plugins::Outcome::Editor(editor)) => {
                 drop(window);
@@ -2103,7 +2146,7 @@ impl App {
                 }
                 return;
             }
-            Request::RestartAdmin | Request::InstallUpdate => {
+            Request::RestartAdmin | Request::RestartForUpdate | Request::InstallUpdate => {
                 if self.capture_busy()
                     || self.pending_ocr.is_some()
                     || self.pending_plugin.is_some()
@@ -2140,7 +2183,9 @@ impl App {
                         return;
                     }
                     let result = if admin::elevated() {
-                        admin::restart_normal()
+                        admin::restart_normal(change == Request::RestartForUpdate)
+                    } else if change == Request::RestartForUpdate {
+                        return;
                     } else {
                         admin::restart(hwnd, 6)
                     };
@@ -2559,6 +2604,7 @@ unsafe extern "system" fn host_proc(
                 action: wparam.0,
                 window: lparam.0,
             },
+            WM_CLOSE if wparam.0 == SETUP_CLOSE => HostEvent::ExitForSetup,
             WM_CLOSE => HostEvent::Quit,
             WM_SETTINGCHANGE | WM_THEMECHANGED => HostEvent::RefreshTray { restore: false },
             _ if message >= 0xc000 && message == RegisterWindowMessageW(w!("TaskbarCreated")) => {

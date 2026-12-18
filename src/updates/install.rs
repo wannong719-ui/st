@@ -7,11 +7,56 @@ use std::{
     time::Duration,
 };
 use windows::{
-    Win32::Foundation::E_FAIL,
-    core::{Error, Result},
+    Win32::{
+        Foundation::{E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
+        },
+    },
+    core::{Error, PCWSTR, Result, w},
 };
 
 pub const UPDATED: &str = "--st-updated";
+const UNINSTALL: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\wannong719-ui.ST");
+
+// Portable copies share the release channel but do not own the install entry.
+fn sync_version(key: PCWSTR, exe: &Path, version: &str) -> Result<()> {
+    let mut path = [0u16; 1024];
+    let mut size = size_of_val(&path) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(path.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(());
+    }
+    status.ok()?;
+    use std::os::windows::ffi::OsStringExt;
+    let directory = std::ffi::OsString::from_wide(&path[..(size as usize / 2).saturating_sub(1)]);
+    if directory.is_empty() || Path::new(&directory).join("st.exe") != exe {
+        return Ok(());
+    }
+    let value: Vec<_> = version.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("DisplayVersion"),
+            REG_SZ.0,
+            Some(value.as_ptr().cast()),
+            size_of_val(value.as_slice()) as u32,
+        )
+        .ok()
+    }
+}
 
 pub struct Installed {
     child: Child,
@@ -145,6 +190,9 @@ pub fn cleanup(args: &[String]) -> bool {
         .name("st-update-cleanup".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(6));
+            if let Err(err) = sync_version(UNINSTALL, &exe, env!("CARGO_PKG_VERSION")) {
+                crate::log_error("更新已安装应用版本号失败", &err);
+            }
             if file_hash(&backup).is_ok_and(|actual| actual == hash) {
                 let _ = fs::remove_file(backup);
             }
@@ -155,6 +203,49 @@ pub fn cleanup(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_registered_copy_updates_the_windows_version() -> Result<()> {
+        use windows::Win32::System::Registry::RegDeleteKeyW;
+        let name: Vec<_> = format!("Software\\ST.Install.Test.{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let key = PCWSTR(name.as_ptr());
+        let path = w!(r"D:\安装 目录\ST");
+        let version = || {
+            let mut value = [0u16; 32];
+            let mut size = size_of_val(&value) as u32;
+            unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key,
+                    w!("DisplayVersion"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(value.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+                .ok()?;
+            }
+            Ok::<_, Error>(String::from_utf16_lossy(&value[..size as usize / 2 - 1]))
+        };
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                w!("InstallLocation"),
+                REG_SZ.0,
+                Some(path.as_ptr().cast()),
+                ((path.len() + 1) * 2) as u32,
+            )
+            .ok()?;
+        }
+        sync_version(key, Path::new(r"D:\Downloads\st.exe"), "0.9.0")?;
+        assert!(version().is_err());
+        sync_version(key, Path::new(r"D:\安装 目录\ST\st.exe"), "0.9.0")?;
+        assert_eq!(version()?, "0.9.0");
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key).ok() }
+    }
+
     #[test]
     fn replaces_a_running_windows_image() -> Result<()> {
         // Run only a throwaway copy of the test harness, never the installed ST.
