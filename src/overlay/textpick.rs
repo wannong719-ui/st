@@ -3,7 +3,7 @@ mod bar;
 mod scan;
 #[cfg(test)]
 mod tests;
-use crate::plugins::LayoutReply;
+use crate::plugins::{LayoutReply, configuration};
 use bar::Bar;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -157,10 +157,9 @@ struct Options {
 }
 
 impl Options {
-    fn load() -> Result<Self> {
-        let values = crate::plugins::configuration::load("st.textpick")?.unwrap_or_default();
+    fn from_values(values: configuration::Values) -> Self {
         let get = |key: &str| values.get(key).map(String::as_str);
-        Ok(Self {
+        Self {
             auto_copy: get("auto_copy") == Some("true"),
             multi_pick: get("multi_pick") == Some("true"),
             underline: get("underline") != Some("false"),
@@ -171,7 +170,7 @@ impl Options {
                 Some("逗号") => "，",
                 _ => "\r\n",
             },
-        })
+        }
     }
 }
 
@@ -201,15 +200,18 @@ impl Overlay {
     }
 
     pub fn start_text_pick(&self) -> Result<(usize, Frame)> {
+        self.start_text_pick_with(|| configuration::load("st.textpick"))
+    }
+
+    pub(super) fn start_text_pick_with(
+        &self,
+        load: impl FnOnce() -> Result<Option<configuration::Values>>,
+    ) -> Result<(usize, Frame)> {
         let state = unsafe { self.state.as_ref() };
         if state.presentation.is_some() || !state.actions.borrow().text_pick() {
             return Err(Error::new(E_FAIL, "请先启用截图取词插件"));
         }
-        self.start_text_pick_with(Options::load()?)
-    }
-
-    fn start_text_pick_with(&self, options: Options) -> Result<(usize, Frame)> {
-        let state = unsafe { self.state.as_ref() };
+        let options = Options::from_values(load()?.unwrap_or_default());
         let pointer = state.editor.borrow().pointer.unwrap_or_default();
         let area = state
             .selection
