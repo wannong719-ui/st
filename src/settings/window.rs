@@ -38,6 +38,7 @@ mod tips;
 use crate::plugins::configuration::{
     self, Action as ConfigAction, Editor, Kind, MAX_FIELDS, Values,
 };
+use crate::plugins::{Category, DownloadPrompt};
 use editor::*;
 use tips::{Tip, Tips};
 
@@ -75,10 +76,13 @@ const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
 const REPOSITORY: usize = 57;
 const DOWNLOAD_APP: usize = 58;
-const OCR_PADDLE: usize = 160;
+const OCR_ENGINE: usize = 170;
+const ENGINES_PER_PAGE: usize = 3;
 const OCR_WINDOWS: usize = 161;
 const OCR_FALLBACK: usize = 162;
-const OCR_MANAGE: usize = 163;
+const DOWNLOAD_CANCEL: usize = 164;
+const DOWNLOAD_ACCEPT: usize = 165;
+const DOWNLOAD_CLOSE: usize = 166;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
 const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
@@ -109,6 +113,7 @@ pub enum Request {
     ClearHistory,
     RefreshCatalog,
     Plugin(crate::plugins::Command),
+    DownloadConfirmed(Box<DownloadPrompt>),
     PluginImage(String),
     PluginSettings(String),
     CheckPlugin(ConfigAction),
@@ -150,6 +155,7 @@ impl Request {
             }
             Self::RefreshCatalog
             | Self::Plugin(_)
+            | Self::DownloadConfirmed(_)
             | Self::PluginImage(_)
             | Self::PluginSettings(_)
             | Self::CheckPlugin(_) => unreachable!(),
@@ -161,7 +167,12 @@ impl Request {
             }
             Self::Format(value) => settings.format = value,
             Self::Appearance(value) => settings.appearance = value,
-            Self::Engine(value) => settings.ocr_engine = value,
+            Self::Engine(value) => {
+                if let Some(id) = value.id() {
+                    settings.plugins.entry(id.into()).or_default().enabled = true;
+                }
+                settings.ocr_engine = value;
+            }
             Self::Fallback => settings.ocr_fallback = !settings.ocr_fallback,
             Self::Directory(path) => settings.save_directory = path,
             Self::Restore => settings.restore_pins = !settings.restore_pins,
@@ -290,7 +301,7 @@ const STYLE: WINDOW_STYLE =
 
 fn plugin_menu(menu: HMENU, p: &crate::plugins::Row, dev: bool) -> Result<()> {
     unsafe {
-        if p.tool.enabled {
+        if p.tool.enabled && p.profile.category == Category::Extension {
             AppendMenuW(menu, MF_STRING, 1, w!("从图片运行…"))?;
         }
         if !dev {
@@ -303,6 +314,21 @@ fn plugin_menu(menu: HMENU, p: &crate::plugins::Row, dev: bool) -> Result<()> {
             AppendMenuW(menu, MF_STRING, 4, w!("卸载…"))?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub enum PluginActivity {
+    Background,
+    Row(String, &'static str),
+}
+
+impl PluginActivity {
+    fn label_for(&self, id: &str) -> Option<&'static str> {
+        match self {
+            Self::Row(target, label) if target == id => Some(label),
+            _ => None,
+        }
     }
 }
 
@@ -327,9 +353,11 @@ struct State {
 
     filter: Cell<i32>,
     plugin_page: Cell<usize>,
+    engines: RefCell<Vec<crate::plugins::Row>>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
-    plugin_busy: Cell<bool>,
+    plugin_activity: RefCell<Option<PluginActivity>>,
+    download: RefCell<Option<Box<DownloadPrompt>>>,
     editor_load: Cell<EditorLoad>,
     editor: RefCell<Option<Editor>>,
     feedback: RefCell<Option<String>>,
@@ -448,9 +476,11 @@ impl Window {
 
                 filter: Cell::new(0),
                 plugin_page: Cell::new(0),
+                engines: RefCell::default(),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
-                plugin_busy: Cell::default(),
+                plugin_activity: RefCell::default(),
+                download: RefCell::default(),
                 editor_load: Cell::default(),
                 editor: RefCell::default(),
                 feedback: RefCell::default(),
@@ -482,7 +512,8 @@ impl Window {
                 .chain([AUTO_START, RESTORE, RESTART_ADMIN, ALWAYS_ADMIN])
                 .chain(RECORD..CLEAR_KEY + 3)
                 .chain(HISTORY..=CLIPBOARD)
-                .chain(OCR_PADDLE..=OCR_MANAGE)
+                .chain([OCR_WINDOWS, OCR_FALLBACK, PIN, TOGGLE])
+                .chain(OCR_ENGINE..OCR_ENGINE + ENGINES_PER_PAGE)
                 .chain(TAB..TAB + TABS.len())
                 .chain([SEARCH])
                 .collect();
@@ -513,6 +544,7 @@ impl Window {
                 ids.extend([INPUT + i, FIELD + i]);
             }
             ids.extend([TEST, CANCEL, SAVE]);
+            ids.extend([DOWNLOAD_CANCEL, DOWNLOAD_ACCEPT, DOWNLOAD_CLOSE]);
             for id in ids {
                 let hwnd = if is_edit(id) {
                     let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
@@ -558,6 +590,7 @@ impl Window {
         self.0.requests.borrow_mut().pop_front()
     }
     pub fn show(&self, page: Page) -> Result<()> {
+        self.0.download.take();
         // Keep the initial tab stop without showing a keyboard focus cue.
         self.0.focus_cues(None);
         self.0.recording.set(None);
@@ -614,8 +647,34 @@ impl Window {
         self.0.page.get() == Page::Extensions
     }
 
+    pub fn showing_plugins(&self) -> bool {
+        matches!(self.0.page.get(), Page::Extensions | Page::Ocr)
+    }
+
+    pub fn confirm_download(&self, prompt: DownloadPrompt) -> Result<()> {
+        let state = &self.0;
+        if !self.showing_plugins()
+            || state.plugin_busy()
+            || state.editor.borrow().is_some()
+            || state.download.borrow().is_some()
+        {
+            return Ok(());
+        }
+        state.download.replace(Some(Box::new(prompt)));
+        if let Err(err) = state.refresh() {
+            state.download.take();
+            return Err(err);
+        }
+        // Keep Enter safe until the user moves focus to the primary action.
+        unsafe {
+            let _ = SetFocus(Some(state.control(DOWNLOAD_CANCEL)));
+        }
+        Ok(())
+    }
+
     pub fn busy_for_setup(&self) -> bool {
         self.0.editor.borrow().is_some()
+            || self.0.download.borrow().is_some()
             || self.0.update_pending.borrow().is_some()
             || matches!(*self.0.update.borrow(), updates::Status::Ready(_))
     }
@@ -624,15 +683,15 @@ impl Window {
         self.0.feedback.replace(text);
     }
 
-    pub fn set_plugin_busy(&self, busy: bool) {
-        if busy {
+    pub fn set_plugin_activity(&self, activity: Option<&PluginActivity>) {
+        if activity.is_some() {
             self.0.feedback.take();
         } else if self.0.editor_load.take() != EditorLoad::Idle {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd()), EDITOR_TIMER);
             }
         }
-        self.0.plugin_busy.set(busy);
+        self.0.plugin_activity.replace(activity.cloned());
     }
 
     pub fn sync_with_plugins(
@@ -659,6 +718,11 @@ impl Window {
         self.0.usage.set(usage);
         self.0.settings.replace(s.clone());
         let mut items = entries(s.extensions, s.clipboard_history);
+        let (mut engines, plugins): (Vec<_>, _) = plugins
+            .into_iter()
+            .partition(|p| p.profile.category == Category::Ocr);
+        engines.sort_by_key(|p| !p.installed);
+        self.0.engines.replace(engines);
         extensions::add_plugins(&mut items, plugins);
         extensions::sort_entries(&mut items, crate::plugins::development());
         self.0.items.replace(items);
@@ -715,10 +779,51 @@ enum UpdateTask {
 }
 
 impl State {
+    fn plugin_busy(&self) -> bool {
+        self.plugin_activity.borrow().is_some()
+    }
+
+    fn plugin_row_busy(&self, id: &str) -> bool {
+        self.plugin_activity.borrow().as_ref().is_some_and(|a| {
+            self.editor_load.get() != EditorLoad::Idle || a.label_for(id).is_some()
+        })
+    }
+
+    fn finish_download_prompt(&self, accept: bool) -> Result<()> {
+        let Some(prompt) = self.download.take() else {
+            return Ok(());
+        };
+        self.refresh()?;
+        let focus = self
+            .plugin_rows
+            .borrow()
+            .iter()
+            .position(|p| p.as_ref().is_some_and(|p| p.id == prompt.id))
+            .filter(|_| !self.plugin_busy())
+            .map_or(
+                if self.page.get() == Page::Ocr {
+                    OCR_WINDOWS
+                } else {
+                    SEARCH
+                },
+                |i| PLUGIN + 3 * i,
+            );
+        unsafe {
+            let _ = SetFocus(Some(self.control(focus)));
+        }
+        if accept && !self.plugin_busy() {
+            self.send(Request::DownloadConfirmed(prompt))?;
+        }
+        Ok(())
+    }
+
     fn navigate(&self, page: Page) -> Result<()> {
         let previous = self.page.replace(page);
+        if previous != page {
+            self.plugin_page.set(0);
+        }
         self.refresh()?;
-        if page == Page::Extensions
+        if matches!(page, Page::Extensions | Page::Ocr)
             && previous != page
             && self.plugin_access_error.is_none()
             && !crate::plugins::development()
@@ -728,13 +833,13 @@ impl State {
         Ok(())
     }
 
-    fn installed_paddle(&self) -> Option<crate::extensions::Tool> {
-        self.items
-            .borrow()
-            .iter()
-            .filter_map(|entry| entry.plugin.as_ref())
-            .find(|p| p.id == crate::plugins::PADDLE && p.installed)
-            .map(|p| p.tool)
+    fn active_engine(&self, settings: &Settings) -> bool {
+        self.plugin_access_error.is_none()
+            && self
+                .engines
+                .borrow()
+                .iter()
+                .any(|p| p.installed && p.tool.enabled && settings.ocr_engine.id() == Some(&p.id))
     }
 
     fn resize(&self) -> Result<()> {
@@ -925,13 +1030,21 @@ impl State {
         if matches!(
             msg.message,
             WM_MOUSEMOVE | windows::Win32::UI::Controls::WM_MOUSELEAVE
-        ) && self.page.get() == Page::Extensions
+        ) && matches!(self.page.get(), Page::Extensions | Page::Ocr)
         {
             self.track_action(msg);
         }
         let code = msg.wParam.0 as u32;
         let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let tab = msg.message == WM_KEYDOWN && code == u32::from(VK_TAB.0);
+        if msg.message == WM_KEYDOWN
+            && code == u32::from(VK_ESCAPE.0)
+            && self.download.borrow().is_some()
+            && (msg.hwnd == self.hwnd || unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() })
+        {
+            self.finish_download_prompt(false)?;
+            return Ok(true);
+        }
         // Windows can post WM_MOUSEMOVE after a layout change with a stationary pointer.
         let moved = msg.message == WM_MOUSEMOVE
             && self
@@ -1127,7 +1240,9 @@ impl State {
     fn plugin_choice(&self, p: crate::plugins::Row, choice: usize, dev: bool) -> Result<()> {
         use crate::plugins::Command;
         let request = match choice {
-            1 if p.tool.enabled => Request::PluginImage(p.id),
+            1 if p.tool.enabled && p.profile.category == Category::Extension => {
+                Request::PluginImage(p.id)
+            }
             2 if !dev && p.update => Request::Plugin(Command::Download(p.id)),
             3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
             4 if !dev => {
@@ -1154,6 +1269,13 @@ impl State {
     }
 
     fn command(&self, id: usize, notification: u32) -> Result<()> {
+        if self.download.borrow().is_some() {
+            return match (id, notification) {
+                (DOWNLOAD_ACCEPT, 0) => self.finish_download_prompt(true),
+                (DOWNLOAD_CANCEL | DOWNLOAD_CLOSE | 2, 0) => self.finish_download_prompt(false),
+                _ => Ok(()),
+            };
+        }
         if is_input(id) {
             return self.input_changed(id, notification);
         }
@@ -1186,16 +1308,13 @@ impl State {
         }
         if (CONFIGURE..CONFIGURE + PER_PAGE).contains(&id) {
             if self.plugin_access_error.is_none()
-                && !self.plugin_busy.get()
                 && let Some(Some(row)) = self.plugin_rows.borrow().get(id - CONFIGURE)
                 && row.installed
+                && !self.plugin_busy()
+                && row.profile.category == Category::Extension
+                && row.configurable
             {
-                if row.id == crate::plugins::PADDLE {
-                    return self.navigate(Page::Ocr);
-                }
-                if row.configurable {
-                    return self.send(Request::PluginSettings(row.id.clone()));
-                }
+                return self.send(Request::PluginSettings(row.id.clone()));
             }
             return Ok(());
         }
@@ -1235,26 +1354,23 @@ impl State {
             RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
                 return Ok(());
             }
-            OCR_PADDLE | OCR_WINDOWS | OCR_FALLBACK
-                if self.plugin_access_error.is_some()
-                    || !self.installed_paddle().is_some_and(|tool| tool.enabled) =>
-            {
-                return Ok(());
-            }
-            OCR_FALLBACK if self.settings.borrow().ocr_engine != OcrEngine::PaddleOcr => {
-                return Ok(());
-            }
-            OCR_PADDLE => Request::Engine(OcrEngine::PaddleOcr),
-            OCR_WINDOWS => Request::Engine(OcrEngine::Windows),
-            OCR_FALLBACK => Request::Fallback,
-            OCR_MANAGE => {
-                self.filter.set(0);
-                self.plugin_page.set(0);
-                unsafe {
-                    SetWindowTextW(self.control(SEARCH), w!(""))?;
+            n if (OCR_ENGINE..OCR_ENGINE + ENGINES_PER_PAGE).contains(&n) => {
+                let rows = self.plugin_rows.borrow();
+                let Some(Some(p)) = rows.get(n - OCR_ENGINE) else {
+                    return Ok(());
+                };
+                if self.page.get() != Page::Ocr
+                    || self.plugin_access_error.is_some()
+                    || !p.installed
+                    || self.plugin_row_busy(&p.id)
+                {
+                    return Ok(());
                 }
-                return self.navigate(Page::Extensions);
+                Request::Engine(OcrEngine::plugin(&p.id))
             }
+            OCR_WINDOWS => Request::Engine(OcrEngine::Windows),
+            OCR_FALLBACK if self.active_engine(&self.settings.borrow()) => Request::Fallback,
+            OCR_FALLBACK => return Ok(()),
             2 => return self.close(),
             PREVIOUS | NEXT => {
                 let page = self.plugin_page.get();
@@ -1268,7 +1384,7 @@ impl State {
             RELOAD_LOCAL
                 if !crate::plugins::development()
                     || self.plugin_access_error.is_some()
-                    || self.plugin_busy.get() =>
+                    || self.plugin_busy() =>
             {
                 return Ok(());
             }
@@ -1309,19 +1425,26 @@ impl State {
                 return Ok(());
             }
             n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
-                if self.plugin_access_error.is_some() || self.plugin_busy.get() {
+                if self.plugin_access_error.is_some() {
                     return Ok(());
                 }
                 let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
                     return Ok(());
                 };
+                // Only the plugin worker is exclusive. Pinning and toggling
+                // other installed extensions are local settings changes.
+                if (self.plugin_busy() && (n - PLUGIN).is_multiple_of(3))
+                    || self.plugin_row_busy(&p.id)
+                {
+                    return Ok(());
+                }
                 match (n - PLUGIN) % 3 {
                     0 if !p.installed && !crate::plugins::development() => {
                         Request::Plugin(Command::Download(p.id))
                     }
                     0 if p.installed => {
                         let dev = crate::plugins::development();
-                        if dev && !p.tool.enabled {
+                        if dev && (!p.tool.enabled || p.profile.category == Category::Ocr) {
                             return Ok(());
                         }
                         let mut rect = RECT::default();
@@ -1337,10 +1460,15 @@ impl State {
                         })?;
                         return self.plugin_choice(p, choice, dev);
                     }
-                    1 if p.installed && p.tool.enabled && p.id != crate::plugins::PADDLE => {
+                    1 if p.installed
+                        && p.tool.enabled
+                        && p.profile.category == Category::Extension =>
+                    {
                         Request::PluginToggle(p.id, true)
                     }
-                    2 if p.installed => Request::PluginToggle(p.id, false),
+                    2 if p.installed && p.profile.category == Category::Extension => {
+                        Request::PluginToggle(p.id, false)
+                    }
                     _ => return Ok(()),
                 }
             }
@@ -1394,7 +1522,13 @@ impl State {
             TOGGLE..RESET => {
                 let pin = id >= PIN;
                 let key = id - if pin { PIN } else { TOGGLE };
-                if !self
+                if key == 0 {
+                    if self.page.get() != Page::Ocr
+                        || (pin && !self.settings.borrow().extensions.ocr.enabled)
+                    {
+                        return Ok(());
+                    }
+                } else if !self
                     .items
                     .borrow()
                     .iter()
@@ -1413,6 +1547,9 @@ impl State {
         self.send(request)
     }
     fn close(&self) -> Result<()> {
+        if self.download.borrow().is_some() {
+            return self.finish_download_prompt(false);
+        }
         for id in [DIRECTORY, LIMIT, DAYS, CAPACITY] {
             self.commit(id)?;
         }
@@ -1567,6 +1704,407 @@ mod tests {
 
     use crate::pin::export_preview;
 
+    fn plugin_panel() -> Result<Window> {
+        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+        static REGISTER: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+        REGISTER
+            .get_or_init(|| Window::register(instance))
+            .clone()?;
+        let panel = Window::new_with_role(instance, HWND::default(), false, None)?;
+        panel.0.page.set(Page::Extensions);
+        Ok(panel)
+    }
+
+    fn catalog_rows() -> Vec<crate::plugins::Row> {
+        [
+            (
+                "st.paddleocr",
+                "PaddleOCR",
+                "离线识别中英文，为取词、图片翻译和 F7 提供文字",
+            ),
+            ("st.qrcode", "二维码识别", "在本机读取截图中的二维码"),
+            (
+                "st.textpick",
+                "截图取词",
+                "F6 在截图上拖选复制文字，本机识别",
+            ),
+            (
+                "st.translate",
+                "AI 翻译",
+                "截图翻译、划词翻译和输入框原位替换",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, name, description)| crate::plugins::Row {
+            profile: crate::plugins::Profile::legacy(id),
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            version: semver::Version::new(0, 1, 0),
+            installed: false,
+            configurable: false,
+            update: false,
+            rollback: false,
+            tool: Default::default(),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn ocr_page_routes_downloads_and_selects_new_engines() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut settings = Settings::default();
+        let mut rows = catalog_rows();
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        assert_eq!(state.engines.borrow().len(), 1);
+        state.navigate(Page::Ocr)?;
+        assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
+        assert_eq!(control_text(state.control(PLUGIN)), "PaddleOCR，下载安装");
+        state.command(PLUGIN, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::Plugin(crate::plugins::Command::Download(
+                crate::plugins::PADDLE.into()
+            )))
+        );
+        if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+            export_preview(
+                state.surface.borrow().as_ref().unwrap(),
+                std::path::PathBuf::from(dir)
+                    .join("ocr-download.png")
+                    .into_os_string(),
+            );
+        }
+        rows[0].installed = true;
+        panel.sync_with_plugins(
+            &settings,
+            None,
+            rows.clone(),
+            "目录暂时不可用，已安装的插件仍可使用。",
+        )?;
+        if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+            export_preview(
+                state.surface.borrow().as_ref().unwrap(),
+                std::path::PathBuf::from(dir)
+                    .join("ocr-offline.png")
+                    .into_os_string(),
+            );
+        }
+        for i in 1..=ENGINES_PER_PAGE {
+            let mut engine = rows[0].clone();
+            engine.id = format!("st.engine-{i}");
+            engine.name = format!("Engine {i}");
+            engine.tool.enabled = false;
+            rows.push(engine);
+        }
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        state.command(NEXT, 0)?;
+        state.command(OCR_ENGINE, 0)?;
+        panel.next_request().unwrap().update(&mut settings)?;
+        assert_eq!(settings.ocr_engine.id(), Some("st.engine-3"));
+        assert!(settings.plugins["st.engine-3"].enabled);
+        state.navigate(Page::Extensions)?;
+        assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
+        assert_eq!(state.plugin_page.get(), 0);
+        assert_eq!(state.plugin_rows.borrow().iter().flatten().count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn extension_actions_pack_against_the_switch() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut rows = catalog_rows();
+        rows[0].installed = true;
+        rows[1].installed = true;
+        rows[1].version = semver::Version::new(1, 0, 0);
+        panel.sync_with_plugins(&Settings::default(), None, rows.clone(), "")?;
+        let index = |id: &str| {
+            state
+                .plugin_rows
+                .borrow()
+                .iter()
+                .position(|row| row.as_ref().is_some_and(|row| row.id == id))
+                .unwrap()
+        };
+        let center = |id| -> Result<i32> {
+            let mut rect = RECT::default();
+            unsafe {
+                let hwnd = state.control(id);
+                assert_ne!(GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+                GetWindowRect(hwnd, &mut rect)?;
+            }
+            Ok((rect.left + rect.right) / 2)
+        };
+        let right = center(PLUGIN + 3 * index("st.qrcode"))?;
+        if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+            export_preview(
+                state.surface.borrow().as_ref().unwrap(),
+                std::path::PathBuf::from(dir)
+                    .join("extension-actions.png")
+                    .into_os_string(),
+            );
+        }
+        // Filtering also moves the rows to different native control IDs.
+        unsafe {
+            SetWindowTextW(state.control(SEARCH), w!("st."))?;
+        }
+        assert!(
+            state
+                .plugin_rows
+                .borrow()
+                .iter()
+                .flatten()
+                .all(|r| r.id != "st.paddleocr")
+        );
+        let qr = index("st.qrcode");
+        assert_eq!(center(PLUGIN + 3 * qr)?, right);
+        let download = PLUGIN + 3 * index("st.textpick");
+        assert!((center(download)? - center(PLUGIN + 3 * qr + 2)?).abs() <= 1);
+        assert_eq!(control_text(state.control(download)), "截图取词，下载安装");
+        state.key(&MSG {
+            hwnd: state.control(download),
+            message: WM_MOUSEMOVE,
+            ..Default::default()
+        })?;
+        assert_eq!(state.hovered.get(), Some(download));
+        assert!(state.key(&MSG {
+            hwnd: state.control(download),
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_RETURN.0 as usize),
+            ..Default::default()
+        })?);
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::Plugin(crate::plugins::Command::Download(
+                "st.textpick".into()
+            )))
+        );
+        let middle = center(PLUGIN + 3 * qr + 1)?;
+        assert!(middle < right);
+        for row in &mut rows[2..] {
+            row.installed = true;
+            row.configurable = true;
+        }
+        rows[3].tool.enabled = false;
+        panel.sync_with_plugins(&Settings::default(), None, rows, "")?;
+        let pick = index("st.textpick");
+        assert_eq!(center(PLUGIN + 3 * pick + 1)?, middle);
+        assert!(((middle - center(CONFIGURE + pick)?) - (right - middle)).abs() <= 1);
+        assert_eq!(center(CONFIGURE + index("st.translate"))?, middle);
+        Ok(())
+    }
+
+    #[test]
+    fn download_progress_follows_only_the_active_plugin() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut rows = catalog_rows();
+        rows[0].installed = true;
+        rows[1].version = semver::Version::new(1, 0, 0);
+        rows[0] = rows[2].clone();
+        rows[0].id = "st.demo".into();
+        rows[0].name = "本地扩展".into();
+        rows[0].installed = true;
+        let activity = PluginActivity::Row("st.qrcode".into(), "下载中…");
+        panel.set_plugin_activity(Some(&activity));
+        panel.sync_with_plugins(
+            &Settings::default(),
+            None,
+            rows.clone(),
+            "正在下载并校验 二维码识别 v1.0.0…",
+        )?;
+        let visible =
+            |id| unsafe { GetWindowLongW(state.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        let check = || {
+            let dc = state.surface.borrow().as_ref().unwrap().dc;
+            let mut client = RECT::default();
+            unsafe { GetClientRect(panel.hwnd(), &mut client).unwrap() };
+            let px = |dip: i32| (dip as f32 * client.right as f32 / WIDTH as f32).round() as i32;
+            let theme = state.theme.get();
+            for (index, row) in state.plugin_rows.borrow().iter().enumerate() {
+                if let Some(row) = row
+                    && !row.installed
+                {
+                    let color = if row.id == "st.qrcode" {
+                        theme.tint
+                    } else {
+                        theme.bg
+                    };
+                    assert_eq!(
+                        unsafe { GetPixel(dc, px(713), px(167 + 58 * index as i32)) },
+                        crate::popup::color(color),
+                        "{}",
+                        row.id
+                    );
+                    assert!(!visible(PLUGIN + 3 * index));
+                }
+            }
+        };
+        check();
+        if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+            export_preview(
+                state.surface.borrow().as_ref().unwrap(),
+                std::path::PathBuf::from(dir)
+                    .join("plugin-downloading.png")
+                    .into_os_string(),
+            );
+        }
+        let demo = state
+            .plugin_rows
+            .borrow()
+            .iter()
+            .position(|row| row.as_ref().is_some_and(|r| r.id == "st.demo"))
+            .unwrap();
+        let toggle = PLUGIN + 3 * demo + 2;
+        assert!(visible(toggle));
+        state.command(toggle, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::PluginToggle("st.demo".into(), false))
+        );
+        state.command(TAB + 3, 0)?;
+        check();
+        state.command(PLUGIN + 3, 0)?;
+        assert!(panel.next_request().is_none());
+        unsafe {
+            SetWindowTextW(state.control(SEARCH), w!("翻译"))?;
+        }
+        assert_eq!(state.plugin_rows.borrow().len(), 1);
+        check();
+        unsafe {
+            SetWindowTextW(state.control(SEARCH), w!("二维码"))?;
+        }
+        check();
+        panel.set_plugin_activity(None);
+        panel.sync_with_plugins(&Settings::default(), None, rows.clone(), "下载失败")?;
+        assert!(visible(PLUGIN));
+        state.command(PLUGIN, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::Plugin(crate::plugins::Command::Download(
+                "st.qrcode".into()
+            )))
+        );
+        rows[1].installed = true;
+        state.command(TAB, 0)?;
+        panel.set_plugin_activity(Some(&PluginActivity::Row("st.qrcode".into(), "更新中…")));
+        panel.sync_with_plugins(
+            &Settings::default(),
+            None,
+            rows.clone(),
+            "正在更新二维码识别…",
+        )?;
+        assert!(!visible(PLUGIN + 2));
+        state.command(PLUGIN + 2, 0)?;
+        assert!(panel.next_request().is_none());
+        panel.set_plugin_activity(None);
+        panel.sync_with_plugins(&Settings::default(), None, rows, "更新完成")?;
+        assert!(visible(PLUGIN + 2));
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_confirmation_only_dispatches_an_explicit_accept() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let rows = catalog_rows();
+        let visible =
+            |id| unsafe { GetWindowLongW(state.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        let key = |id, vk: VIRTUAL_KEY| {
+            state.key(&MSG {
+                hwnd: state.control(id),
+                message: WM_KEYDOWN,
+                wParam: WPARAM(vk.0 as usize),
+                ..Default::default()
+            })
+        };
+        for (index, appearance, update, file) in [
+            (3, Appearance::Light, false, "install"),
+            (0, Appearance::Dark, false, "paddle"),
+            (1, Appearance::Light, true, "update"),
+            (2, Appearance::Dark, true, "long"),
+        ] {
+            let settings = Settings {
+                appearance,
+                ..Default::default()
+            };
+            let mut items = rows.clone();
+            let row = &mut items[index];
+            row.installed = update;
+            row.update = update;
+            state.page.set(if index == 0 {
+                Page::Ocr
+            } else {
+                Page::Extensions
+            });
+            let mut prompt = DownloadPrompt {
+                profile: row.profile,
+                id: row.id.clone(),
+                name: row.name.clone(),
+                description: row.description.clone(),
+                version: if update {
+                    semver::Version::new(1, 0, 0)
+                } else {
+                    row.version.clone()
+                },
+                current: update.then(|| row.version.clone()),
+                size: if index == 0 { 25228716 } else { 327727 },
+                sha256: "0".repeat(64),
+            };
+            if file == "long" {
+                prompt.description = "这是一段很长的简介".repeat(10);
+            }
+            panel.sync_with_plugins(&settings, None, items, "目录已刷新，共 4 个兼容插件")?;
+            panel.confirm_download(prompt)?;
+            assert!(
+                visible(DOWNLOAD_CANCEL) && visible(DOWNLOAD_ACCEPT) && visible(DOWNLOAD_CLOSE)
+            );
+            assert!(!visible(SEARCH) && !visible(NAV));
+            unsafe {
+                for (from, to) in [
+                    (DOWNLOAD_CANCEL, DOWNLOAD_ACCEPT),
+                    (DOWNLOAD_ACCEPT, DOWNLOAD_CLOSE),
+                    (DOWNLOAD_CLOSE, DOWNLOAD_CANCEL),
+                ] {
+                    assert_eq!(
+                        GetNextDlgTabItem(panel.hwnd(), Some(state.control(from)), false)?,
+                        state.control(to)
+                    );
+                }
+            }
+            state.command(NAV, 0)?;
+            assert!(panel.showing_plugins());
+            assert!(panel.next_request().is_none());
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir)
+                        .join(format!("plugin-{file}.png"))
+                        .into_os_string(),
+                );
+            }
+            match file {
+                "install" => assert!(key(DOWNLOAD_CANCEL, VK_RETURN)?),
+                "paddle" => assert!(key(DOWNLOAD_ACCEPT, VK_ESCAPE)?),
+                "update" => {
+                    assert!(key(DOWNLOAD_ACCEPT, VK_RETURN)?);
+                    let Some(Request::DownloadConfirmed(download)) = panel.next_request() else {
+                        panic!()
+                    };
+                    assert_eq!(download.id, "st.qrcode");
+                    assert_eq!(download.version, semver::Version::new(1, 0, 0));
+                }
+                _ => state.command(DOWNLOAD_CLOSE, 0)?,
+            }
+            assert_eq!(visible(SEARCH), index != 0);
+            assert!(!visible(DOWNLOAD_ACCEPT));
+            assert!(panel.next_request().is_none());
+        }
+        Ok(())
+    }
+
     thread_local! {
         pub(super) static OPENED_URL: Cell<Option<String>> = const { Cell::new(None) };
     }
@@ -1629,39 +2167,31 @@ mod tests {
                 );
                 panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
             }
-            for (i, row) in manager.rows(&s).into_iter().take(PER_PAGE).enumerate() {
+            panel.0.navigate(Page::Ocr)?;
+            assert!(visible(OCR_ENGINE) && visible(OCR_WINDOWS) && visible(OCR_FALLBACK));
+            panel.0.command(OCR_WINDOWS, 0)?;
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Engine(OcrEngine::Windows))
+            );
+            panel.0.command(OCR_FALLBACK, 0)?;
+            assert_eq!(panel.next_request(), Some(Request::Fallback));
+            panel.0.navigate(Page::Extensions)?;
+            let extensions = manager
+                .rows(&s)
+                .into_iter()
+                .filter(|p| p.profile.category == Category::Extension)
+                .collect::<Vec<_>>();
+            for (i, row) in extensions.iter().take(PER_PAGE).enumerate() {
                 let button = PLUGIN + i * 3;
                 assert!(visible(button));
-                let engine = row.id == crate::plugins::PADDLE;
-                assert_eq!(visible(CONFIGURE + i), row.configurable || engine);
-                if engine {
-                    assert!(!visible(button + 1));
-                    panel.0.command(CONFIGURE + i, 0)?;
-                    assert!(visible(OCR_PADDLE) && visible(OCR_WINDOWS) && visible(OCR_FALLBACK));
-                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
-                        export_preview(
-                            panel.0.surface.borrow().as_ref().unwrap(),
-                            std::path::PathBuf::from(dir)
-                                .join("ocr-dev.png")
-                                .into_os_string(),
-                        );
-                    }
-                    panel.0.command(OCR_WINDOWS, 0)?;
-                    assert_eq!(
-                        panel.next_request(),
-                        Some(Request::Engine(OcrEngine::Windows))
-                    );
-                    panel.0.command(OCR_FALLBACK, 0)?;
-                    assert_eq!(panel.next_request(), Some(Request::Fallback));
-                    panel.0.command(OCR_MANAGE, 0)?;
-                    assert!(visible(PLUGIN));
-                }
+                assert_eq!(visible(CONFIGURE + i), row.configurable);
                 assert_eq!(
                     control_text(panel.0.control(button)),
                     format!("{}，更多操作", row.name)
                 );
                 let menu = CreatePopupMenu()?;
-                plugin_menu(menu, &row, true)?;
+                plugin_menu(menu, row, true)?;
                 assert_eq!(GetMenuItemCount(Some(menu)), 1);
                 let mut label = [0; 32];
                 let len = GetMenuStringW(menu, 0, Some(&mut label), MF_BYPOSITION);
@@ -1672,10 +2202,12 @@ mod tests {
                 let choice = GetMenuItemID(menu, 0);
                 DestroyMenu(menu)?;
                 panel.0.plugin_choice(row.clone(), choice as usize, true)?;
-                assert_eq!(panel.next_request(), Some(Request::PluginImage(row.id)));
+                assert_eq!(
+                    panel.next_request(),
+                    Some(Request::PluginImage(row.id.clone()))
+                );
             }
-            if let Some(i) = manager
-                .rows(&s)
+            if let Some(i) = extensions
                 .iter()
                 .position(|r| r.id == "st.textpick" && r.configurable)
             {
@@ -1718,7 +2250,7 @@ mod tests {
                 assert!(!editor.values.contains_key("ocr_engine"));
                 panel.edit_plugin(editor)?;
                 assert_eq!(panel.0.editor_load.get(), EditorLoad::Idle);
-                assert!(!panel.0.plugin_busy.get());
+                assert!(!panel.0.plugin_busy());
                 assert!(visible(SAVE) && !visible(TEST));
                 if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
                     export_preview(
@@ -1742,7 +2274,7 @@ mod tests {
                 assert_eq!(reopened.values["multi_pick"], "true");
                 assert_eq!(reopened.values["auto_copy"], "true");
             }
-            if let Some(i) = manager.rows(&s).iter().position(|r| r.id == "st.translate") {
+            if let Some(i) = extensions.iter().position(|r| r.id == "st.translate") {
                 panel.0.command(CONFIGURE + i, 0)?;
                 assert_eq!(
                     panel.next_request(),
@@ -2016,7 +2548,7 @@ mod tests {
                 {
                     click(NAV + i);
                     assert_eq!(panel.0.page.get() as usize, i);
-                    if i == Page::Extensions as usize {
+                    if i == Page::Extensions as usize || i == Page::Ocr as usize {
                         assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
                     }
                     assert!(panel.next_request().is_none());
@@ -2217,7 +2749,7 @@ mod tests {
             click(CLIPBOARD);
             assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
             click(NAV + 3);
-            assert!(visible(PIN) && visible(TOGGLE + 4));
+            assert!(!visible(PIN) && visible(TOGGLE + 4));
             assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
             assert!(GetDlgItem(Some(hwnd), RELOAD_LOCAL as i32).is_err());
             click(NAV + 3);
@@ -2234,6 +2766,9 @@ mod tests {
             click(TOGGLE + 4);
             assert_eq!(panel.next_request(), Some(Request::Toggle(4)));
             SetWindowTextW(control(SEARCH), w!("OCR"))?;
+            assert!(!visible(PIN));
+            click(NAV + Page::Ocr as usize);
+            assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
             click(PIN);
             assert_eq!(panel.next_request(), Some(Request::Pin(0)));
             settings.extensions.ocr.enabled = false;
@@ -2242,6 +2777,7 @@ mod tests {
             assert!(visible(TOGGLE) && !visible(PIN));
             assert!(panel.next_request().is_none());
             let row = crate::plugins::Row {
+                profile: crate::plugins::Profile::legacy("st.qrcode"),
                 id: "st.qrcode".into(),
                 configurable: false,
                 name: "二维码识别".into(),
@@ -2254,29 +2790,25 @@ mod tests {
             };
             // A catalog entry alone must never appear as an installed engine.
             click(NAV + Page::Ocr as usize);
-            let mut paddle = crate::plugins::Row {
-                id: crate::plugins::PADDLE.into(),
-                name: "PaddleOCR".into(),
-                installed: false,
-                ..row.clone()
-            };
+            let mut paddle = catalog_rows().remove(0);
             let mut ocr = settings.clone();
+            ocr.extensions.ocr.enabled = true;
             ocr.ocr_engine = OcrEngine::PaddleOcr;
             let check_windows = || {
-                assert!(visible(OCR_WINDOWS) && visible(OCR_MANAGE));
+                assert!(visible(OCR_WINDOWS));
                 assert_eq!(control_text(control(OCR_WINDOWS)), "Windows OCR，已选中");
                 assert!(!visible(OCR_FALLBACK));
             };
             panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
-            assert!(!visible(OCR_PADDLE));
+            assert!(!visible(OCR_ENGINE));
             check_windows();
-            panel.0.command(OCR_PADDLE, 0)?;
+            panel.0.command(OCR_ENGINE, 0)?;
             panel.0.command(OCR_FALLBACK, 0)?;
             assert!(panel.next_request().is_none());
             paddle.installed = true;
             panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
-            assert!(visible(OCR_PADDLE) && visible(OCR_FALLBACK));
-            assert_eq!(control_text(control(OCR_PADDLE)), "PaddleOCR，已选中");
+            assert!(visible(OCR_ENGINE) && visible(OCR_FALLBACK));
+            assert_eq!(control_text(control(OCR_ENGINE)), "PaddleOCR，已选中");
             if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
                 export_preview(
                     panel.0.surface.borrow().as_ref().unwrap(),
@@ -2288,23 +2820,22 @@ mod tests {
             click(OCR_WINDOWS);
             panel.next_request().unwrap().update(&mut ocr)?;
             panel.sync_with_plugins(&ocr, None, vec![paddle.clone()], "")?;
-            assert!(visible(OCR_PADDLE));
+            assert!(visible(OCR_ENGINE));
             check_windows();
-            click(OCR_PADDLE);
+            click(OCR_ENGINE);
             panel.next_request().unwrap().update(&mut ocr)?;
             paddle.tool.enabled = false;
             panel.sync_with_plugins(&ocr, None, vec![paddle], "")?;
-            assert!(!visible(OCR_PADDLE));
+            assert!(visible(OCR_ENGINE));
             check_windows();
             panel.sync(&ocr, None)?;
-            assert!(!visible(OCR_PADDLE));
+            assert!(!visible(OCR_ENGINE));
             check_windows();
             assert_eq!(ocr.ocr_engine, OcrEngine::PaddleOcr);
-            click(OCR_MANAGE);
+            click(NAV + Page::Extensions as usize);
             assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
             SetWindowTextW(control(SEARCH), w!(""))?;
-            // Seven real entries fit on one page. Add a catalog entry to check
-            // that paging and row actions still work without placeholders.
+            // Fill the first page before testing the next page.
             #[cfg(not(feature = "legacy-tools"))]
             {
                 let mut plugins = vec![row.clone()];
@@ -2318,6 +2849,7 @@ mod tests {
                     ("st.translate", "AI 翻译", "翻译截图或选中的文字"),
                 ] {
                     plugins.push(crate::plugins::Row {
+                        profile: crate::plugins::Profile::legacy(id),
                         id: id.into(),
                         name: name.into(),
                         description: description.into(),
@@ -2329,7 +2861,7 @@ mod tests {
                 }
                 panel.sync_with_plugins(&settings, None, plugins.clone(), "")?;
                 assert!(!visible(NEXT) && !visible(PREVIOUS));
-                click(PLUGIN + 5 * 3);
+                click(PLUGIN + 3 * 3);
                 assert_eq!(
                     panel.next_request(),
                     Some(Request::Plugin(crate::plugins::Command::Download(
@@ -2337,6 +2869,13 @@ mod tests {
                     )))
                 );
                 let mut extended = plugins.clone();
+                for id in ["st.a", "st.b"] {
+                    extended.push(crate::plugins::Row {
+                        id: id.into(),
+                        installed: false,
+                        ..row.clone()
+                    });
+                }
                 extended.push(crate::plugins::Row {
                     id: "st.demo".into(),
                     name: "示例插件".into(),
@@ -2364,9 +2903,9 @@ mod tests {
                 click(TAB + 3);
                 assert!(visible(RESET) && !visible(PLUGIN));
                 click(RESET);
-                assert!(visible(TOGGLE) && visible(TOGGLE + 4));
+                assert!(!visible(TOGGLE) && visible(TOGGLE + 4));
                 assert_eq!(
-                    panel.0.plugin_rows.borrow()[3].as_ref().unwrap().id,
+                    panel.0.plugin_rows.borrow()[2].as_ref().unwrap().id,
                     "st.textpick"
                 );
                 if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {

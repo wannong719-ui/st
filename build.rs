@@ -129,7 +129,7 @@ fn svg_icon(name: &str) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    for name in ["github", "settings", "pin", "textpick"] {
+    for name in ["github", "settings", "pin", "textpick", "download"] {
         svg_icon(name)?;
     }
     for path in [

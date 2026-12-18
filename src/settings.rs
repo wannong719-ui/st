@@ -34,12 +34,32 @@ impl Appearance {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OcrEngine {
     #[default]
     PaddleOcr,
     Windows,
+    #[serde(untagged)]
+    Plugin(String),
+}
+
+impl OcrEngine {
+    pub fn plugin(id: &str) -> Self {
+        if id == crate::plugins::PADDLE {
+            Self::PaddleOcr
+        } else {
+            Self::Plugin(id.into())
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Windows => None,
+            Self::PaddleOcr => Some(crate::plugins::PADDLE),
+            Self::Plugin(id) => Some(id),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -282,7 +302,7 @@ impl Drop for SingleInstance {
 }
 
 mod window;
-pub use window::{Page, Request, WM_SETTINGS_REQUEST, Window};
+pub use window::{Page, PluginActivity, Request, WM_SETTINGS_REQUEST, Window};
 
 #[cfg(test)]
 mod tests {

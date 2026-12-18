@@ -199,8 +199,12 @@ impl Actions {
 
     fn icon(&self, action: Action) -> Action {
         match action {
-            Action::Plugin(i) if self.plugin_id(i) == Some("st.textpick") => Action::TextPick,
-            Action::Plugin(i) if self.plugin_id(i) == Some("st.translate") => Action::Translate,
+            Action::Plugin(i) => match self.plugins.get(i).map(|p| p.icon) {
+                Some(crate::plugins::Icon::Textpick) => Action::TextPick,
+                Some(crate::plugins::Icon::Translate) => Action::Translate,
+                Some(crate::plugins::Icon::Ocr) => Action::Recognize,
+                _ => action,
+            },
             _ => action,
         }
     }
@@ -493,6 +497,18 @@ pub fn draw(
             x: (button.left + button.right) * 0.5,
             y: (button.top + button.bottom) * 0.5,
         };
+        if let Action::Plugin(i) = action
+            && layout
+                .actions
+                .plugins
+                .get(i)
+                .is_some_and(|p| p.icon == crate::plugins::Icon::Extension)
+        {
+            for (x, y) in [(-8., -8.), (2., -8.), (-8., 2.), (2., 2.)] {
+                icon.path(&[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.), (x, y)]);
+            }
+            continue;
+        }
         icon.draw(if active {
             Action::Draw(buttons.tool.unwrap())
         } else {
@@ -878,11 +894,13 @@ mod tests {
     fn plugin_actions_keep_identity_across_pin_states() {
         let tools = vec![
             crate::plugins::Shortcut {
+                icon: crate::plugins::Profile::legacy("st.a").icon,
                 id: "st.a".into(),
                 name: "插件 A".into(),
                 pinned: false,
             },
             crate::plugins::Shortcut {
+                icon: crate::plugins::Profile::legacy("st.translate").icon,
                 id: "st.translate".into(),
                 name: "插件 B".into(),
                 pinned: true,

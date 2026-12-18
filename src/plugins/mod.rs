@@ -85,6 +85,59 @@ pub fn development() -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Extension,
+    Ocr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Icon {
+    Extension,
+    Ocr,
+    Translate,
+    Textpick,
+    Qrcode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub category: Category,
+    pub icon: Icon,
+    pub default_enabled: bool,
+}
+
+impl Profile {
+    // Only packages predating signed presentation fields need ID-based defaults.
+    pub fn legacy(id: &str) -> Self {
+        let icon = match id {
+            PADDLE => Icon::Ocr,
+            "st.translate" => Icon::Translate,
+            "st.textpick" => Icon::Textpick,
+            "st.qrcode" => Icon::Qrcode,
+            _ => Icon::Extension,
+        };
+        Self {
+            category: if id == PADDLE {
+                Category::Ocr
+            } else {
+                Category::Extension
+            },
+            icon,
+            default_enabled: true,
+        }
+    }
+
+    fn tool(self, settings: &Settings, id: &str) -> Tool {
+        settings.plugins.get(id).copied().unwrap_or(Tool {
+            enabled: self.default_enabled,
+            ..Tool::default()
+        })
+    }
+}
+
 #[derive(Clone, Deserialize, serde::Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -97,6 +150,23 @@ pub struct Manifest {
     platform: String,
     action: String,
     executable_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<Category>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<Icon>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_enabled: Option<bool>,
+}
+
+impl Manifest {
+    fn profile(&self) -> Profile {
+        let legacy = Profile::legacy(&self.id);
+        Profile {
+            category: self.category.unwrap_or(legacy.category),
+            icon: self.icon.unwrap_or(legacy.icon),
+            default_enabled: self.default_enabled.unwrap_or(true),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -118,24 +188,44 @@ fn catalog(bytes: &[u8]) -> Result<BTreeMap<String, Release>> {
         .split_at_checked(package::SIGNATURE_BYTES)
         .ok_or_else(|| error("插件目录不完整"))?;
     package::verify(data, sig)?;
+    parse_index(data)
+}
+
+fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
     #[derive(Deserialize)]
     struct Index {
         schema_version: u32,
         plugins: Vec<Release>,
+        // Older clients reject unknown manifest fields, but ignore additional arrays.
+        #[serde(default)]
+        plugins_v2: Vec<serde_json::Value>,
     }
     let index: Index = serde_json::from_slice(data).map_err(error)?;
     if index.schema_version != 1 {
         return Err(error("插件目录需要新版 ST"));
     }
     let mut items = BTreeMap::new();
-    for r in index.plugins {
-        if !valid_id(&r.manifest.id) || r.sha256.len() != 64 || r.size > package::MAX_PACKAGE {
-            return Err(error("插件目录条目无效"));
-        }
-        if package::validate(&r.manifest).is_ok()
-            && items.insert(r.manifest.id.clone(), r).is_some()
-        {
-            return Err(error("插件目录存在重复 ID"));
+    let modern = index
+        .plugins_v2
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<Release>(value).ok());
+    for group in [index.plugins, modern.collect()] {
+        let mut seen = std::collections::BTreeSet::new();
+        for r in group {
+            let id = &r.manifest.id;
+            if !valid_id(id) || r.sha256.len() != 64 || r.size > package::MAX_PACKAGE {
+                return Err(error("插件目录条目无效"));
+            }
+            if !seen.insert(id.clone()) {
+                return Err(error("插件目录存在重复 ID"));
+            }
+            if package::validate(&r.manifest).is_ok()
+                && items
+                    .get(id)
+                    .is_none_or(|old: &Release| old.manifest.version < r.manifest.version)
+            {
+                items.insert(id.clone(), r);
+            }
         }
     }
     Ok(items)
@@ -155,12 +245,32 @@ pub struct Manager {
 // or rollback may have changed the active plugins in the meantime.
 pub struct Catalog(BTreeMap<String, Release>);
 
+// Bind the confirmation to the exact signed release, even if the catalog
+// refresh completes while the user is reading the prompt.
+#[derive(Debug, PartialEq)]
+pub struct DownloadPrompt {
+    pub profile: Profile,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: Version,
+    pub current: Option<Version>,
+    pub size: usize,
+    pub(crate) sha256: String,
+}
+
+impl DownloadPrompt {
+    pub fn activates_engine(&self) -> bool {
+        self.profile.category == Category::Ocr
+            && self.profile.default_enabled
+            && self.current.is_none()
+    }
+}
+
 fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
     match network::get(host, path, limit)? {
         network::Response::Body(body) => Ok(body),
-        network::Response::Status(404) => {
-            Err(error("GitHub 上暂时找不到该文件，请稍后重新进入扩展管理"))
-        }
+        network::Response::Status(404) => Err(error("GitHub 上暂时找不到该文件，请稍后重试")),
         network::Response::Status(status) => Err(error(format!("GitHub 返回 HTTP {status}"))),
     }
 }
@@ -209,12 +319,14 @@ pub enum Outcome {
 
 #[derive(Clone)]
 pub struct Shortcut {
+    pub icon: Icon,
     pub id: String,
     pub name: String,
     pub pinned: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub profile: Profile,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -250,6 +362,57 @@ impl Manager {
             updated.catalog = std::mem::take(&mut self.catalog);
         }
         *self = updated;
+    }
+
+    // Only a fresh installation applies the package default. Preserve user choices on upgrades.
+    pub fn install_settings(&self, previous: &Self, current: &Settings) -> Option<Settings> {
+        use crate::settings::OcrEngine;
+        let mut next = current.clone();
+        if let Some(m) = self
+            .installed
+            .values()
+            .find(|m| !previous.installed.contains_key(&m.id))
+        {
+            let profile = m.profile();
+            next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
+            if profile.category == Category::Ocr && profile.default_enabled {
+                next.ocr_engine = OcrEngine::plugin(&m.id);
+            }
+        } else if let Some(id) = current.ocr_engine.id()
+            && previous.is_engine(id)
+            && !self.is_engine(id)
+        {
+            next.ocr_engine = OcrEngine::Windows;
+        } else {
+            // Older installations may not yet have an explicit preference.
+            let old = previous.installed.values().find(|old| {
+                !current.plugins.contains_key(&old.id)
+                    && self.installed.get(&old.id).is_some_and(|new| {
+                        new.profile().default_enabled != old.profile().default_enabled
+                    })
+            })?;
+            next.plugins
+                .insert(old.id.clone(), old.profile().tool(current, &old.id));
+        }
+        Some(next)
+    }
+
+    fn profile(&self, id: &str) -> Option<Profile> {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.plugins.get(id).map(development::Plugin::profile);
+        }
+        self.installed.get(id).map(Manifest::profile)
+    }
+
+    pub fn is_engine(&self, id: &str) -> bool {
+        self.profile(id)
+            .is_some_and(|p| p.category == Category::Ocr)
+    }
+
+    pub fn enabled(&self, id: &str, settings: &Settings) -> bool {
+        self.profile(id)
+            .is_some_and(|p| p.tool(settings, id).enabled)
     }
 
     pub(crate) fn directory() -> Result<PathBuf> {
@@ -341,6 +504,7 @@ impl Manager {
                     .map(|r| &r.manifest),
             )
             .map(|m| Row {
+                profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
                 description: m.description.clone(),
@@ -352,27 +516,35 @@ impl Manager {
                     .get(&m.id)
                     .is_some_and(|r| r.manifest.version > m.version),
                 rollback: self.backups.contains(&m.id),
-                tool: s.plugins.get(&m.id).copied().unwrap_or_default(),
+                tool: m.profile().tool(s, &m.id),
             })
             .collect()
     }
 
-    pub fn download_prompt(&self, id: &str) -> Option<String> {
+    pub fn download_prompt(&self, id: &str) -> Option<DownloadPrompt> {
         let candidate = self.catalog.get(id)?;
         let m = &candidate.manifest;
-        Some(format!(
-            "下载安装「{}」v{}（{:.1} KiB）？\n\n{}\n\n适用于 Windows x64。调用时会将选区或所选图片传给插件，返回文字。插件以普通用户权限运行，未使用沙箱。",
-            m.name,
-            m.version,
-            candidate.size as f64 / 1024.,
-            m.description
-        ))
+        let current = self.installed.get(id).map(|p| p.version.clone());
+        if current.as_ref().is_some_and(|v| *v >= m.version) {
+            return None;
+        }
+        Some(DownloadPrompt {
+            profile: m.profile(),
+            id: m.id.clone(),
+            name: m.name.clone(),
+            description: m.description.clone(),
+            version: m.version.clone(),
+            current,
+            size: candidate.size,
+            sha256: candidate.sha256.clone(),
+        })
     }
 
     pub fn shortcuts(&self, s: &Settings) -> Vec<Shortcut> {
-        let make = |id: &String, name: &String| {
-            let tool = s.plugins.get(id).copied().unwrap_or_default();
-            (tool.enabled && id != PADDLE).then(|| Shortcut {
+        let make = |id: &String, name: &String, profile: Profile| {
+            let tool = profile.tool(s, id);
+            (tool.enabled && profile.category == Category::Extension).then(|| Shortcut {
+                icon: profile.icon,
                 id: id.clone(),
                 name: name.clone(),
                 pinned: tool.pinned,
@@ -383,12 +555,12 @@ impl Manager {
             return local
                 .plugins
                 .values()
-                .filter_map(|p| make(&p.id, &p.name))
+                .filter_map(|p| make(&p.id, &p.name, p.profile()))
                 .collect();
         }
         self.installed
             .values()
-            .filter_map(|m| make(&m.id, &m.name))
+            .filter_map(|m| make(&m.id, &m.name, m.profile()))
             .collect()
     }
 
@@ -430,11 +602,7 @@ impl Manager {
     }
 
     pub fn can_translate(&self, settings: &Settings) -> bool {
-        self.configurable("st.translate")
-            && settings
-                .plugins
-                .get("st.translate")
-                .is_none_or(|tool| tool.enabled)
+        self.configurable("st.translate") && self.enabled("st.translate", settings)
     }
 
     pub fn translate_selection(&self, request: crate::selection::Request) -> Result<Outcome> {
@@ -551,7 +719,7 @@ impl Manager {
                 let r = self
                     .catalog
                     .get(&id)
-                    .ok_or_else(|| error("插件目录已变化，请重新进入扩展管理"))?
+                    .ok_or_else(|| error("插件目录已变化，请重新打开当前页面"))?
                     .clone();
                 let bytes = get("github.com", &r.path(), r.size)?;
                 self.install(dir, bytes, Some(&r), false)?

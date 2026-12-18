@@ -78,13 +78,19 @@ try {
     $indexPath = Join-Path $OutputDirectory 'index.json'
     $sigPath = Join-Path $OutputDirectory 'index.sig'
     $plugins = @()
+    $index = [ordered]@{schema_version=1}
     if (Test-Path -LiteralPath $indexPath) {
         $old = [IO.File]::ReadAllBytes($indexPath)
         if (!$rsa.VerifyData($old,[IO.File]::ReadAllBytes($sigPath),'SHA256',[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw '原目录签名无效' }
-        $plugins = @((ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($old))).plugins | Where-Object { $_.manifest.id -ne $Id })
+        $index = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($old)) -AsHashtable
+        if ($index.schema_version -ne 1) { throw '目录版本不兼容' }
+        $plugins = @($index.plugins | Where-Object { $_.manifest.id -ne $Id })
     }
     $plugins += [ordered]@{manifest=$manifest;sha256=(Get-PluginHash $bytes);size=$bytes.Length}
-    [byte[]]$catalog = ConvertTo-PluginJson ([ordered]@{schema_version=1;plugins=$plugins})
+    # Preserve newer signed entries when building a legacy package.
+    $index.plugins = $plugins
+    [byte[]]$catalog = ConvertTo-PluginJson $index
+    if ($catalog.Length -gt 256KB) { throw '插件目录超过 256 KiB' }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory '.gitattributes'), "index.json -text`nindex.sig binary`n*.stplugin binary`n")
     [IO.File]::WriteAllBytes((Join-Path $OutputDirectory $file), $bytes)
     [IO.File]::WriteAllBytes($indexPath, $catalog)

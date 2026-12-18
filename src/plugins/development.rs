@@ -23,6 +23,9 @@ pub(super) struct Plugin {
     description: String,
     version: Version,
     executable: PathBuf,
+    category: Option<super::Category>,
+    icon: Option<super::Icon>,
+    default_enabled: Option<bool>,
     #[serde(default)]
     pub(super) configurable: bool,
 }
@@ -45,6 +48,9 @@ impl Manager {
         let mut plugins = BTreeMap::new();
         for p in config.plugins {
             package::validate_info(&p.id, &p.name, &p.description, &p.version)?;
+            if p.configurable && p.profile().category == super::Category::Ocr {
+                return Err(error("OCR 引擎需要使用 API 1"));
+            }
             if plugins.contains_key(&p.id) {
                 return Err(error(format!("重复的本地插件 ID：{}", p.id)));
             }
@@ -64,6 +70,14 @@ impl Manager {
 }
 
 impl Plugin {
+    pub(super) fn profile(&self) -> super::Profile {
+        let legacy = super::Profile::legacy(&self.id);
+        super::Profile {
+            category: self.category.unwrap_or(legacy.category),
+            icon: self.icon.unwrap_or(legacy.icon),
+            default_enabled: self.default_enabled.unwrap_or(true),
+        }
+    }
     pub(super) fn program(&self, root: &Path) -> Result<PathBuf> {
         let path = &self.executable;
         if !path
@@ -99,6 +113,7 @@ impl Catalog {
         self.plugins
             .values()
             .map(|p| Row {
+                profile: p.profile(),
                 id: p.id.clone(),
                 name: p.name.clone(),
                 description: p.description.clone(),
@@ -107,7 +122,7 @@ impl Catalog {
                 configurable: p.configurable,
                 update: false,
                 rollback: false,
-                tool: settings.plugins.get(&p.id).copied().unwrap_or_default(),
+                tool: p.profile().tool(settings, &p.id),
             })
             .collect()
     }
