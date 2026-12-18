@@ -27,11 +27,6 @@ use windows::{
 fn error(e: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, e.to_string())
 }
-pub(crate) fn available() -> bool {
-    User::current()
-        .and_then(|user| user.files(|| Ok(())))
-        .is_ok()
-}
 
 #[cfg(st_channel = "dev")]
 fn require_normal_user() -> Result<()> {
@@ -148,6 +143,7 @@ pub struct Manager {
     installed: BTreeMap<String, Manifest>,
     catalog: BTreeMap<String, Release>,
     backups: std::collections::BTreeSet<String>,
+    access_error: Option<&'static str>,
 }
 
 // Only the catalog crosses back from a background refresh. An installation
@@ -245,7 +241,9 @@ impl Manager {
 
     pub fn update_installed(&mut self, mut updated: Self) {
         // Keep a newer catalog if it arrived while a plugin task was running.
-        updated.catalog = std::mem::take(&mut self.catalog);
+        if self.access_error.is_none() {
+            updated.catalog = std::mem::take(&mut self.catalog);
+        }
         *self = updated;
     }
 
@@ -262,14 +260,41 @@ impl Manager {
         if let Some(path) = DEV_CONFIG.get() {
             return Self::local(path);
         }
-        // A missing UAC pair must not prevent the built-in tools from starting.
-        Ok(User::current()
-            .and_then(|user| user.files(|| Ok(Self::at(&Self::directory()?))))
-            .unwrap_or_default())
+        // Keep built-ins usable, but distinguish a failed load from a new store.
+        let user = match User::current() {
+            Ok(user) => user,
+            Err(err) => {
+                crate::log_error("获取插件普通用户权限失败", &err);
+                return Ok(Self {
+                    access_error: Some(
+                        "无法获取同一账户的普通用户权限，请在「常规」中以普通用户身份重启 ST",
+                    ),
+                    ..Self::default()
+                });
+            }
+        };
+        Ok(user
+            .files(|| Self::at(&Self::directory()?))
+            .unwrap_or_else(|err| {
+                crate::log_error("读取插件目录失败", &err);
+                Self {
+                    access_error: Some("无法以普通权限读取插件目录，请检查目录权限后重新打开设置"),
+                    ..Self::default()
+                }
+            }))
     }
 
-    fn at(dir: &Path) -> Self {
+    pub fn access_error(&self) -> Option<&'static str> {
+        self.access_error
+    }
+
+    fn at(dir: &Path) -> Result<Self> {
         let mut state = Self::default();
+        let files = match fs::read_dir(dir) {
+            Ok(files) => files,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+            Err(err) => return Err(err.into()),
+        };
         if let Ok(cache) = package::read(
             &dir.join("catalog.dat"),
             package::MAX_INDEX + package::SIGNATURE_BYTES,
@@ -277,11 +302,8 @@ impl Manager {
         {
             state.catalog = entries
         }
-        let Ok(files) = fs::read_dir(dir) else {
-            return state;
-        };
-        for file in files.flatten() {
-            let path = file.path();
+        for file in files {
+            let path = file?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("stplugin") {
                 continue;
             }
@@ -301,7 +323,7 @@ impl Manager {
                 state.installed.insert(manifest.id.clone(), manifest);
             }
         }
-        state
+        Ok(state)
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {

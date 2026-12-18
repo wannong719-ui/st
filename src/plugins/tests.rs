@@ -10,10 +10,27 @@ fn elevated_signed_qrcode() -> Result<()> {
     let (path, manifest, png) = user.files(|| {
         assert!(!crate::admin::elevated());
         let dir = std::env::current_dir()?;
+        let store = tempfile::tempdir()?;
         let path = dir.join("qrcode-1.0.0.stplugin");
-        let manifest = package::metadata(&path)?;
-        assert_eq!(manifest.id, "st.qrcode");
-        Ok((path, manifest, fs::read(dir.join("qr.png"))?))
+        let fixture = |_: &str, path: &str, limit| {
+            package::read(&dir.join(path.rsplit('/').next().unwrap()), limit)
+        };
+        let mut manager = Manager::at(store.path())?;
+        manager.set_catalog(fetch_catalog(store.path(), fixture)?);
+        manager.apply(store.path(), Command::Download("st.qrcode".into()), fixture)?;
+        let cached = Manager::at(store.path())?;
+        assert!(cached.catalog.contains_key("st.qrcode"));
+        assert!(
+            cached
+                .rows(&Settings::default())
+                .iter()
+                .any(|row| row.id == "st.qrcode" && row.installed)
+        );
+        Ok((
+            path,
+            cached.installed["st.qrcode"].clone(),
+            fs::read(dir.join("qr.png"))?,
+        ))
     })?;
     assert!(crate::admin::elevated());
     let reply = runtime::installed(&path, &manifest, None, png)?;
@@ -25,13 +42,26 @@ fn elevated_signed_qrcode() -> Result<()> {
 #[test]
 #[ignore = "requires access to the published plugin catalog on GitHub"]
 fn published_catalog_refresh() -> Result<()> {
+    User::current()?.files(|| {
+        let tmp = tempfile::tempdir()?;
+        fs::create_dir_all(tmp.path())?;
+        let mut manager = Manager::default();
+        let status = manager.set_catalog(fetch_catalog(tmp.path(), download)?);
+        println!("{status}");
+        assert!(!manager.catalog.is_empty());
+        let cached = Manager::at(tmp.path())?;
+        assert!(cached.catalog.keys().eq(manager.catalog.keys()));
+        Ok(())
+    })
+}
+
+#[test]
+fn inaccessible_store_is_not_an_empty_installation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut manager = Manager::default();
-    let status = manager.set_catalog(fetch_catalog(tmp.path(), download)?);
-    println!("{status}");
-    assert!(!manager.catalog.is_empty());
-    let cached = Manager::at(tmp.path());
-    assert!(cached.catalog.keys().eq(manager.catalog.keys()));
+    let path = tmp.path().join("plugins");
+    assert!(Manager::at(&path)?.installed.is_empty());
+    fs::write(&path, b"not a directory")?;
+    assert!(Manager::at(&path).is_err());
     Ok(())
 }
 
@@ -364,13 +394,20 @@ fn signed_plugin_lifecycle() -> Result<()> {
     let mut synced = Manager::default();
     synced.set_catalog(fetch_catalog(dir, fixture)?);
     assert!(synced.catalog.contains_key(&id));
-    let cached = Manager::at(dir);
+    let cached = Manager::at(dir)?;
     assert!(cached.catalog.contains_key(&id));
+    let mut recovered = Manager {
+        access_error: Some("desktop unavailable"),
+        ..Manager::default()
+    };
+    recovered.update_installed(cached.clone());
+    assert!(recovered.access_error().is_none());
+    assert!(recovered.catalog.contains_key(&id));
     let current = apply(cached, Command::Download(id.clone()))?;
     let path = dir.join("st.qrcode.stplugin");
     let invalid = |_: &str, _: &str, _: usize| Ok(vec![0u8; 384]);
     assert!(fetch_catalog(dir, invalid).is_err());
-    assert!(Manager::at(dir).catalog.contains_key(&id));
+    assert!(Manager::at(dir)?.catalog.contains_key(&id));
     assert!(
         current
             .clone()
@@ -425,7 +462,7 @@ fn signed_plugin_lifecycle() -> Result<()> {
     current.update_installed(updated);
     assert!(current.catalog.is_empty());
     assert_eq!(current.installed[&id].version.to_string(), "1.1.0");
-    let rolled = apply(Manager::at(dir), Command::Rollback(id.clone()))?;
+    let rolled = apply(Manager::at(dir)?, Command::Rollback(id.clone()))?;
     assert_eq!(rolled.installed[&id].version.to_string(), "1.0.0");
     let empty = apply(rolled, Command::Remove(id))?;
     assert!(empty.installed.is_empty() && !path.exists() && !dir.join("st.qrcode.backup").exists());

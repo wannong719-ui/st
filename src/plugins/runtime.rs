@@ -151,7 +151,7 @@ fn invoke_limited(
     let process = unsafe { Owned::new(child.hProcess) };
     let thread = unsafe { Owned::new(child.hThread) };
     drop((stdin, stdout, stderr));
-    if user::check_child(*process).is_err() || unsafe { ResumeThread(*thread) } == u32::MAX {
+    if user::check_child(*process, token).is_err() || unsafe { ResumeThread(*thread) } == u32::MAX {
         terminate(*process);
         return Err(error("无法确认插件以普通用户权限运行，已停止启动"));
     }

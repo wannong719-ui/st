@@ -59,7 +59,7 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 - 主程序编译时嵌入 `plugin-kit/publisher.blob`，格式为 Windows CNG RSA 公钥。公钥可提交。私钥默认位于 `%LOCALAPPDATA%\ST-Publisher\plugin-rsa.dpapi`，仅当前 Windows 用户可通过 DPAPI 解密。不要提交、发布或传到 GitHub Actions。
 - **发布前请安排可恢复的离线密钥备份。** 单独复制 DPAPI 文件到另一台电脑通常无法解密。丢失密钥后需要发布内嵌新公钥的 ST，重新签署目录与插件。普通构建与安装无需私钥。
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
-- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。ST 提权时使用同一账户的 UAC 受限令牌管理和启动签名插件，启动前再次核对进程权限。无法取得普通权限时停用外部插件。未签名的本地开发模式仍要求 ST 以普通权限启动。
+- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。ST 提权时以 UAC 配对的普通用户令牌核对身份。如果配对令牌只能标识身份，ST 会核对桌面进程的登录标识、会话和权限，全部匹配后才使用它的普通用户主令牌管理和启动插件。插件进程开始执行前会再次核对身份和权限。无法取得普通权限时停用外部插件。未签名的本地开发模式仍要求 ST 以普通权限启动。
 
 ## 接口 v1
 
@@ -98,7 +98,9 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 
 Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Artifacts → st-windows-x64** 中下载。Beta 不使用正式签名密钥。
 
-工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。签名通过后，发布任务再次检查版本并在本次合并的提交上创建标签。工作流先创建草稿，上传 `st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读三个附件并比对哈希后再发布。不会覆盖已有 Release 或草稿。创建标签前失败可重跑原任务。创建标签后失败请先检查草稿，若仅有标签可按下节补打。
+工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。签名通过后，发布任务再次检查版本并在本次合并的提交上创建标签。工作流先创建草稿，上传 `ST-Setup.exe`、`ST-Setup.exe.sha256`、`st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读附件并比对哈希后再发布。补打尚无安装脚本的旧标签时只生成原来的三个附件。不会覆盖已有 Release 或草稿。创建标签前失败可重跑原任务。创建标签后失败请先检查草稿，若仅有标签可按下节补打。
+
+安装包使用固定版本的 NSIS，构建脚本在解压编译器前验证其 SHA-256。已有正式版程序时，在仓库根目录运行 `./installer/Build-Setup.ps1 -Executable ./dist/package/st.exe -OutputDirectory ./dist/package`。运行 `./installer/Test-Setup.ps1 -Executable ./dist/package/st.exe` 可用独立的安装目录、注册表项、快捷方式和互斥量测试安装与卸载。安装包校验值单独发布，原有的 `SHA256SUMS.txt` 保持单行，以兼容旧客户端的验签逻辑。
 
 第一次换用独立的主程序公钥时，使用旧公钥或尚不支持自动更新的客户端需要从 [Releases](https://github.com/wannong719-ui/st/releases) 手动下载一次新版。后续正式版可在「关于」页内更新。
 
@@ -123,7 +125,7 @@ Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Art
 
 脚本检查产品版本、SHA-256 和 `release.blob`，在指定目录生成 `st.exe.sig`。Actions 会自动执行同一套检查。
 
-客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仍支持手动下载。
+客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仅提供「查看版本」。
 
 ## 离线识别引擎
 

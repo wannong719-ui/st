@@ -14,6 +14,11 @@ use windows::{
 };
 
 pub const RESTART: &str = "--admin-restart";
+const UPDATE: &str = "--st-resume-update";
+
+pub fn resuming_update(args: &[String]) -> bool {
+    matches!(args, [_, restart, update] if restart == RESTART && update == UPDATE)
+}
 
 pub fn elevated() -> bool {
     // Checks the effective token, not whether the account can request elevation.
@@ -63,7 +68,7 @@ pub fn restart(owner: HWND, mode: usize) -> Result<bool> {
 
 /// Ask the desktop shell to start the normal user's copy. A direct child
 /// would inherit our elevated token, even with ShellExecute's "open" verb.
-pub fn restart_normal() -> Result<bool> {
+pub fn restart_normal(for_update: bool) -> Result<bool> {
     use windows::Win32::Foundation::E_FAIL;
     use windows::{
         Win32::{
@@ -74,6 +79,11 @@ pub fn restart_normal() -> Result<bool> {
     };
     let path = std::env::current_exe()?;
     let file = BSTR::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+    let args = if for_update {
+        format!("{RESTART} {UPDATE}")
+    } else {
+        parameters(6)
+    };
     let empty = VARIANT::default();
     unsafe {
         let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
@@ -91,7 +101,7 @@ pub fn restart_normal() -> Result<bool> {
         dispatch
             .ShellExecute(
                 &file,
-                &VARIANT::from(parameters(6).as_str()),
+                &VARIANT::from(args.as_str()),
                 &empty,
                 &VARIANT::from("open"),
                 &empty,
@@ -119,6 +129,15 @@ mod tests {
         assert!(!should_request(true, false, true));
         assert!(!should_request(true, true, false));
         assert!(!should_request(true, true, true));
+    }
+
+    #[test]
+    fn update_restart_never_accepts_a_url_or_path() {
+        let mut args = vec!["st.exe".into(), RESTART.into(), UPDATE.into()];
+        assert!(resuming_update(&args));
+        args.push("other.exe".into());
+        assert!(!resuming_update(&args));
+        assert!(!resuming_update(&args[..2]));
     }
 
     #[test]

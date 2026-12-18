@@ -552,10 +552,10 @@ impl Canvas {
         self.fill(307., 428., 70., 22., 6., tint);
         self.text(role, 4, 307., 439., 70., tone);
         self.text(
-            if elevated && state.plugins_available {
-                "外部插件以普通权限运行，自动更新需切回普通用户"
+            if elevated && state.plugin_access_error.is_none() {
+                "外部插件以普通权限运行，更新时会自动切回普通权限"
             } else if elevated {
-                "当前无法获取普通用户权限，外部插件和自动更新已停用"
+                "外部插件已停用，请在扩展管理中查看原因"
             } else {
                 "管理员权限可改善任务管理器等窗口中的快捷键响应"
             },
@@ -743,7 +743,8 @@ impl Canvas {
     fn ocr(&mut self, s: &Settings, state: &State) {
         let t = self.theme;
         let paddle = state.installed_paddle();
-        let enabled = state.plugins_available && paddle.is_some_and(|tool| tool.enabled);
+        let enabled =
+            state.plugin_access_error.is_none() && paddle.is_some_and(|tool| tool.enabled);
         let use_paddle = enabled && s.ocr_engine == OcrEngine::PaddleOcr;
         let windows_y = if paddle.is_some() { 225. } else { 146. };
         let bottom = windows_y + 99.;
@@ -761,7 +762,7 @@ impl Canvas {
             } else {
                 self.text("PaddleOCR", 1, 230., 135., 330., t.muted);
                 self.text(
-                    if state.plugins_available {
+                    if state.plugin_access_error.is_none() {
                         "已停用，可在扩展管理中启用"
                     } else {
                         "暂不可用"
@@ -1087,7 +1088,7 @@ impl Canvas {
         let busy = state.plugin_busy.get() && loading == EditorLoad::Idle;
         if dev {
             self.text("本地开发", 3, 605., 44., 99., t.accent);
-            if state.plugins_available && !busy {
+            if state.plugin_access_error.is_none() && !busy {
                 self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
             } else {
                 self.text("重载配置", 4, 715., 44., 103., t.muted);
@@ -1135,8 +1136,8 @@ impl Canvas {
             "正在读取插件设置…"
         } else if let Some(message) = feedback.as_ref() {
             message.as_str()
-        } else if !state.plugins_available {
-            "无法获取普通用户权限，请在「常规」中以普通用户身份重启 ST"
+        } else if let Some(reason) = state.plugin_access_error {
+            reason
         } else if dev && status.is_empty() {
             "本地 EXE 未签名，重新编译后下次运行即生效"
         } else if state.elevated && status.is_empty() {
@@ -1230,7 +1231,7 @@ impl Canvas {
         let downloading = matches!(*status, updates::Status::Downloading(_));
         let action = if checking {
             None
-        } else if status.can_install(state.elevated) {
+        } else if status.in_app_update() {
             Some(if matches!(*status, updates::Status::Ready(_)) {
                 "重启更新"
             } else {
@@ -1256,7 +1257,7 @@ impl Canvas {
                         ..
                     }
                 ) {
-                format!("{}，切回普通权限可自动更新", status.message())
+                format!("{}，更新时将切回普通权限", status.message())
             } else {
                 status.message()
             };

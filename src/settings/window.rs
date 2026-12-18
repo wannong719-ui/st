@@ -122,6 +122,7 @@ pub enum Request {
     Fallback,
     Restore,
     RestartAdmin,
+    RestartForUpdate,
     InstallUpdate,
     AlwaysAdmin,
     AutoStart(bool),
@@ -199,6 +200,7 @@ impl Request {
             Self::Close
             | Self::ClearHistory
             | Self::InstallUpdate
+            | Self::RestartForUpdate
             | Self::RestartAdmin
             | Self::AutoStart(_) => {
                 unreachable!()
@@ -314,7 +316,7 @@ struct State {
     hovered: Cell<Option<usize>>,
     tips: RefCell<Tips>,
     elevated: bool,
-    plugins_available: bool,
+    plugin_access_error: Option<&'static str>,
     startup: Cell<Option<startup::Status>>,
     usage: Cell<Option<(usize, u64)>>,
     recording: Cell<Option<usize>>,
@@ -378,11 +380,25 @@ impl Window {
         Ok(())
     }
 
-    pub fn new(instance: HINSTANCE, owner: HWND) -> Result<Self> {
-        Self::new_with_role(instance, owner, crate::admin::elevated())
+    pub fn new(
+        instance: HINSTANCE,
+        owner: HWND,
+        plugin_access_error: Option<&'static str>,
+    ) -> Result<Self> {
+        Self::new_with_role(
+            instance,
+            owner,
+            crate::admin::elevated(),
+            plugin_access_error,
+        )
     }
 
-    fn new_with_role(instance: HINSTANCE, owner: HWND, elevated: bool) -> Result<Self> {
+    fn new_with_role(
+        instance: HINSTANCE,
+        owner: HWND,
+        elevated: bool,
+        plugin_access_error: Option<&'static str>,
+    ) -> Result<Self> {
         unsafe {
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor)?;
@@ -421,7 +437,7 @@ impl Window {
                 hovered: Cell::default(),
                 tips: RefCell::new(Tips::new(hwnd, instance)),
                 elevated,
-                plugins_available: crate::plugins::available(),
+                plugin_access_error,
                 startup: Cell::default(),
                 usage: Cell::new(None),
                 recording: Cell::new(None),
@@ -584,8 +600,24 @@ impl Window {
         Ok(None)
     }
 
+    pub fn resume_update(&self) -> Result<()> {
+        if self.0.elevated {
+            self.0.update.replace(updates::Status::Failed(
+                "无法切换到普通权限，请从普通用户桌面启动 ST 后更新",
+            ));
+            return self.0.refresh();
+        }
+        self.0.check_update(UpdateTask::Resume)
+    }
+
     pub fn showing_extensions(&self) -> bool {
         self.0.page.get() == Page::Extensions
+    }
+
+    pub fn busy_for_setup(&self) -> bool {
+        self.0.editor.borrow().is_some()
+            || self.0.update_pending.borrow().is_some()
+            || matches!(*self.0.update.borrow(), updates::Status::Ready(_))
     }
 
     pub fn input_feedback(&self, text: Option<String>) {
@@ -676,13 +708,19 @@ impl Drop for Window {
     }
 }
 
+enum UpdateTask {
+    Check,
+    Resume,
+    Download(String, usize),
+}
+
 impl State {
     fn navigate(&self, page: Page) -> Result<()> {
         let previous = self.page.replace(page);
         self.refresh()?;
         if page == Page::Extensions
             && previous != page
-            && self.plugins_available
+            && self.plugin_access_error.is_none()
             && !crate::plugins::development()
         {
             self.send(Request::RefreshCatalog)?;
@@ -981,15 +1019,16 @@ impl State {
         Ok(false)
     }
 
-    fn check_update(&self, download: Option<(String, usize)>) -> Result<()> {
+    fn check_update(&self, task: UpdateTask) -> Result<()> {
         if self.update_pending.borrow().is_some() {
             return Ok(());
         }
-        self.update.replace(if download.is_some() {
-            updates::Status::Downloading(0)
-        } else {
-            updates::Status::Idle
-        });
+        self.update
+            .replace(if matches!(task, UpdateTask::Download(..)) {
+                updates::Status::Downloading(0)
+            } else {
+                updates::Status::Idle
+            });
         let (tx, rx) = channel();
         let window = self.hwnd.0 as usize;
         let worker = std::thread::Builder::new()
@@ -1007,9 +1046,20 @@ impl State {
                         }
                     }
                 };
-                let result = match download {
-                    Some((tag, size)) => updates::download(&tag, size, &notify),
-                    None => updates::check(),
+                let result = match task {
+                    UpdateTask::Check => updates::check(),
+                    UpdateTask::Download(tag, size) => updates::download(&tag, size, &notify),
+                    // A restarted process never trusts a download URL or tag from the command line.
+                    UpdateTask::Resume => match updates::check() {
+                        updates::Status::Available {
+                            tag,
+                            signed_size: Some(size),
+                        } => {
+                            notify(updates::Status::Downloading(0));
+                            updates::download(&tag, size, &notify)
+                        }
+                        other => other,
+                    },
                 };
                 notify(result);
             });
@@ -1135,7 +1185,7 @@ impl State {
             return self.editor_command(id);
         }
         if (CONFIGURE..CONFIGURE + PER_PAGE).contains(&id) {
-            if self.plugins_available
+            if self.plugin_access_error.is_none()
                 && !self.plugin_busy.get()
                 && let Some(Some(row)) = self.plugin_rows.borrow().get(id - CONFIGURE)
                 && row.installed
@@ -1186,7 +1236,7 @@ impl State {
                 return Ok(());
             }
             OCR_PADDLE | OCR_WINDOWS | OCR_FALLBACK
-                if !self.plugins_available
+                if self.plugin_access_error.is_some()
                     || !self.installed_paddle().is_some_and(|tool| tool.enabled) =>
             {
                 return Ok(());
@@ -1217,14 +1267,14 @@ impl State {
             }
             RELOAD_LOCAL
                 if !crate::plugins::development()
-                    || !self.plugins_available
+                    || self.plugin_access_error.is_some()
                     || self.plugin_busy.get() =>
             {
                 return Ok(());
             }
             AUTO_START if self.startup.get().is_none() => return Ok(()),
             RELOAD_LOCAL => Request::Plugin(Command::ReloadLocal),
-            CHECK_APP => return self.check_update(None),
+            CHECK_APP => return self.check_update(UpdateTask::Check),
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
                 return Ok(());
@@ -1234,16 +1284,18 @@ impl State {
                     return Ok(());
                 }
                 let status = self.update.borrow();
-                if status.can_install(self.elevated) {
+                if status.in_app_update() {
+                    if self.elevated {
+                        return self.send(Request::RestartForUpdate);
+                    }
                     match &*status {
                         updates::Status::Available {
                             tag,
                             signed_size: Some(size),
-                            ..
                         } => {
-                            let task = (tag.clone(), *size);
+                            let task = UpdateTask::Download(tag.clone(), *size);
                             drop(status);
-                            return self.check_update(Some(task));
+                            return self.check_update(task);
                         }
                         updates::Status::Ready(_) => return self.send(Request::InstallUpdate),
                         _ => {}
@@ -1257,7 +1309,7 @@ impl State {
                 return Ok(());
             }
             n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
-                if !self.plugins_available || self.plugin_busy.get() {
+                if self.plugin_access_error.is_some() || self.plugin_busy.get() {
                     return Ok(());
                 }
                 let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
@@ -1532,7 +1584,8 @@ mod tests {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             Window::register(instance)?;
-            let panel = Window::new_with_role(instance, HWND::default(), false)?;
+            let panel =
+                Window::new_with_role(instance, HWND::default(), false, manager.access_error())?;
             let visible =
                 |id| GetWindowLongW(panel.0.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
             panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
@@ -1908,7 +1961,7 @@ mod tests {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             Window::register(instance)?;
-            let panel = Window::new_with_role(instance, HWND::default(), false)?;
+            let panel = Window::new_with_role(instance, HWND::default(), false, None)?;
             let hwnd = panel.hwnd();
             let mut settings = Settings::default();
             let control = |id| panel.0.control(id);
@@ -2003,7 +2056,6 @@ mod tests {
                         "signed",
                         updates::Status::Available {
                             tag: "v1.0.0".into(),
-                            has_exe: true,
                             signed_size: Some(4567),
                         },
                         Some("立即更新"),
@@ -2013,16 +2065,14 @@ mod tests {
                         "available",
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
-                            has_exe: true,
                             signed_size: None,
                         },
-                        Some("下载新版"),
+                        Some("查看版本"),
                     ),
                     (
                         "no-asset",
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
-                            has_exe: false,
                             signed_size: None,
                         },
                         Some("查看版本"),
@@ -2035,6 +2085,7 @@ mod tests {
                 ] {
                     let (tx, rx) = channel();
                     panel.0.update_pending.replace(Some(rx));
+                    assert!(panel.busy_for_setup());
                     panel.0.refresh()?;
                     assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
                     if name == "ready" {
@@ -2045,6 +2096,7 @@ mod tests {
                     }
                     tx.send(status).unwrap();
                     SendMessageW(hwnd, WM_UPDATE_READY, None, None);
+                    assert_eq!(panel.busy_for_setup(), name == "ready");
                     assert!(visible(CHECK_APP));
                     assert_eq!(visible(DOWNLOAD_APP), action.is_some());
                     if let Some(label) = action {
@@ -2412,10 +2464,27 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::Close));
             drop(panel);
             assert!(!IsWindow(Some(hwnd)).as_bool());
-            let mut reopened = Window::new_with_role(instance, HWND::default(), true)?;
-            reopened.0.plugins_available = true;
+            let mut reopened = Window::new_with_role(instance, HWND::default(), true, None)?;
             settings.run_as_admin = true;
             reopened.sync(&settings, None)?;
+            if crate::channel::STABLE {
+                reopened.show(Page::About)?;
+                reopened.0.update.replace(updates::Status::Available {
+                    tag: "v1.0.0".into(),
+                    signed_size: Some(4567),
+                });
+                reopened.0.refresh()?;
+                assert_eq!(control_text(reopened.0.control(DOWNLOAD_APP)), "立即更新");
+                reopened.0.command(DOWNLOAD_APP, 0)?;
+                assert_eq!(reopened.next_request(), Some(Request::RestartForUpdate));
+                assert!(OPENED_URL.take().is_none());
+                reopened.resume_update()?;
+                assert!(matches!(
+                    *reopened.0.update.borrow(),
+                    updates::Status::Failed(_)
+                ));
+                reopened.show(Page::General)?;
+            }
             assert_eq!(
                 control_text(reopened.0.control(RESTART_ADMIN)),
                 "以普通用户身份重启"
@@ -2453,7 +2522,7 @@ mod tests {
                         .into_os_string(),
                 );
             }
-            reopened.0.plugins_available = false;
+            reopened.0.plugin_access_error = Some("无法获取普通用户权限");
             reopened.0.navigate(Page::General)?;
             reopened.0.navigate(Page::Extensions)?;
             assert!(reopened.next_request().is_none());
