@@ -5,6 +5,7 @@ use crate::{
     magnifier::{self, ColorFormat, Mode},
     output,
     regions::{ControlScan, Region, RegionKind, RegionSnapshot},
+    settings::Appearance,
     toolbar::{self, Action, Actions, Buttons, Choice, Layout, contains},
 };
 use std::{cell::RefCell, ptr::NonNull};
@@ -79,6 +80,7 @@ struct OverlayState {
     editor: RefCell<Editor>,
     ime: ime::Anchor,
     renderer: Renderer,
+    appearance: std::cell::Cell<Appearance>,
     actions: RefCell<std::rc::Rc<Actions>>,
     plugin: RefCell<Option<String>>,
     text_pick: RefCell<Option<textpick::Pick>>,
@@ -182,6 +184,10 @@ impl Overlay {
         unsafe { self.state.as_ref() }.plugin.take()
     }
 
+    pub fn set_appearance(&self, appearance: Appearance) {
+        unsafe { self.state.as_ref() }.appearance.set(appearance);
+    }
+
     pub fn set_extensions(
         &self,
         prefs: crate::extensions::Preferences,
@@ -279,6 +285,7 @@ impl Overlay {
                 editor: RefCell::new(editor),
                 ime: ime::Anchor::default(),
                 renderer,
+                appearance: Default::default(),
                 actions: RefCell::new(Actions::new(Default::default(), presentation).into()),
                 plugin: RefCell::default(),
                 text_pick: RefCell::default(),
@@ -843,7 +850,7 @@ impl OverlayState {
             return;
         }
         if action == Action::More {
-            match actions.choose_more(self.hwnd) {
+            match actions.choose_more(self.hwnd, self.appearance.get().light()) {
                 Ok(Some(action)) => self.activate(action),
                 Ok(None) => (),
                 Err(error) => crate::report_error(Some(self.hwnd), "无法打开扩展菜单", &error),
@@ -852,7 +859,7 @@ impl OverlayState {
         }
         if action == Action::Style(Choice::Opacity) {
             let mut style = self.editor.borrow().style();
-            match toolbar::choose_opacity(self.hwnd, style.opacity) {
+            match toolbar::choose_opacity(self.hwnd, self.appearance.get().light(), style.opacity) {
                 Ok(Some(opacity)) => {
                     style.opacity = opacity;
                     self.editor.borrow_mut().set_style(style);
@@ -918,7 +925,13 @@ impl OverlayState {
             self.finish(0);
             return;
         }
-        match toolbar::context_menu(self.hwnd, can_undo, can_redo, has_marks) {
+        match toolbar::context_menu(
+            self.hwnd,
+            self.appearance.get().light(),
+            can_undo,
+            can_redo,
+            has_marks,
+        ) {
             Ok(Some(action)) => self.activate(action),
             Ok(None) => {}
             Err(error) => crate::report_error(Some(self.hwnd), "无法打开标注菜单", &error),
@@ -1706,7 +1719,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if message == WM_ERASEBKGND {
+        if crate::popup::menu::handle_message(message, wparam, lparam) || message == WM_ERASEBKGND {
             return LRESULT(1);
         }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayState;
@@ -3236,6 +3249,44 @@ mod tests {
             .get_or_init(|| Overlay::register(instance))
             .clone()?;
         Overlay::create(instance, HWND::default(), frame, regions, None)
+    }
+
+    #[test]
+    #[ignore = "opens native annotation menus"]
+    fn annotation_menu_keyboard_commands() -> Result<()> {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let overlay = test_overlay(screen, screen, screen)?;
+        let hwnd = overlay.hwnd();
+        let keys = |keys: &[VIRTUAL_KEY]| -> Result<()> {
+            unsafe {
+                for key in keys {
+                    PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1))?;
+                }
+                assert_ne!(
+                    SetTimer(Some(hwnd), 3, 5000, Some(crate::tray_tests::on_timer)),
+                    0
+                );
+            }
+            Ok(())
+        };
+        keys(&[VK_DOWN, VK_RETURN])?;
+        assert_eq!(
+            toolbar::context_menu(hwnd, false, true, false, true)?,
+            Some(Action::Undo)
+        );
+        keys(&[VK_DOWN, VK_DOWN, VK_RETURN])?;
+        assert_eq!(toolbar::choose_opacity(hwnd, true, 255)?, Some(192));
+        keys(&[VK_DOWN, VK_ESCAPE])?;
+        assert_eq!(toolbar::choose_opacity(hwnd, true, 128)?, None);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), 3);
+        }
+        Ok(())
     }
 
     #[test]

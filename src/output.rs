@@ -351,7 +351,7 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
         } else {
             PCWSTR(initial.as_ptr())
         },
-        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
     unsafe {
@@ -380,22 +380,9 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
     });
     if explicit.is_none() {
         path.set_extension(output.extension());
-        if path.exists() {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
-            };
-            if unsafe {
-                MessageBoxW(
-                    Some(owner),
-                    w!("此文件已存在。要替换它吗？"),
-                    w!("保存截图"),
-                    MB_YESNO | MB_ICONQUESTION,
-                )
-            } != IDYES
-            {
-                return Ok(false);
-            }
-        }
+    }
+    if !confirm_overwrite(owner, &path)? {
+        return Ok(false);
     }
     write_image(&path, &encode(frame, output)?)
         .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
@@ -445,7 +432,7 @@ fn save_bytes(
         nMaxFile: name.len() as u32,
         lpstrTitle: title,
         lpstrDefExt: extension,
-        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
     unsafe {
@@ -462,8 +449,28 @@ fn save_bytes(
         .position(|&value| value == 0)
         .unwrap_or(name.len());
     let path = PathBuf::from(OsString::from_wide(&name[..count]));
+    if !confirm_overwrite(owner, &path)? {
+        return Ok(false);
+    }
     write_image(&path, bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     Ok(true)
+}
+
+fn confirm_overwrite(owner: HWND, path: &Path) -> Result<bool> {
+    let exists = path
+        .try_exists()
+        .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+    Ok(!exists
+        || crate::popup::dialog::confirm(
+            owner,
+            "替换已有文件？",
+            &format!(
+                "以下文件已存在，替换后原来的内容将丢失。\r\n\r\n{}",
+                path.display()
+            ),
+            "替换",
+            true,
+        ))
 }
 
 pub(crate) fn write_image(path: &Path, bytes: &[u8]) -> io::Result<()> {

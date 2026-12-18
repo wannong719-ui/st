@@ -63,7 +63,6 @@ impl Session {
                 lpfnWndProc: Some(procedure),
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
@@ -141,6 +140,7 @@ impl Session {
             {
                 return Err(error);
             }
+            let font = crate::popup::legacy::attach(hwnd, SAVE)?;
             for (class, title, id, x, y, width) in [
                 (
                     w!("STATIC"),
@@ -155,11 +155,18 @@ impl Session {
                 (w!("BUTTON"), w!("保存…"), SAVE, 188, 34, 80),
                 (w!("BUTTON"), w!("取消"), CANCEL, 277, 34, 80),
             ] {
+                let button = id != STATUS;
                 let child = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
                     title,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | if button {
+                            WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32)
+                        } else {
+                            WINDOW_STYLE(0)
+                        },
                     x,
                     y,
                     width,
@@ -169,12 +176,7 @@ impl Session {
                     Some(instance),
                     None,
                 )?;
-                SendMessageW(
-                    child,
-                    WM_SETFONT,
-                    Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
-                    Some(LPARAM(1)),
-                );
+                crate::popup::legacy::control(child, font, button);
             }
             session.enable(SAVE, false);
             session.enable(PAUSE, false);

@@ -1,3 +1,7 @@
+use crate::popup::{
+    Anchor,
+    menu::{Item, Menu},
+};
 use crate::{capture::Frame, clipboard, output, report_error, settings::Settings};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -458,97 +462,54 @@ impl PinImage {
             if point.x == -1 && point.y == -1 {
                 GetCursorPos(&mut point)?;
             }
-            let menu = CreatePopupMenu()?;
-            let alpha = match CreatePopupMenu() {
-                Ok(alpha) => alpha,
-                Err(error) => {
-                    let _ = DestroyMenu(menu);
-                    return Err(error);
-                }
-            };
-            if let Err(error) = AppendMenuW(menu, MF_POPUP, alpha.0 as usize, w!("透明度")) {
-                let _ = DestroyMenu(alpha);
-                let _ = DestroyMenu(menu);
-                return Err(error);
+            let alpha = ["100%", "75%", "50%", "25%"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    Item::new(OPACITY_FIRST + i, "", label)
+                        .checked(self.opacity.get() == OPACITIES[i])
+                })
+                .collect();
+            let groups = ["未分组", "分组 1", "分组 2", "分组 3"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    Item::new(GROUP_FIRST + i, "", label).checked(self.group.get() == i as u8)
+                })
+                .collect();
+            let mut items = vec![
+                Item::new(COPY, "\u{e8c8}", "复制图片"),
+                Item::new(SAVE, "\u{e74e}", "保存图片…"),
+                Item::new(ORIGINAL, "\u{e799}", "恢复原始大小"),
+                Item::group("\u{e790}", "透明度", alpha),
+                Item::new(ROTATE, "\u{e7ad}", "顺时针旋转 90°"),
+            ];
+            if self.options.borrow().extensions.ocr.enabled {
+                items.push(Item::new(OCR, "\u{e8d2}", "识别文字"));
             }
-            let choice = (|| {
-                for (index, label) in [w!("100%"), w!("75%"), w!("50%"), w!("25%")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let checked = if self.opacity.get() == OPACITIES[index] {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                    AppendMenuW(alpha, MF_STRING | checked, OPACITY_FIRST + index, label)?;
-                }
-                InsertMenuW(
-                    menu,
-                    0,
-                    MF_BYPOSITION | MF_STRING,
-                    ORIGINAL,
-                    w!("恢复原始大小"),
-                )?;
-                InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, SAVE, w!("保存图片…"))?;
-                InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, COPY, w!("复制图片"))?;
-                AppendMenuW(menu, MF_STRING, ROTATE, w!("顺时针旋转 90°"))?;
-                if self.options.borrow().extensions.ocr.enabled {
-                    AppendMenuW(menu, MF_STRING, OCR, w!("识别文字"))?;
-                }
-                let checked = if self.border.get() > 0 {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-                AppendMenuW(menu, MF_STRING | checked, BORDER, w!("显示双色边框"))?;
-                let group_menu = CreatePopupMenu()?;
-                if let Err(error) = AppendMenuW(menu, MF_POPUP, group_menu.0 as usize, w!("分组"))
-                {
-                    let _ = DestroyMenu(group_menu);
-                    return Err(error);
-                }
-                for (index, label) in [w!("未分组"), w!("分组 1"), w!("分组 2"), w!("分组 3")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let checked = if self.group.get() == index as u8 {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                    AppendMenuW(group_menu, checked | MF_STRING, GROUP_FIRST + index, label)?;
-                }
-                AppendMenuW(menu, MF_STRING, HIDE, w!("隐藏此贴图"))?;
-                if self.group.get() != 0 {
-                    AppendMenuW(menu, MF_STRING, HIDE_GROUP, w!("隐藏同组贴图"))?;
-                }
-                AppendMenuW(menu, MF_STRING, THROUGH, w!("鼠标穿透（从托盘恢复）"))?;
-                let checked = if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
-                {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-                AppendMenuW(menu, MF_STRING | checked, TOPMOST, w!("保持置顶"))?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(menu, MF_STRING, CLOSE, w!("关闭贴图"))?;
-                let _ = SetForegroundWindow(hwnd);
-                let action = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    point.x,
-                    point.y,
-                    None,
-                    hwnd,
-                    None,
-                )
-                .0 as usize;
-                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                Ok::<_, Error>(action)
-            })();
-            let _ = DestroyMenu(menu);
-            match choice? {
+            items.extend([
+                Item::separator(),
+                Item::new(BORDER, "\u{e739}", "显示双色边框").checked(self.border.get() > 0),
+                Item::group("\u{e8b9}", "分组", groups),
+                Item::new(HIDE, "\u{ed1a}", "隐藏此贴图"),
+            ]);
+            if self.group.get() != 0 {
+                items.push(Item::new(HIDE_GROUP, "\u{ed1a}", "隐藏同组贴图"));
+            }
+            let topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            items.extend([
+                Item::new(THROUGH, "\u{e962}", "鼠标穿透（从托盘恢复）"),
+                Item::new(TOPMOST, "\u{e718}", "保持置顶").checked(topmost),
+                Item::separator(),
+                Item::new(CLOSE, "\u{e711}", "关闭贴图").danger(),
+            ]);
+            let menu = Menu::new(
+                items,
+                Anchor::at(point)?.scale,
+                self.options.borrow().appearance.light(),
+            )?;
+            let _ = SetForegroundWindow(hwnd);
+            match menu.track(hwnd, point) {
                 COPY => {
                     let frame = self.frame.borrow();
                     clipboard::copy_selection(
@@ -679,6 +640,9 @@ unsafe extern "system" fn proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if crate::popup::menu::handle_message(message, wparam, lparam) {
+            return LRESULT(1);
+        }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinImage;
         if message == WM_NCDESTROY && !pointer.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1234,10 +1198,76 @@ mod tests {
         );
     }
 
+    fn pin_instance() -> Result<HINSTANCE> {
+        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+        static REGISTER: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+        REGISTER.get_or_init(|| register(instance)).clone()?;
+        Ok(instance)
+    }
+
+    #[test]
+    #[ignore = "opens a pinned image menu and captures the Windows desktop"]
+    fn capture_hotkey_freezes_pin_menu() -> Result<()> {
+        use crate::tray_tests::{capture_menu, menu_host};
+        unsafe {
+            let host = menu_host()?;
+            let frame = Frame {
+                bounds: RECT {
+                    left: 120,
+                    top: 130,
+                    right: 152,
+                    bottom: 146,
+                },
+                width: 32,
+                height: 16,
+                pixels: [32, 64, 192, 255].repeat(32 * 16),
+            };
+            let pin = show(
+                pin_instance()?,
+                host,
+                frame,
+                false,
+                Rc::new(RefCell::new(Settings::default())),
+            )?;
+            let scene = capture_menu(host, || {
+                for key in [VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT] {
+                    PostMessageW(Some(pin), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1)).unwrap();
+                }
+                SendMessageW(
+                    pin,
+                    WM_CONTEXTMENU,
+                    Some(WPARAM(pin.0 as usize)),
+                    Some(LPARAM((140 << 16) | 130)),
+                );
+            })?;
+            let point = POINT {
+                x: 150 - scene.frame.bounds.left,
+                y: 160 - scene.frame.bounds.top,
+            };
+            assert!(
+                scene
+                    .regions
+                    .layers_at(point)
+                    .iter()
+                    .any(|r| r.kind == crate::regions::RegionKind::Window
+                        && (r.bounds.left - point.x).abs() < 30
+                        && (r.bounds.top - point.y).abs() < 30)
+            );
+            assert_eq!(
+                (*(GetWindowLongPtrW(pin, GWLP_USERDATA) as *const PinImage))
+                    .opacity
+                    .get(),
+                255
+            );
+            DestroyWindow(pin)?;
+            DestroyWindow(host)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_pins_have_independent_surfaces_and_restore_interaction() -> Result<()> {
-        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
-        register(instance)?;
+        let instance = pin_instance()?;
         struct Window(HWND);
         impl Drop for Window {
             fn drop(&mut self) {

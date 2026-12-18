@@ -11,12 +11,11 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         UI::{
             Controls::{
-                DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_GETRECT, EM_SETLIMITTEXT, EM_SETREADONLY,
-                EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ShowScrollBar,
-                WM_MOUSELEAVE,
+                DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETREADONLY, EM_SETSEL, ODS_DISABLED,
+                ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE,
             },
             Input::KeyboardAndMouse::*,
             Shell::{DefSubclassProc, SetWindowSubclass},
@@ -188,31 +187,7 @@ impl State {
             let Ok(edit) = GetDlgItem(Some(hwnd), EDIT as i32) else {
                 return;
             };
-            let mut rect = RECT::default();
-            SendMessageW(
-                edit,
-                EM_GETRECT,
-                None,
-                Some(LPARAM((&raw mut rect) as isize)),
-            );
-            if rect.bottom <= rect.top {
-                return;
-            }
-            let lines = SendMessageW(edit, EM_GETLINECOUNT, None, None).0;
-            let dc = GetDC(Some(edit));
-            if dc.is_invalid() {
-                return;
-            }
-            let prev = SelectObject(dc, self.style.borrow().reading_font().into());
-            let mut font = TEXTMETRICW::default();
-            let measured = GetTextMetricsW(dc, &mut font).as_bool();
-            SelectObject(dc, prev);
-            ReleaseDC(Some(edit), dc);
-            let show = lines * font.tmHeight as isize > (rect.bottom - rect.top) as isize;
-            let visible = GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VSCROLL.0 != 0;
-            if measured && show != visible {
-                let _ = ShowScrollBar(edit, SB_VERT, show);
-            }
+            popup::sync_scrollbar(edit, self.style.borrow().reading_font());
         }
     }
 
@@ -454,14 +429,7 @@ fn create(
             None,
         )?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state.clone()) as isize);
-        popup::round_window(hwnd);
-        let dark = i32::from(!state.view.light);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            4,
-        );
+        popup::frame(hwnd, popup::Theme::new(state.view.light));
         let setup = || -> Result<()> {
             for (id, label) in [
                 (EDIT, ""),
@@ -507,13 +475,7 @@ fn create(
                 )?;
                 SetWindowSubclass(child, Some(child_proc), id, 0).ok()?;
                 if id == EDIT {
-                    if !state.view.light {
-                        let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                            child,
-                            w!("DarkMode_Explorer"),
-                            PCWSTR::null(),
-                        );
-                    }
+                    popup::control_theme(child, state.view.light);
                     SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(4 * 1024 * 1024)), None);
                     SendMessageW(
                         child,

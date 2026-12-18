@@ -204,17 +204,26 @@ impl State {
     }
 
     fn select_option(&self, i: usize, options: &[String], edit: bool) -> Result<()> {
-        let choice = crate::toolbar::popup_menu(self.hwnd, |menu| unsafe {
-            for (index, value) in options.iter().enumerate() {
-                let label: Vec<_> = value
-                    .replace('&', "&&")
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-                AppendMenuW(menu, MF_STRING, index + 1, PCWSTR(label.as_ptr()))?;
-            }
-            Ok(())
-        })?;
+        let current = if edit {
+            control_text(self.control(INPUT + i))
+        } else {
+            let editor = self.editor.borrow();
+            let Some(e) = editor.as_ref() else {
+                return Ok(());
+            };
+            e.values[&e.schema.fields[i].key].clone()
+        };
+        let items = options
+            .iter()
+            .enumerate()
+            .map(|(index, value)| Item::new(index + 1, "", value).checked(*value == current))
+            .collect();
+        let choice = menu::below(
+            self.hwnd,
+            self.control(FIELD + i),
+            self.theme.get().light,
+            items,
+        )?;
         if let Some(value) = options.get(choice.wrapping_sub(1)) {
             if edit {
                 set_text(self.control(INPUT + i), value)?;

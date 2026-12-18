@@ -1,3 +1,9 @@
+pub(crate) mod dialog;
+pub(crate) mod hint;
+#[cfg(feature = "legacy-tools")]
+pub(crate) mod legacy;
+pub(crate) mod menu;
+
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, POINT, RECT},
@@ -33,6 +39,12 @@ impl Anchor {
         unsafe {
             let mut point = POINT::default();
             GetCursorPos(&mut point)?;
+            Self::at(point)
+        }
+    }
+
+    pub fn at(point: POINT) -> Result<Self> {
+        unsafe {
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -158,6 +170,10 @@ impl Style {
         Ok(style)
     }
 
+    pub fn body_font(&self) -> HFONT {
+        self.fonts[Font::Body as usize]
+    }
+
     pub fn reading_font(&self) -> HFONT {
         self.fonts[Font::Reading as usize]
     }
@@ -222,6 +238,9 @@ impl Canvas<'_> {
     }
 
     pub fn text(&self, value: &str, font: Font, area: [i32; 4], align: DRAW_TEXT_FORMAT, rgb: u32) {
+        if value.is_empty() {
+            return;
+        }
         let mut buffer: Vec<_> = value.encode_utf16().collect();
         let mut rect = self.rect(area);
         unsafe {
@@ -242,5 +261,291 @@ impl Drop for Canvas<'_> {
         unsafe {
             let _ = RestoreDC(self.dc, self.saved);
         }
+    }
+}
+
+// The UI thread owns all application windows. Resolve System on each open.
+thread_local! {
+    static APPEARANCE:std::cell::Cell<crate::settings::Appearance>=const{std::cell::Cell::new(crate::settings::Appearance::System)};
+}
+
+pub(crate) fn set_appearance(appearance: crate::settings::Appearance) {
+    APPEARANCE.set(appearance);
+}
+pub(crate) fn light() -> bool {
+    APPEARANCE.get().light()
+}
+
+pub(crate) fn frame(hwnd: HWND, theme: Theme) {
+    use windows::Win32::Graphics::Dwm::*;
+    round_window(hwnd);
+    for (attr, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!theme.light)),
+        (DWMWA_CAPTION_COLOR, color(theme.bg).0),
+        (DWMWA_TEXT_COLOR, color(theme.text).0),
+        (DWMWA_BORDER_COLOR, color(theme.line).0),
+    ] {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&raw const value).cast(),
+                size_of_val(&value) as u32,
+            );
+        }
+    }
+}
+
+pub(crate) fn control_theme(hwnd: HWND, light: bool) {
+    let name = if light {
+        w!("Explorer")
+    } else {
+        w!("DarkMode_Explorer")
+    };
+    unsafe {
+        let _ =
+            windows::Win32::UI::Controls::SetWindowTheme(hwnd, name, windows::core::PCWSTR::null());
+    }
+}
+
+// EDIT wraps long file paths differently from DrawText. Check the actual
+// line count after applying the font and sizing the control.
+pub(crate) fn sync_scrollbar(edit: HWND, font: HFONT) {
+    use windows::Win32::{
+        Foundation::LPARAM,
+        UI::{
+            Controls::{EM_GETLINECOUNT, EM_GETRECT, ShowScrollBar},
+            WindowsAndMessaging::*,
+        },
+    };
+    unsafe {
+        let mut rect = RECT::default();
+        SendMessageW(
+            edit,
+            EM_GETRECT,
+            None,
+            Some(LPARAM((&raw mut rect) as isize)),
+        );
+        if rect.bottom <= rect.top {
+            return;
+        }
+        let lines = SendMessageW(edit, EM_GETLINECOUNT, None, None).0;
+        let dc = GetDC(Some(edit));
+        if dc.is_invalid() {
+            return;
+        }
+        let prev = SelectObject(dc, font.into());
+        let mut font = TEXTMETRICW::default();
+        let measured = GetTextMetricsW(dc, &mut font).as_bool();
+        SelectObject(dc, prev);
+        ReleaseDC(Some(edit), dc);
+        let show = lines * font.tmHeight as isize > (rect.bottom - rect.top) as isize;
+        let visible = GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VSCROLL.0 != 0;
+        if measured && show != visible {
+            let _ = ShowScrollBar(edit, SB_VERT, show);
+        }
+    }
+}
+
+pub(crate) fn control_color(dc: HDC, fg: u32, bg: u32) -> isize {
+    unsafe {
+        SetTextColor(dc, color(fg));
+        SetBkColor(dc, color(bg));
+        SetDCBrushColor(dc, color(bg));
+        GetStockObject(DC_BRUSH).0 as isize
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Button {
+    Normal,
+    Primary,
+    Danger,
+    Delete,
+    Close,
+}
+
+pub(crate) fn track_button(hwnd: HWND) {
+    use windows::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+    unsafe extern "system" fn track(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_MOUSEMOVE {
+                let mut event = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    hwndTrack: hwnd,
+                    dwFlags: TME_QUERY,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut event);
+                if event.hwndTrack != hwnd || !event.dwFlags.contains(TME_LEAVE) {
+                    event.hwndTrack = hwnd;
+                    event.dwFlags = TME_LEAVE;
+                    let _ = TrackMouseEvent(&mut event);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if msg == WM_MOUSELEAVE {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(track), 1, 0);
+    }
+}
+
+impl Style {
+    pub(crate) fn button(&self, item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, kind: Button) {
+        use windows::Win32::UI::{Controls::*, WindowsAndMessaging::*};
+        let t = self.theme;
+        let mut cursor = POINT::default();
+        let mut label = [0u16; 128];
+        let (len, hot) = unsafe {
+            (
+                GetWindowTextW(item.hwndItem, &mut label) as usize,
+                GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == item.hwndItem,
+            )
+        };
+        let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+        let active = hot || item.itemState.0 & ODS_SELECTED.0 != 0;
+        let r = item.rcItem;
+        let width = ((r.right - r.left) as f32 / self.scale).round() as i32;
+        let height = ((r.bottom - r.top) as f32 / self.scale).round() as i32;
+        let c = self.draw(item.hDC);
+        c.fill([0, 0, width + 1, height + 1], 0, t.bg);
+        let (bg, fg) = if disabled {
+            (t.hover, t.tone(0x929aaa, 0x818693))
+        } else {
+            match kind {
+                Button::Primary => (if active { 0x3246c9 } else { 0x4157e5 }, 0xffffff),
+                Button::Danger => (if active { 0xa5263a } else { 0xc03347 }, 0xffffff),
+                Button::Delete => (
+                    if active {
+                        t.tone(0xffebee, 0x512f39)
+                    } else {
+                        t.bg
+                    },
+                    t.danger,
+                ),
+                _ => (if active { t.hover } else { t.bg }, t.text),
+            }
+        };
+        let focus =
+            item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+        if focus || matches!(kind, Button::Normal | Button::Delete) {
+            c.fill(
+                [0, 0, width, height],
+                8,
+                if focus { t.accent } else { t.line },
+            );
+            let pad = if focus { 2 } else { 1 };
+            c.fill([pad, pad, width - 2 * pad, height - 2 * pad], 8 - pad, bg);
+            if focus && matches!(kind, Button::Primary | Button::Danger) {
+                c.fill([2, 2, width - 4, height - 4], 6, t.bg);
+                c.fill([3, 3, width - 6, height - 6], 5, bg);
+            }
+        } else {
+            c.fill([0, 0, width, height], 8, bg);
+        }
+        let title = String::from_utf16_lossy(&label[..len]);
+        let (text, font) = if matches!(kind, Button::Close) {
+            ("\u{e711}", Font::Icon)
+        } else {
+            (title.as_str(), Font::Body)
+        };
+        c.text(text, font, [0, 0, width, height], DT_CENTER, fg);
+    }
+
+    pub(crate) fn paragraph(
+        &self,
+        dc: HDC,
+        text: &str,
+        area: [i32; 4],
+        ink: u32,
+        measure: bool,
+    ) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let c = self.draw(dc);
+        let mut rect = c.rect(area);
+        let mut text: Vec<_> = text.encode_utf16().collect();
+        let mut flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        if measure {
+            flags |= DT_CALCRECT;
+        }
+        unsafe {
+            SelectObject(dc, self.fonts[Font::Body as usize].into());
+            SetTextColor(dc, color(ink));
+            DrawTextW(dc, &mut text, &mut rect, flags);
+        }
+        ((rect.bottom - rect.top) as f32 / self.scale).ceil() as i32
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn client_preview(hwnd: HWND) -> Result<crate::pin::Surface> {
+    use windows::Win32::{
+        Foundation::{LPARAM, SIZE, WPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    unsafe {
+        let mut r = RECT::default();
+        GetClientRect(hwnd, &mut r)?;
+        let mut outer = RECT::default();
+        GetWindowRect(hwnd, &mut outer)?;
+        let mut origin = POINT::default();
+        ClientToScreen(hwnd, &mut origin).ok()?;
+        let surface = crate::pin::Surface::new(SIZE {
+            cx: outer.right - outer.left,
+            cy: outer.bottom - outer.top,
+        })?;
+        SendMessageW(
+            hwnd,
+            WM_PRINT,
+            Some(WPARAM(surface.dc.0 as usize)),
+            Some(LPARAM((PRF_CLIENT | PRF_CHILDREN | PRF_NONCLIENT) as isize)),
+        );
+        let client = crate::pin::Surface::new(SIZE {
+            cx: r.right,
+            cy: r.bottom,
+        })?;
+        BitBlt(
+            client.dc,
+            0,
+            0,
+            r.right,
+            r.bottom,
+            Some(surface.dc),
+            origin.x - outer.left,
+            origin.y - outer.top,
+            SRCCOPY,
+        )?;
+        Ok(client)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preview(surface: &crate::pin::Surface, name: &str) {
+    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+        crate::pin::export_preview(
+            surface,
+            std::path::PathBuf::from(dir).join(name).into_os_string(),
+        );
     }
 }

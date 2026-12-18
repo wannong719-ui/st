@@ -1,13 +1,13 @@
 use crate::annotation::{Style, Tool};
+use crate::popup::menu::{self, Item};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
     },
-    UI::WindowsAndMessaging::*,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::Result;
 use windows_numerics::Vector2;
 
 mod palette;
@@ -136,7 +136,7 @@ impl Actions {
             let tool = match action {
                 Action::Recognize => Some(prefs.ocr),
                 Action::Translate => Some(crate::extensions::Tool {
-                    enabled: prefs.translation && prefs.ocr.enabled,
+                    enabled: prefs.translation,
                     pinned: prefs.translation_pinned,
                 }),
                 Action::LongCapture => Some(prefs.scroll),
@@ -221,54 +221,39 @@ impl Actions {
         a.label()
     }
 
-    pub fn choose_more(&self, hwnd: HWND) -> Result<Option<Action>> {
-        let items = &self.more;
-        let id = popup_menu(hwnd, |menu| {
-            for (i, item) in items.iter().enumerate() {
-                let text: Vec<_> = self
-                    .label(*item)
-                    .replace('&', "&&")
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-                unsafe {
-                    AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr()))?;
-                }
-            }
-            Ok(())
-        })?;
-        Ok(id.checked_sub(1).and_then(|i| items.get(i)).copied())
-    }
-}
-
-pub(crate) fn popup_menu(hwnd: HWND, fill: impl FnOnce(HMENU) -> Result<()>) -> Result<usize> {
-    let mut pt = POINT::default();
-    unsafe { GetCursorPos(&mut pt)? };
-    popup_menu_at(hwnd, pt, fill)
-}
-
-pub(crate) fn popup_menu_at(
-    hwnd: HWND,
-    pt: POINT,
-    fill: impl FnOnce(HMENU) -> Result<()>,
-) -> Result<usize> {
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        let result = (|| {
-            fill(menu)?;
-            Ok(TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                None,
-                hwnd,
-                None,
-            )
-            .0 as usize)
-        })();
-        let _ = DestroyMenu(menu);
-        result
+    pub fn choose_more(&self, hwnd: HWND, light: bool) -> Result<Option<Action>> {
+        let items = self
+            .more
+            .iter()
+            .enumerate()
+            .map(|(i, &action)| {
+                let glyph = match self.icon(action) {
+                    Action::Recognize => "\u{e8d2}",
+                    Action::Translate => "\u{e775}",
+                    Action::TextPick => "\u{e8c1}",
+                    Action::LongCapture => "\u{e74b}",
+                    Action::Record => "\u{e714}",
+                    Action::Plugin(index)
+                        if self.plugins[index].icon == crate::plugins::Icon::Qrcode =>
+                    {
+                        "\u{ed14}"
+                    }
+                    _ => "\u{e74c}",
+                };
+                let (label, key) = match action {
+                    Action::Recognize => ("文字识别", "F7"),
+                    Action::LongCapture => ("滚动长截图", "F8"),
+                    Action::Record => ("区域 GIF 录屏", "F9"),
+                    Action::Plugin(index) if self.plugin_id(index) == Some("st.textpick") => {
+                        ("截图取词", "F6")
+                    }
+                    _ => (self.label(action), ""),
+                };
+                Item::new(i + 1, glyph, label).shortcut(key)
+            })
+            .collect();
+        let id = menu::at_cursor(hwnd, light, items)?;
+        Ok(id.checked_sub(1).and_then(|i| self.more.get(i)).copied())
     }
 }
 
@@ -855,35 +840,31 @@ impl Icon<'_> {
 
 pub fn context_menu(
     hwnd: HWND,
+    light: bool,
     can_undo: bool,
     can_redo: bool,
     has_marks: bool,
 ) -> Result<Option<Action>> {
-    let items = [
-        (Action::Undo, can_undo),
-        (Action::Redo, can_redo),
-        (Action::Clear, has_marks),
-        (Action::Cancel, true),
+    let items = vec![
+        Item::new(1, "\u{e7a7}", "撤销")
+            .shortcut("Ctrl+Z")
+            .enabled(can_undo),
+        Item::new(2, "\u{e7a6}", "重做")
+            .shortcut("Ctrl+Y")
+            .enabled(can_redo),
+        Item::new(3, "\u{e74d}", "清空标注")
+            .danger()
+            .enabled(has_marks),
+        Item::separator(),
+        Item::new(4, "\u{e711}", "取消").shortcut("Esc"),
     ];
-    let id = popup_menu(hwnd, |menu| unsafe {
-        for (i, (action, enabled)) in items.iter().enumerate() {
-            if *action == Action::Cancel {
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-            }
-            let label: Vec<_> = action.label().encode_utf16().chain(Some(0)).collect();
-            let flags = if *enabled {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            AppendMenuW(menu, flags, i + 1, PCWSTR(label.as_ptr()))?;
-        }
-        Ok(())
-    })?;
-    Ok(id
-        .checked_sub(1)
-        .and_then(|i| items.get(i))
-        .map(|item| item.0))
+    Ok(match menu::at_cursor(hwnd, light, items)? {
+        1 => Some(Action::Undo),
+        2 => Some(Action::Redo),
+        3 => Some(Action::Clear),
+        4 => Some(Action::Cancel),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -959,7 +940,10 @@ mod tests {
         assert_eq!(collapsed.more.len(), if installed { 4 } else { 1 });
         assert_eq!(collapsed.available(Action::Translate), installed);
         prefs.ocr.enabled = false;
-        assert!(!Actions::new(prefs, None).available(Action::Translate));
+        assert_eq!(
+            Actions::new(prefs, None).available(Action::Translate),
+            installed
+        );
     }
 
     #[test]
