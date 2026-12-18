@@ -188,11 +188,7 @@ pub(crate) fn data_folder() -> &'static str {
 }
 
 fn settings_path() -> Result<PathBuf> {
-    let base =
-        std::env::var_os("APPDATA").ok_or_else(|| Error::new(E_FAIL, "找不到 APPDATA 配置目录"))?;
-    Ok(PathBuf::from(base)
-        .join(data_folder())
-        .join("settings.toml"))
+    Ok(crate::data::roaming()?.join("settings.toml"))
 }
 
 fn win_error(error: impl std::fmt::Display) -> Error {

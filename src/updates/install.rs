@@ -20,8 +20,12 @@ pub const UPDATED: &str = "--st-updated";
 const UNINSTALL: PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\wannong719-ui.ST");
 
-// Portable copies share the release channel but do not own the install entry.
-fn sync_version(key: PCWSTR, exe: &Path, version: &str) -> Result<()> {
+pub(crate) fn install_dir() -> Result<Option<PathBuf>> {
+    registered_dir(UNINSTALL, &std::env::current_exe()?)
+}
+
+// A portable copy must not pick up another copy's data or update its registration.
+fn registered_dir(key: PCWSTR, exe: &Path) -> Result<Option<PathBuf>> {
     let mut path = [0u16; 1024];
     let mut size = size_of_val(&path) as u32;
     let status = unsafe {
@@ -36,12 +40,17 @@ fn sync_version(key: PCWSTR, exe: &Path, version: &str) -> Result<()> {
         )
     };
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-        return Ok(());
+        return Ok(None);
     }
     status.ok()?;
     use std::os::windows::ffi::OsStringExt;
     let directory = std::ffi::OsString::from_wide(&path[..(size as usize / 2).saturating_sub(1)]);
-    if directory.is_empty() || Path::new(&directory).join("st.exe") != exe {
+    let directory = PathBuf::from(directory);
+    Ok((directory.is_absolute() && directory.join("st.exe") == exe).then_some(directory))
+}
+
+fn sync_version(key: PCWSTR, exe: &Path, version: &str) -> Result<()> {
+    if registered_dir(key, exe)?.is_none() {
         return Ok(());
     }
     let value: Vec<_> = version.encode_utf16().chain(Some(0)).collect();
@@ -239,6 +248,14 @@ mod tests {
             )
             .ok()?;
         }
+        assert_eq!(
+            registered_dir(key, Path::new(r"D:\Downloads\st.exe"))?,
+            None
+        );
+        assert_eq!(
+            registered_dir(key, Path::new(r"D:\安装 目录\ST\st.exe"))?,
+            Some(PathBuf::from(r"D:\安装 目录\ST"))
+        );
         sync_version(key, Path::new(r"D:\Downloads\st.exe"), "0.9.0")?;
         assert!(version().is_err());
         sync_version(key, Path::new(r"D:\安装 目录\ST\st.exe"), "0.9.0")?;

@@ -1,9 +1,9 @@
-use super::{Manifest, User, error, package, user};
+use super::{Manifest, User, error, package};
 
 use std::{
     fs,
     io::{Read, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -14,10 +14,10 @@ use windows::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::*,
     },
-    core::{Error, Owned, PCWSTR, PWSTR, Result},
+    core::{Error, Result},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn installed(
     path: &Path,
@@ -26,24 +26,29 @@ pub fn installed(
     data: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let user = User::current()?;
-    let dir = user.files(|| {
-        let bytes = package::read(path, package::MAX_PACKAGE)?;
-        let (manifest, exe) = package::inspect(&bytes, None)?;
-        if &manifest != expected {
-            return Err(error("插件已变更，请重新打开 ST"));
-        }
-        let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
-        fs::File::create_new(dir.path().join("plugin.exe"))?.write_all(&exe)?;
-        Ok(dir)
-    })?;
-    let program = dir.path().join("plugin.exe");
+    let bytes = user.files(|| package::read(path, package::MAX_PACKAGE))?;
     if let Some(token) = user.token() {
-        // Never let TempDir recursively clean a user-writable tree as admin.
-        let path = dir.keep();
-        let result = invoke_limited(token, &program, arg, data);
-        let _ = user.files(|| Ok(fs::remove_dir_all(path)?));
-        return result;
+        return super::worker::request(&user, token, expected, arg, &bytes, &data);
     }
+    run_signed(&bytes, expected, arg, data)
+}
+
+pub(super) fn run_signed(
+    bytes: &[u8],
+    expected: &Manifest,
+    arg: Option<&str>,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    if crate::admin::elevated() {
+        return Err(error("无法以普通用户身份运行插件"));
+    }
+    let (manifest, exe) = package::inspect(bytes, None)?;
+    if &manifest != expected {
+        return Err(error("插件已变更，请重新打开 ST"));
+    }
+    let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
+    let program = dir.path().join("plugin.exe");
+    fs::File::create_new(&program)?.write_all(&exe)?;
     let mut command = Command::new(&program);
     command
         .current_dir(dir.path())
@@ -86,76 +91,12 @@ pub(super) fn invoke(mut cmd: Command, arg: Option<&str>, data: Vec<u8>) -> Resu
     communicate(cmd, data, TIMEOUT, output_limit(arg))
 }
 
-fn output_limit(arg: Option<&str>) -> usize {
+pub(super) fn output_limit(arg: Option<&str>) -> usize {
     if arg == Some("--st-layout") {
         2 * 1024 * 1024
     } else {
         65536
     }
-}
-
-// Command::spawn always inherits the process token, even on an impersonating
-// thread. Start suspended with the explicit UAC token and verify before resume.
-fn invoke_limited(
-    token: HANDLE,
-    program: &Path,
-    arg: Option<&str>,
-    data: Vec<u8>,
-) -> Result<Vec<u8>> {
-    let (stdin, input) = std::io::pipe()?;
-    let (output, stdout) = std::io::pipe()?;
-    let stderr = fs::File::create("NUL")?;
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
-        hStdInput: HANDLE(stdin.as_raw_handle()),
-        hStdOutput: HANDLE(stdout.as_raw_handle()),
-        hStdError: HANDLE(stderr.as_raw_handle()),
-        ..Default::default()
-    };
-    let file: Vec<_> = program.as_os_str().encode_wide().chain(Some(0)).collect();
-    let folder: Vec<_> = program
-        .parent()
-        .unwrap()
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // Only a single protocol switch is accepted. Images and secrets use stdin.
-    let mut args = String::from("plugin.exe");
-    if let Some(arg) = arg {
-        if !arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b))
-        {
-            return Err(error("插件参数无效"));
-        }
-        args.push(' ');
-        args.push_str(arg);
-    }
-    let mut args: Vec<_> = args.encode_utf16().chain(Some(0)).collect();
-    let mut child = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessWithTokenW(
-            token,
-            CREATE_PROCESS_LOGON_FLAGS::default(),
-            PCWSTR(file.as_ptr()),
-            Some(PWSTR(args.as_mut_ptr())),
-            CREATE_SUSPENDED | CREATE_NO_WINDOW,
-            None,
-            PCWSTR(folder.as_ptr()),
-            &startup,
-            &mut child,
-        )?;
-    }
-    let process = unsafe { Owned::new(child.hProcess) };
-    let thread = unsafe { Owned::new(child.hThread) };
-    drop((stdin, stdout, stderr));
-    if user::check_child(*process, token).is_err() || unsafe { ResumeThread(*thread) } == u32::MAX {
-        terminate(*process);
-        return Err(error("无法确认插件以普通用户权限运行，已停止启动"));
-    }
-    exchange(*process, input, output, data, TIMEOUT, output_limit(arg))
 }
 
 fn terminate(process: HANDLE) {

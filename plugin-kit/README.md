@@ -50,16 +50,17 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 
 ## 本地文件和设置
 
-ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugins` 下。以二维码插件为例，三个文件分别是 `st.qrcode.stplugin`、`st.qrcode.backup` 和 `catalog.dat`。首次安装时没有备份，成功刷新目录后才会生成缓存。
+正式安装版的插件目录位于安装目录下的 `Data\plugins`，便携版位于 `%LOCALAPPDATA%\ST\plugins`。以二维码插件为例，三个文件分别是 `st.qrcode.stplugin`、`st.qrcode.backup` 和 `catalog.dat`。首次安装时没有备份，成功刷新目录后才会生成缓存。
 
-启用和固定偏好保存在 `%APPDATA%\ST\settings.toml` 的 `[plugins."st.qrcode"]` 表中。手动编辑时请参考[设置保存与路径转义示例](../README.md#设置如何保存)。修改偏好不会安装插件。
+启用和固定偏好保存在[本地数据](../README.md#本地数据)中 `settings.toml` 的 `[plugins."st.qrcode"]` 表内。手动编辑时请参考[设置保存与路径转义示例](../README.md#设置如何保存)。修改偏好不会安装插件。
 
 ## 信任和密钥
 
 - 主程序编译时嵌入 `plugin-kit/publisher.blob`，格式为 Windows CNG RSA 公钥。公钥可提交。私钥默认位于 `%LOCALAPPDATA%\ST-Publisher\plugin-rsa.dpapi`，仅当前 Windows 用户可通过 DPAPI 解密。不要提交、发布或传到 GitHub Actions。
 - **发布前请安排可恢复的离线密钥备份。** 单独复制 DPAPI 文件到另一台电脑通常无法解密。丢失密钥后需要发布内嵌新公钥的 ST，重新签署目录与插件。普通构建与安装无需私钥。
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
-- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。ST 提权时以 UAC 配对的普通用户令牌核对身份。如果配对令牌只能标识身份，ST 会核对桌面进程的登录标识、会话和权限，全部匹配后才使用它的普通用户主令牌管理和启动插件。插件进程开始执行前会再次核对身份和权限。无法取得普通权限时停用外部插件。未签名的本地开发模式仍要求 ST 以普通权限启动。
+- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。
+- ST 提权时以 UAC 配对的普通用户令牌核对桌面登录身份，使用普通权限读写插件目录。每次调用插件时，由 Windows 桌面启动一个普通权限的 ST 工作进程。主程序核对它的程序路径、登录标识、会话及权限后，才通过一次性本机管道传入插件包和任务数据。工作进程验证签名、清单和程序哈希，调用插件后退出。截图和配置不会写入命令行。无法确认普通用户身份时停止调用。未签名的本地开发模式仍要求 ST 以普通权限启动。
 
 ## 接口 v1
 
@@ -73,7 +74,7 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 
 在开发配置中增加 `configurable = true`，打包时加 `-Configurable`。ST 验证已安装插件后，通过 `--st-schema` 获取声明、绘制设置页。测试连接和获取选项使用当前输入，不自动保存。运行时通过标准输入传入配置和图片。详见[协议和字段说明](https://github.com/wannong719-ui/st-plugins#可配置插件接口-v2)。
 
-配置由 Windows DPAPI 保护，按用户、渠道、来源和插件 ID 分开保存。路径为 `%LOCALAPPDATA%\<渠道目录>\plugins\settings\<来源>\<插件 ID>.dpapi`。来源为本地调试的 `local` 或安装的 `installed`。卸载时保留配置，如需清除可手动删除对应文件。插件运行时可以读取自己的配置，请仅使用可信插件。
+配置由 Windows DPAPI 保护，按用户、渠道、来源和插件 ID 分开保存。路径为插件目录下的 `settings\<来源>\<插件 ID>.dpapi`。来源为本地调试的 `local` 或安装的 `installed`。卸载时保留配置，如需清除可手动删除对应文件。插件运行时可以读取自己的配置，请仅使用可信插件。
 
 ## 主程序发布
 

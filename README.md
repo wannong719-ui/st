@@ -8,7 +8,7 @@ ST 是用 Rust 和 Windows 原生 API 开发的截图工具。按 **F1** 截图�
 
 在 [GitHub Releases](https://github.com/wannong719-ui/st/releases) 选择安装方式，运行后 ST 会驻留在系统托盘。
 
-- **安装版**使用 `ST-Setup.exe`，默认安装到当前用户的 `%LOCALAPPDATA%\Programs\ST`。可更改目录、创建桌面快捷方式，在 Windows「设置 → 应用 → 已安装的应用」中卸载。卸载保留设置、插件和历史。
+- **安装版**使用 `ST-Setup.exe`，默认安装到当前用户的 `%LOCALAPPDATA%\Programs\ST`。可更改目录、创建桌面快捷方式，在 Windows「设置 → 应用 → 已安装的应用」中卸载。请使用当前用户可写、支持文件权限的独立目录（如 NTFS 分区）。[本地数据](#本地数据)保存在所选目录的 `Data` 文件夹内，卸载时保留。
 - **便携版**直接运行 `st.exe`。从便携版转为安装版时，请运行安装包并选择独立目录。安装包会迁移已启用的 ST 开机启动项，原便携文件由你保留或移除。
 
 安装或卸载时，如果 ST 正在运行，请先保存截图和贴图，再点击「退出并继续」。如果 ST 以管理员身份运行，可能需要右键点击任务栏右下角的 ST 图标，选择「退出」。向导会在 ST 退出后自动进入下一步。
@@ -82,7 +82,7 @@ ST 是用 Rust 和 Windows 原生 API 开发的截图工具。按 **F1** 截图�
 
 ### 设置如何保存
 
-开关和图片格式更改后自动保存。编辑保存目录或历史保留规则时，按 `Enter`、移出输入框或关闭设置窗口即可保存。开机启动由 Windows 单独管理，其他设置保存在 `%APPDATA%\ST\settings.toml`。
+开关和图片格式更改后自动保存。编辑保存目录或历史保留规则时，按 `Enter`、移出输入框或关闭设置窗口即可保存。开机启动由 Windows 单独管理，其他设置保存在 [本地数据](#本地数据) 中的 `settings.toml`。
 
 在设置窗口中直接填写已有目录，例如 `D:\图片\截图`。留空时使用系统默认位置。
 
@@ -123,7 +123,7 @@ pinned = false
 
 首次切换到主程序独立签名密钥时，旧客户端需要从 [GitHub Releases](https://github.com/wannong719-ui/st/releases) 手动下载一次新版。后续版本可以直接在客户端中更新。
 
-系统错误弹窗显示操作原因。正式版在 `%LOCALAPPDATA%\ST\errors.log` 记录时间、操作名称和错误码，日志超过 256 KiB 后重新写入。
+系统错误弹窗显示操作原因。本地数据目录下的 `errors.log` 记录时间、操作名称和错误码，日志超过 256 KiB 后重新写入。
 
 ## 屏幕取色
 
@@ -147,15 +147,17 @@ pinned = false
 
 ## 本地数据
 
-截图历史和贴图恢复默认开启，剪贴板历史默认关闭。在「设置 → 关于 → 本地数据」可查看配置文件和三类历史或备份的完整路径。下表中的路径可以直接粘贴到资源管理器地址栏。
+截图历史和贴图恢复默认开启，剪贴板历史默认关闭。在「设置 → 关于 → 本地数据」可查看实际路径。手动导出图片的保存目录仍由「常规」里的设置决定。
 
-| 内容 | 位置 |
-| --- | --- |
-| 设置文件 | `%APPDATA%\ST\settings.toml` |
-| 截图历史 | `%LOCALAPPDATA%\ST\history` |
-| 贴图备份 | `%LOCALAPPDATA%\ST\pins` |
-| 剪贴板历史 | `%LOCALAPPDATA%\ST\clipboard` |
-| 插件包、备份和已验证的目录缓存 | `%LOCALAPPDATA%\ST\plugins` |
+例如，安装到 `D:\应用\ST` 后，安装版首次启动会将旧版的设置、历史、贴图、插件和日志复制到 `D:\应用\ST\Data`，原文件仍留在 AppData。复制完成后才启用新目录。后续更新或同目录重装沿用已有数据，安装版和便携版的后续更改各自独立。加密的剪贴板记录和插件配置仍绑定原 Windows 账户。
+
+| 内容 | 安装版（相对安装目录） | 便携版 |
+| --- | --- | --- |
+| 设置文件 | `Data\settings.toml` | `%APPDATA%\ST\settings.toml` |
+| 截图历史 | `Data\history` | `%LOCALAPPDATA%\ST\history` |
+| 贴图备份 | `Data\pins` | `%LOCALAPPDATA%\ST\pins` |
+| 剪贴板历史 | `Data\clipboard` | `%LOCALAPPDATA%\ST\clipboard` |
+| 插件包、配置、备份和目录缓存 | `Data\plugins` | `%LOCALAPPDATA%\ST\plugins` |
 
 ## 从源码构建
 
@@ -172,7 +174,7 @@ pinned = false
 | Beta 测试版 | `dist\beta\st-beta.exe` | 橙色 B | Ctrl+F1 / Ctrl+F3 | Ctrl+Alt+V | `ST-Beta` |
 | Stable 正式版 | GitHub Releases 中的 `ST-Setup.exe` 或 `st.exe` | 原图标 | F1 / F3 | Alt+V | `ST` |
 
-三种渠道可以同时运行，每个渠道只保留一个实例。上表列出默认快捷键，已保存的自定义快捷键优先。剪贴板历史需手动开启。各渠道分别在 `%APPDATA%` 和 `%LOCALAPPDATA%` 下保存设置、历史、插件和备份。Dev 不设置开机启动，Beta 和正式版有各自的 Windows 启动项。要在本次调试中停用全局快捷键，可运行 `.\dist\dev\st-dev.exe --no-hotkeys`。
+三种渠道可以同时运行，每个渠道只保留一个实例。上表列出默认快捷键，已保存的自定义快捷键优先。剪贴板历史需手动开启。表中的数据文件夹名适用于 AppData，正式安装版使用安装目录下的 `Data`。Dev 不设置开机启动，Beta 和正式版有各自的 Windows 启动项。要在本次调试中停用全局快捷键，可运行 `.\dist\dev\st-dev.exe --no-hotkeys`。
 
 直接执行 `cargo run` 或 `cargo build` 默认使用 Dev，`cargo build --release` 默认使用 Beta。Cargo 在 `target` 下保留包名 `st.exe`，打包脚本会按渠道命名。渠道在编译时确定，重命名不会切换配置或更新来源。
 

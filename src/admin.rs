@@ -69,21 +69,31 @@ pub fn restart(owner: HWND, mode: usize) -> Result<bool> {
 /// Ask the desktop shell to start the normal user's copy. A direct child
 /// would inherit our elevated token, even with ShellExecute's "open" verb.
 pub fn restart_normal(for_update: bool) -> Result<bool> {
-    use windows::Win32::Foundation::E_FAIL;
-    use windows::{
-        Win32::{
-            System::{Com::*, Variant::VARIANT},
-            UI::Shell::*,
-        },
-        core::{BSTR, Error, Interface},
-    };
-    let path = std::env::current_exe()?;
-    let file = BSTR::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
     let args = if for_update {
         format!("{RESTART} {UPDATE}")
     } else {
         parameters(6)
     };
+    launch_normal(&args, false).map_err(|e| {
+        crate::log_error("启动普通权限进程", &e);
+        windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "无法通过桌面重新启动，请从托盘退出后在资源管理器中打开 ST。",
+        )
+    })?;
+    Ok(true)
+}
+
+pub(crate) fn launch_normal(args: &str, background: bool) -> Result<()> {
+    use windows::{
+        Win32::{
+            System::{Com::*, Variant::VARIANT},
+            UI::Shell::*,
+        },
+        core::{BSTR, Interface},
+    };
+    let path = std::env::current_exe()?;
+    let file = BSTR::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
     let empty = VARIANT::default();
     unsafe {
         let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
@@ -92,29 +102,22 @@ pub fn restart_normal(for_update: bool) -> Result<bool> {
             .cast()?;
         let browser: IShellBrowser = desktop.QueryService(&SID_STopLevelBrowser)?;
         // The desktop view returns its background object only as IDispatch.
-        let background: IDispatch = browser
+        let desktop_view: IDispatch = browser
             .QueryActiveShellView()?
             .GetItemObject(SVGIO_BACKGROUND)?;
-        let view: IShellFolderViewDual = background.cast()?;
+        let view: IShellFolderViewDual = desktop_view.cast()?;
         let dispatch: IShellDispatch2 = view.Application()?.cast()?;
-        let _ = CoAllowSetForegroundWindow(&dispatch, None);
-        dispatch
-            .ShellExecute(
-                &file,
-                &VARIANT::from(args.as_str()),
-                &empty,
-                &VARIANT::from("open"),
-                &empty,
-            )
-            .map_err(|e| {
-                crate::log_error("启动普通权限进程", &e);
-                Error::new(
-                    E_FAIL,
-                    "无法通过桌面重新启动，请从托盘退出后在资源管理器中打开 ST。",
-                )
-            })?;
+        if !background {
+            let _ = CoAllowSetForegroundWindow(&dispatch, None);
+        }
+        dispatch.ShellExecute(
+            &file,
+            &VARIANT::from(args),
+            &empty,
+            &VARIANT::from("open"),
+            &VARIANT::from(if background { 0i32 } else { SW_SHOWNORMAL.0 }),
+        )
     }
-    Ok(true)
 }
 
 #[cfg(test)]

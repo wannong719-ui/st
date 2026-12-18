@@ -103,7 +103,7 @@ fn limited_primary(linked: HANDLE) -> Result<Owned<HANDLE>> {
     unsafe {
         DuplicateTokenEx(
             source,
-            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            TOKEN_QUERY | TOKEN_DUPLICATE,
             None,
             SecurityImpersonation,
             TokenPrimary,
@@ -227,6 +227,53 @@ mod tests {
                 restricted.catalog.len()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a split-token desktop, signed ST_PLUGIN_STORE_FIXTURE and ST_QR_FIXTURE"]
+    fn desktop_worker_runs_settings_and_screenshot_plugins() -> Result<()> {
+        use crate::plugins::{Manager, package, runtime, worker};
+        let token = desktop_token()?;
+        Logon::limited(*token)?;
+        let user = User(Some(limited_primary(*token)?));
+        let store = std::path::PathBuf::from(std::env::var_os("ST_PLUGIN_STORE_FIXTURE").unwrap());
+        let manager = user.files(|| Manager::at(&store))?;
+        let png = std::fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
+        let mut configured = 0;
+        let mut recognized = false;
+        for (id, manifest) in &manager.installed {
+            let bytes = user.files(|| {
+                package::read(&store.join(format!("{id}.stplugin")), package::MAX_PACKAGE)
+            })?;
+            let call = |arg, data: &[u8]| {
+                worker::request(&user, user.token().unwrap(), manifest, arg, &bytes, data)
+            };
+            if id == crate::plugins::PADDLE {
+                if let Some(image) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
+                    let text = runtime::text(&call(None, &std::fs::read(image)?)?)?;
+                    assert!(text.to_lowercase().contains("hello"));
+                    println!("{id}: OCR OK");
+                }
+            } else if manager.configurable(id) {
+                let reply = call(Some("--st-schema"), &[])?;
+                let schema: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+                assert!(!schema["fields"].as_array().unwrap().is_empty());
+                println!("{id}: settings OK");
+                configured += 1;
+            } else if id == "st.qrcode" {
+                assert_eq!(runtime::text(&call(None, &png)?)?, "ST local plugin test");
+                println!("{id}: image OK");
+                recognized = true;
+                let mut tampered = manifest.clone();
+                tampered.name.push('!');
+                let err =
+                    worker::request(&user, user.token().unwrap(), &tampered, None, &bytes, &png)
+                        .unwrap_err();
+                assert!(err.message().contains("插件已变更"));
+            }
+        }
+        assert!(configured > 0 && recognized);
         Ok(())
     }
 

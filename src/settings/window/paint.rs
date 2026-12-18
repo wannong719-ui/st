@@ -1307,19 +1307,20 @@ impl Canvas {
 
     fn local_data(&mut self) {
         let t = self.theme;
-        self.card(316., 214.);
+        self.card(316., 252.);
         for (i, (name, path)) in [
             ("配置文件", crate::settings::settings_path()),
             ("截图历史", crate::history::History::directory()),
             ("贴图备份", crate::pin::backup_dir()),
             ("剪贴板历史", crate::clipboard_history::History::directory()),
+            ("插件目录", crate::plugins::Manager::directory()),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 345. + 52. * i as f32;
+            let y = 342. + 50. * i as f32;
             if i != 0 {
-                self.line(y - 26.);
+                self.line(y - 25.);
             }
             self.text(name, 6, 232., y, 110., t.text);
             let path = path

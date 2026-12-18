@@ -6,6 +6,7 @@ mod capture;
 mod channel;
 mod clipboard;
 mod clipboard_history;
+mod data;
 mod extensions;
 mod history;
 mod icon;
@@ -203,6 +204,17 @@ thread_local! {
 }
 
 fn main() {
+    // A one-shot desktop worker must never enter the tray or auto-elevation path.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == plugins::worker::FLAG)
+    {
+        if let Err(err) = plugins::worker::serve(std::env::args_os().skip(2)) {
+            eprintln!("插件进程启动失败: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run() {
         if std::env::args_os()
             .nth(2)
@@ -307,6 +319,7 @@ fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
     let _apartment = ComApartment;
+    data::initialize()?;
     let options = settings::Settings::load().unwrap_or_else(|error| {
         report_error(None, "读取设置失败，已使用默认设置", &error);
         settings::Settings::default()
@@ -2622,10 +2635,9 @@ unsafe extern "system" fn host_proc(
 fn log_error(title: &str, error: &Error) {
     eprintln!("{title}: {error}");
     // Keep diagnostic codes out of dialogs, and sensitive content out of the log.
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+    let Ok(dir) = data::local() else {
         return;
     };
-    let dir = std::path::PathBuf::from(base).join(settings::data_folder());
     let path = dir.join("errors.log");
     if std::fs::create_dir_all(dir).is_err() {
         return;

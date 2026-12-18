@@ -28,6 +28,14 @@ try {
     } finally {
         $lease.Dispose()
     }
+    $conflict = Join-Path $test '已有其他数据'
+    New-Item -ItemType Directory -Path "$conflict\Data" | Out-Null
+    Set-Content -LiteralPath "$conflict\Data\other.txt" -Value 'unrelated'
+    Invoke-TestInstaller $setup "/S /D=$conflict" 1
+    if ((Test-Path $key) -or (Test-Path "$conflict\st.exe") -or
+        (Get-Content -LiteralPath "$conflict\Data\other.txt") -cne 'unrelated') {
+        throw 'Installer claimed an unrelated Data folder.'
+    }
     Invoke-TestInstaller $setup "/S /D=$dir"
     $reg = Get-ItemProperty -LiteralPath $key
     if ($reg.InstallLocation -cne $dir -or $reg.DisplayVersion -cne $source.VersionInfo.ProductVersion -or
@@ -38,6 +46,9 @@ try {
         throw 'Startup entry was not migrated.'
     }
     Set-Content -LiteralPath "$dir\keep.txt" -Value 'user data'
+    New-Item -ItemType Directory -Path "$dir\Data" | Out-Null
+    Set-Content -LiteralPath "$dir\Data\.st-data-v1" -Value ST
+    Set-Content -LiteralPath "$dir\Data\settings.toml" -Value 'restore_pins = true'
     $lease = [Threading.Mutex]::new($false, "Local\ST.Test.$id")
     try {
         # Run in place so we can inspect the uninstaller's own exit status.
@@ -53,6 +64,9 @@ try {
         if (Test-Path -LiteralPath $path) { throw "Unexpected leftover $path" }
     }
     if (!(Test-Path "$dir\keep.txt")) { throw 'Uninstaller removed unrelated files.' }
+    if ((Get-Content -LiteralPath "$dir\Data\settings.toml") -cne 'restore_pins = true') {
+        throw 'Reinstall or uninstall changed local data.'
+    }
     if ((Get-Item -LiteralPath $run).GetValue($app)) { throw 'Startup entry was not removed.' }
     Write-Host 'Install, reinstall, autostart migration, shortcuts and uninstall verified.'
 } finally {

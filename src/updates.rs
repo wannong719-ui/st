@@ -5,6 +5,7 @@ use serde::Deserialize;
 use windows::core::Result;
 
 mod install;
+pub(crate) use install::install_dir;
 pub use install::{Installed, UPDATED, cleanup};
 const MAX_EXE: usize = 64 * 1024 * 1024;
 const RELEASE_KEY: &[u8] = include_bytes!("../plugin-kit/release.blob");

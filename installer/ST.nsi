@@ -42,6 +42,8 @@ Page custom RunningPage RunningLeave
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW FirstPage
 !define MUI_COMPONENTSPAGE_NODESC
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择当前用户可写的独立目录。设置、截图历史、贴图、剪贴板历史和插件将保存在所选目录的 Data 文件夹中。首次启动会复制旧数据，卸载时保留 Data。"
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录（请使用 NTFS 等支持文件权限的分区）"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\st.exe"
@@ -105,6 +107,12 @@ Section "ST 主程序（仅当前用户）" Main
       MessageBox MB_OK|MB_ICONSTOP "目标文件已存在，请选择单独的安装目录。" /SD IDOK
       Abort
     ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\Data"
+  ${AndIfNot} ${FileExists} "$INSTDIR\Data\.st-data-v1"
+    MessageBox MB_OK|MB_ICONSTOP "所选目录的 Data 已被其他文件占用。请使用独立的安装目录。" /SD IDOK
+    SetErrorLevel 1
+    Abort
   ${EndIf}
   SetOutPath "$INSTDIR"
   SetOverwrite on
