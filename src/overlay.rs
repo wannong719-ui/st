@@ -25,7 +25,9 @@ use windows::{
         },
         UI::{
             Input::{
-                Ime::{HIMC, IACE_DEFAULT, ImmAssociateContextEx, ImmGetVirtualKey},
+                Ime::{
+                    HIMC, IACE_DEFAULT, IMN_OPENCANDIDATE, ImmAssociateContextEx, ImmGetVirtualKey,
+                },
                 KeyboardAndMouse::*,
             },
             WindowsAndMessaging::*,
@@ -35,6 +37,7 @@ use windows::{
 };
 
 mod hints;
+mod ime;
 mod textpick;
 
 pub const WM_SNIP_DONE: u32 = WM_APP + 3;
@@ -74,6 +77,7 @@ struct OverlayState {
     scan: RefCell<ScanState>,
     selection: RefCell<Selection>,
     editor: RefCell<Editor>,
+    ime: ime::Anchor,
     renderer: Renderer,
     actions: RefCell<std::rc::Rc<Actions>>,
     plugin: RefCell<Option<String>>,
@@ -273,6 +277,7 @@ impl Overlay {
                 scan: RefCell::new(ScanState::Waiting),
                 selection: RefCell::new(selection),
                 editor: RefCell::new(editor),
+                ime: ime::Anchor::default(),
                 renderer,
                 actions: RefCell::new(Actions::new(Default::default(), presentation).into()),
                 plugin: RefCell::default(),
@@ -539,6 +544,17 @@ impl OverlayState {
             return;
         }
         editor.caret_visible = (active && focused).then_some(true);
+        let caret = editor.text_draft().filter(|_| focused).and_then(|mark| {
+            let bounds = self.selection.borrow().locked()?.bounds;
+            let scale = self.regions.monitor_for(bounds).dpi as f32 / 96.;
+            let input = mark
+                .text_input_area(&self.renderer.marks, bounds, scale)
+                .ok()?;
+            Some(ime::caret_rect(input.caret, bounds))
+        });
+        // IMM can synchronously dispatch window messages.
+        drop(editor);
+        self.ime.update(self.hwnd, caret);
         unsafe {
             let blink = GetCaretBlinkTime();
             if active && focused && blink != u32::MAX && blink != 0 {
@@ -1666,6 +1682,7 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
             self.state.as_ref().stop_control_scan();
+            self.state.as_ref().ime.update(self.hwnd, None);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             drop(Box::from_raw(self.state.as_ptr()));
@@ -1726,8 +1743,18 @@ unsafe extern "system" fn window_proc(
                 let result = DefWindowProcW(hwnd, message, wparam, lparam);
                 if overlay.editor.borrow().text_draft().is_none() {
                     set_ime(hwnd, false);
+                } else {
+                    overlay.ime.place(hwnd);
                 }
                 return result;
+            }
+            WM_IME_STARTCOMPOSITION => {
+                overlay.ime.place(hwnd);
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            WM_IME_NOTIFY if wparam.0 == IMN_OPENCANDIDATE as usize => {
+                overlay.ime.place(hwnd);
+                return DefWindowProcW(hwnd, message, wparam, lparam);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 overlay.reset_caret(message == WM_SETFOCUS);
@@ -3188,11 +3215,20 @@ mod tests {
 
     pub(super) fn test_overlay(screen: RECT, window: RECT, control: RECT) -> Result<Overlay> {
         let regions = RegionSnapshot::test_window(screen, window, control);
+        test_overlay_with_regions(screen, regions)
+    }
+
+    pub(super) fn test_overlay_with_regions(
+        screen: RECT,
+        regions: RegionSnapshot,
+    ) -> Result<Overlay> {
+        let width = (screen.right - screen.left) as u32;
+        let height = (screen.bottom - screen.top) as u32;
         let frame = Frame {
             bounds: screen,
-            width: screen.right as u32,
-            height: screen.bottom as u32,
-            pixels: vec![255; (screen.right * screen.bottom * 4) as usize],
+            width,
+            height,
+            pixels: vec![255; (width * height * 4) as usize],
         };
         let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
         static REGISTER: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
@@ -3226,6 +3262,7 @@ mod tests {
         overlay.set_extensions(
             Default::default(),
             vec![crate::plugins::Shortcut {
+                icon: crate::plugins::Profile::legacy("st.textpick").icon,
                 id: "st.textpick".into(),
                 name: "截图取词".into(),
                 pinned: true,
@@ -3347,6 +3384,7 @@ mod tests {
             Default::default(),
             ["st.qrcode", "st.translate"]
                 .map(|id| crate::plugins::Shortcut {
+                    icon: crate::plugins::Profile::legacy(id).icon,
                     id: id.into(),
                     name: id.into(),
                     pinned: true,

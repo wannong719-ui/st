@@ -56,6 +56,92 @@ fn published_catalog_refresh() -> Result<()> {
 }
 
 #[test]
+fn installing_paddle_enables_it_and_selects_it_only_on_install() {
+    use crate::settings::OcrEngine;
+    let mut before = Manager::default();
+    let manifest = Manifest {
+        category: None,
+        icon: None,
+        default_enabled: None,
+        id: PADDLE.into(),
+        name: "PaddleOCR".into(),
+        description: "离线识别".into(),
+        version: Version::new(0, 1, 0),
+        min_st_version: Version::new(0, 3, 0),
+        api_version: 1,
+        platform: "windows-x86_64".into(),
+        action: "image-to-text".into(),
+        executable_sha256: "0".repeat(64),
+    };
+    before.catalog.insert(
+        PADDLE.into(),
+        Release {
+            manifest: manifest.clone(),
+            sha256: "0".repeat(64),
+            size: 1024,
+        },
+    );
+    let prompt = before.download_prompt(PADDLE).unwrap();
+    assert!(prompt.activates_engine());
+    let mut after = before.clone();
+    after.installed.insert(PADDLE.into(), manifest);
+    assert!(after.download_prompt(PADDLE).is_none());
+    let release = after.catalog.get_mut(PADDLE).unwrap();
+    release.manifest.version = Version::new(0, 2, 0);
+    let update = after.download_prompt(PADDLE).unwrap();
+    assert!(!update.activates_engine());
+    assert_eq!(update.current, Some(prompt.version));
+    assert_eq!(update.version, Version::new(0, 2, 0));
+    after.catalog.get_mut(PADDLE).unwrap().sha256 = "1".repeat(64);
+    assert_ne!(after.download_prompt(PADDLE).unwrap(), update);
+
+    let mut old = Settings {
+        ocr_engine: OcrEngine::Windows,
+        ocr_fallback: false,
+        ..Settings::default()
+    };
+    old.plugins.insert(
+        PADDLE.into(),
+        Tool {
+            enabled: false,
+            pinned: false,
+        },
+    );
+    let new = after.install_settings(&before, &old).unwrap();
+    assert_eq!(
+        after.recognition(&new),
+        Recognition::Plugin {
+            id: PADDLE.into(),
+            fallback: false
+        }
+    );
+    assert!(after.rows(&new)[0].tool.enabled);
+    assert!(!new.plugins[PADDLE].pinned);
+    assert!(before.install_settings(&after, &old).is_none());
+    assert!(before.install_settings(&before, &old).is_none());
+    let mut updated = after.clone();
+    updated.installed.get_mut(PADDLE).unwrap().version = Version::new(0, 2, 0);
+    assert!(updated.install_settings(&after, &old).is_none());
+    assert!(after.install_settings(&updated, &old).is_none());
+
+    let mut qr = after.installed[PADDLE].clone();
+    qr.id = "st.qrcode".into();
+    old.plugins.insert(
+        qr.id.clone(),
+        Tool {
+            enabled: false,
+            pinned: false,
+        },
+    );
+    updated.installed.insert(qr.id.clone(), qr);
+    let enabled = updated.install_settings(&after, &old).unwrap();
+    assert!(enabled.plugins["st.qrcode"].enabled);
+    assert!(!enabled.plugins["st.qrcode"].pinned);
+    assert!(!enabled.plugins[PADDLE].enabled);
+    assert_eq!(enabled.ocr_engine, OcrEngine::Windows);
+}
+
+#[test]
 fn inaccessible_store_is_not_an_empty_installation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("plugins");
@@ -248,17 +334,23 @@ fn local_picked_translation() -> Result<()> {
         let frame = output::decode_image(&fs::read(path)?, image::ImageFormat::Png)?;
         let mut settings = Settings::default();
         let engine = manager.recognition(&settings);
-        assert_eq!(engine, Recognition::Paddle { fallback: true });
+        assert_eq!(
+            engine,
+            Recognition::Plugin {
+                id: PADDLE.into(),
+                fallback: true
+            }
+        );
         assert!(manager.shortcuts(&settings).iter().all(|p| p.id != PADDLE));
         let original = crate::ocr::recognize_content(&frame, |f| engine.text(&manager, f))?;
         assert!(original.contains("Hello world"), "{original}");
-        let Outcome::Text(_, text) = manager.run("st.textpick", &frame, engine)? else {
+        let Outcome::Text(_, text) = manager.run("st.textpick", &frame, engine.clone())? else {
             panic!()
         };
         assert_eq!(text.replace("\r\n", "\n"), original.replace("\r\n", "\n"));
         let original = text;
         let mock = mock_translation(original.clone(), "200 OK")?;
-        let Outcome::Text(_, text) = manager.run("st.translate", &frame, engine)? else {
+        let Outcome::Text(_, text) = manager.run("st.translate", &frame, engine.clone())? else {
             panic!()
         };
         mock.join().unwrap();
@@ -270,7 +362,7 @@ fn local_picked_translation() -> Result<()> {
             )
         );
         let mock = mock_translation(original, "429 Too Many Requests")?;
-        let Err(err) = manager.run("st.translate", &frame, engine) else {
+        let Err(err) = manager.run("st.translate", &frame, engine.clone()) else {
             panic!()
         };
         mock.join().unwrap();
@@ -285,9 +377,12 @@ fn local_picked_translation() -> Result<()> {
         );
         assert_eq!(engine.text(&missing, &frame)?, None);
         assert!(
-            Recognition::Paddle { fallback: false }
-                .text(&missing, &frame)
-                .is_err()
+            Recognition::Plugin {
+                id: PADDLE.into(),
+                fallback: false
+            }
+            .text(&missing, &frame)
+            .is_err()
         );
     }
     Ok(())
@@ -466,5 +561,137 @@ fn signed_plugin_lifecycle() -> Result<()> {
     assert_eq!(rolled.installed[&id].version.to_string(), "1.0.0");
     let empty = apply(rolled, Command::Remove(id))?;
     assert!(empty.installed.is_empty() && !path.exists() && !dir.join("st.qrcode.backup").exists());
+    Ok(())
+}
+
+#[test]
+fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
+    use crate::settings::OcrEngine;
+    use serde_json::json;
+    let legacy = json!({"manifest":{"id":"st.example", "name":"Example", "description":"test",
+        "version":"1.0.0", "min_st_version":"0.3.0", "api_version":1, "platform":"windows-x86_64",
+        "action":"image-to-text", "executable_sha256":"0".repeat(64)},
+        "size":100, "sha256":"1".repeat(64)});
+    let mut modern = legacy.clone();
+    modern["manifest"]["version"] = json!("2.0.0");
+    modern["manifest"]["category"] = json!("ocr");
+    modern["manifest"]["icon"] = json!("ocr");
+    modern["manifest"]["default_enabled"] = json!(false);
+    let data = |modern| {
+        serde_json::to_vec(&json!({"schema_version":1,"plugins":[legacy],"plugins_v2":modern}))
+            .unwrap()
+    };
+    let mut mgr = Manager::default();
+    let catalog = parse_index(&data(vec![modern.clone()]))?;
+    assert_eq!(catalog.len(), 1);
+    let m = catalog["st.example"].manifest.clone();
+    assert_eq!(m.version.major, 2);
+    assert!(parse_index(&data(vec![modern.clone(), modern.clone()])).is_err());
+    modern["manifest"]["category"] = json!("future");
+    assert_eq!(
+        parse_index(&data(vec![modern]))?["st.example"]
+            .manifest
+            .version
+            .major,
+        1
+    );
+    let initial = Settings::default();
+    mgr.installed.insert(m.id.clone(), m.clone());
+    let mut previous = mgr.clone();
+    previous.installed.get_mut(&m.id).unwrap().default_enabled = None;
+    let upgraded = mgr.install_settings(&previous, &initial).unwrap();
+    assert!(mgr.enabled(&m.id, &upgraded));
+    let mut settings = mgr.install_settings(&Manager::default(), &initial).unwrap();
+    assert!(!mgr.enabled(&m.id, &settings));
+    assert_eq!(mgr.recognition(&settings), Recognition::Windows);
+    settings.ocr_engine = OcrEngine::plugin(&m.id);
+    settings.plugins.get_mut(&m.id).unwrap().enabled = true;
+    let restored: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        mgr.recognition(&restored),
+        Recognition::Plugin {
+            id: m.id.clone(),
+            fallback: true
+        }
+    );
+    assert!(mgr.shortcuts(&restored).is_empty());
+    let removed = Manager::default()
+        .install_settings(&mgr, &restored)
+        .unwrap();
+    assert_eq!(removed.ocr_engine, OcrEngine::Windows);
+    let mut extension = m;
+    extension.category = Some(Category::Extension);
+    mgr.installed.insert(extension.id.clone(), extension);
+    assert_eq!(mgr.recognition(&restored), Recognition::Windows);
+    assert!(mgr.shortcuts(&initial).is_empty());
+    assert_eq!(mgr.shortcuts(&restored).len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "run alone with ST_OFFLINE_FIXTURE containing signed packages and test images"]
+fn offline_installed_plugins() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var_os("ST_OFFLINE_FIXTURE").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let cache = dir.join("catalog.dat");
+    fs::copy(fixture.join("catalog.dat"), &cache)?;
+    let cached = Manager::load()?;
+    assert_eq!(cached.catalog.len(), 4);
+    for (id, release) in &cached.catalog {
+        let bytes = fs::read(fixture.join("plugins").join(format!("{id}.stplugin")))?;
+        package::inspect(&bytes, Some(release))?;
+        fs::write(dir.join(format!("{id}.stplugin")), bytes)?;
+    }
+    assert!(fetch_catalog(&dir, |_, _, _| Err(error("offline"))).is_err());
+    let mut loaded = Manager::load()?;
+    assert_eq!(loaded.catalog.len(), 4);
+    assert!(
+        loaded
+            .clone()
+            .apply(&dir, Command::Download("st.qrcode".into()), |_, _, _| Err(
+                error("offline")
+            ))
+            .is_err()
+    );
+    loaded.set_catalog(Catalog(BTreeMap::new()));
+    assert_eq!(loaded.rows(&Settings::default()).len(), 4);
+    let Outcome::Editor(mut editor) = loaded.open_editor("st.textpick")? else {
+        panic!()
+    };
+    editor.values.insert("multi_pick".into(), "true".into());
+    configuration::save("st.textpick", editor.values)?;
+    let settings = Settings::default();
+    let image =
+        |file| output::decode_image(&fs::read(fixture.join(file))?, image::ImageFormat::Png);
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&cache, b"corrupt")?;
+        } else {
+            fs::remove_file(&cache)?;
+        }
+        let manager = Manager::load()?;
+        assert!(manager.catalog.is_empty());
+        assert_eq!(manager.rows(&settings).len(), 4);
+        assert_eq!(manager.shortcuts(&settings).len(), 3);
+        for id in ["st.textpick", "st.translate"] {
+            let Outcome::Editor(editor) = manager.open_editor(id)? else {
+                panic!()
+            };
+            if id == "st.textpick" {
+                assert_eq!(editor.values["multi_pick"], "true");
+            }
+        }
+        let engine = manager.recognition(&settings);
+        let text = engine.text(&manager, &image("worker-ocr.png")?)?.unwrap();
+        assert!(text.to_lowercase().contains("hello"));
+        let Outcome::Text(_, qr) = manager.run("st.qrcode", &image("qr.png")?, engine)? else {
+            panic!()
+        };
+        assert_eq!(qr, "ST local plugin test");
+        println!("corrupt={corrupt}: four installed, settings, OCR and QR passed");
+    }
     Ok(())
 }

@@ -18,6 +18,7 @@ fn enabled_overlay(translate: bool) -> Result<Overlay> {
         plugins
             .into_iter()
             .map(|id| crate::plugins::Shortcut {
+                icon: crate::plugins::Profile::legacy(id).icon,
                 id: id.into(),
                 name: id.into(),
                 pinned: true,

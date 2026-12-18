@@ -131,12 +131,20 @@ impl Tips {
         }
         self.scale = scale;
         std::mem::swap(&mut self.items, items);
-        if !self
-            .items
-            .iter()
-            .any(|t| t.rect.is_none() && Some(t.id) == state.hovered.get())
+        if state
+            .hovered
+            .get()
+            .is_some_and(|id| !self.tracks(state, id))
         {
             state.hovered.set(None);
+        }
+    }
+
+    fn tracks(&self, state: &State, id: usize) -> bool {
+        if state.download.borrow().is_some() {
+            matches!(id, DOWNLOAD_CANCEL | DOWNLOAD_ACCEPT | DOWNLOAD_CLOSE)
+        } else {
+            self.items.iter().any(|t| t.rect.is_none() && t.id == id)
         }
     }
 }
@@ -158,14 +166,7 @@ impl State {
         else {
             return;
         };
-        if current == Some(id)
-            || !self
-                .tips
-                .borrow()
-                .items
-                .iter()
-                .any(|t| t.rect.is_none() && t.id == id)
-        {
+        if current == Some(id) || !self.tips.borrow().tracks(self, id) {
             return;
         }
         unsafe {

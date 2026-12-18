@@ -1,22 +1,23 @@
 use super::{Manager, Settings, error, output, runtime};
-use crate::{capture::Frame, settings::OcrEngine};
+use crate::capture::Frame;
 use windows::core::Result;
 
 pub(crate) const PADDLE: &str = "st.paddleocr";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Recognition {
     Windows,
-    Paddle { fallback: bool },
+    Plugin { id: String, fallback: bool },
 }
 
 impl Manager {
     pub fn recognition(&self, settings: &Settings) -> Recognition {
-        if settings.ocr_engine == OcrEngine::PaddleOcr
-            && settings.plugins.get(PADDLE).is_none_or(|t| t.enabled)
-            && self.plugin_name(PADDLE).is_ok()
+        if let Some(id) = settings.ocr_engine.id()
+            && self.is_engine(id)
+            && self.enabled(id, settings)
         {
-            Recognition::Paddle {
+            Recognition::Plugin {
+                id: id.into(),
                 fallback: settings.ocr_fallback,
             }
         } else {
@@ -25,12 +26,12 @@ impl Manager {
     }
 
     pub fn text_layout(&self, frame: Frame, engine: Recognition) -> Result<LayoutReply> {
-        let layout = |id| {
+        let layout = |id: &str| {
             let bytes = self.invoke(id, Some("--st-layout"), output::png_bytes(&frame)?)?;
             LayoutReply::parse(&bytes, frame.width as i32, frame.height as i32)
         };
-        if let Some(reply) = engine.attempt(|| {
-            let result = layout(PADDLE)?;
+        if let Some(reply) = engine.attempt(|id| {
+            let result = layout(id)?;
             let found = result.lines.iter().any(|row| !row.is_empty());
             Ok((result, found))
         })? {
@@ -43,20 +44,20 @@ impl Manager {
 impl Recognition {
     // None delegates to the caller's existing Windows OCR path, which
     // remains usable even when the optional engine cannot start.
-    fn attempt<T>(self, run: impl FnOnce() -> Result<(T, bool)>) -> Result<Option<T>> {
-        let Self::Paddle { fallback } = self else {
+    fn attempt<T>(&self, run: impl FnOnce(&str) -> Result<(T, bool)>) -> Result<Option<T>> {
+        let Self::Plugin { id, fallback } = self else {
             return Ok(None);
         };
-        match run() {
-            Ok((_, false)) | Err(_) if fallback => Ok(None),
+        match run(id) {
+            Ok((_, false)) | Err(_) if *fallback => Ok(None),
             Ok((value, _)) => Ok(Some(value)),
             Err(err) => Err(err),
         }
     }
 
-    pub fn text(self, manager: &Manager, frame: &Frame) -> Result<Option<String>> {
-        self.attempt(|| {
-            let text = runtime::text(&manager.invoke(PADDLE, None, output::png_bytes(frame)?)?)?;
+    pub fn text(&self, manager: &Manager, frame: &Frame) -> Result<Option<String>> {
+        self.attempt(|id| {
+            let text = runtime::text(&manager.invoke(id, None, output::png_bytes(frame)?)?)?;
             let found = !text.trim().is_empty();
             Ok((text, found))
         })
@@ -98,14 +99,23 @@ mod tests {
 
     #[test]
     fn only_retry_failed_or_empty_ocr_when_enabled() -> Result<()> {
-        let auto = Recognition::Paddle { fallback: true };
-        let strict = Recognition::Paddle { fallback: false };
-        assert_eq!(Recognition::Windows.attempt::<u8>(|| unreachable!())?, None);
-        assert_eq!(auto.attempt(|| Ok((7, true)))?, Some(7));
-        assert_eq!(auto.attempt(|| Ok((0, false)))?, None);
-        assert_eq!(auto.attempt::<u8>(|| Err(error("failed")))?, None);
-        assert_eq!(strict.attempt(|| Ok((0, false)))?, Some(0));
-        assert!(strict.attempt::<u8>(|| Err(error("failed"))).is_err());
+        let auto = Recognition::Plugin {
+            id: PADDLE.into(),
+            fallback: true,
+        };
+        let strict = Recognition::Plugin {
+            id: PADDLE.into(),
+            fallback: false,
+        };
+        assert_eq!(
+            Recognition::Windows.attempt::<u8>(|_| unreachable!())?,
+            None
+        );
+        assert_eq!(auto.attempt(|_| Ok((7, true)))?, Some(7));
+        assert_eq!(auto.attempt(|_| Ok((0, false)))?, None);
+        assert_eq!(auto.attempt::<u8>(|_| Err(error("failed")))?, None);
+        assert_eq!(strict.attempt(|_| Ok((0, false)))?, Some(0));
+        assert!(strict.attempt::<u8>(|_| Err(error("failed"))).is_err());
         assert!(LayoutReply::parse(br#"{"lines":[[[0,0,100,80,false,"Hi"]]]}"#, 50, 80).is_err());
         Ok(())
     }

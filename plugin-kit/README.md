@@ -39,6 +39,8 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 
 ## 发布新版本或其他图片插件
 
+常规发布请使用 [st-plugins 的发布流程](https://github.com/wannong719-ui/st-plugins#维护与发布)。在该仓库的 `release/plugins.json` 声明 `category`、`icon` 和 `default_enabled`，新包进入签名目录的 `plugins_v2`。下方脚本用于兼容旧格式，生成的包进入 `plugins`。
+
 保留 `plugin-kit/out` 中的目录和签名。如果换了工作目录，先从分发仓库复制当前的 `index.json` 和 `index.sig`。打包脚本会验证旧目录并保留其他插件。每次发布都应使用递增的三段版本号。
 
 ```powershell
@@ -65,7 +67,7 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 ## 接口 v1
 
 - 仅支持 Windows x64、自包含的单 EXE。插件 ID 形如 `st.qrcode`，后缀为 1 至 32 个小写字母、数字或连字符，首字符必须为字母。
-- `.stplugin` 是 ZIP 文件。根目录包含 `manifest.json`、`signature.sig` 和 `plugin.exe`。描述文件记录 ID、名称、描述、版本、最低主程序版本、平台、协议、动作和 EXE 的 SHA-256。描述文件与目录均使用 RSA-3072、PKCS#1 v1.5 和 SHA-256，签名保存为原始字节。目录还记录包大小与整包 SHA-256。
+- `.stplugin` 是 ZIP 文件。根目录包含 `manifest.json`、`signature.sig` 和 `plugin.exe`。描述文件记录 ID、名称、描述、版本、最低主程序版本、平台、协议、动作和 EXE 的 SHA-256。新版签名包还包含分类、图标和首次安装启用偏好，已安装包可在没有目录缓存时独立加载。描述文件与目录均使用 RSA-3072、PKCS#1 v1.5 和 SHA-256，签名保存为原始字节。目录还记录包大小与整包 SHA-256。
 - 包和 EXE 各自上限 64 MiB，清单上限 8 KiB，目录上限 256 KiB。签名校验通过，且版本、平台兼容时才允许安装。更新保留一份已验证的旧包。卸载会移除已安装包和备份，保留用户的启停和固定偏好。
 - 每次调用已安装的 `image-to-text` 插件都会验证 EXE，启动一个独立进程，向标准输入写入一张 PNG 后关闭管道。插件仅向标准输出写入 UTF-8 JSON，例如 `{"text":"识别结果"}`，再以退出码 0 结束。空文本表示无结果。标准输出上限 64 KiB，执行超时 20 秒。插件不会在 ST 启动时执行。
 - 图片插件不处理录屏、长截图或常驻快捷键。这些功能需要独立的会话协议。

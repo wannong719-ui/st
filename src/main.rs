@@ -42,6 +42,7 @@ use overlay::{
 #[cfg(feature = "legacy-tools")]
 use overlay::{LONG_SELECTION, RECORD_SELECTION};
 use regions::RegionSnapshot;
+use settings::PluginActivity;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -423,6 +424,7 @@ struct OcrJob {
 
 struct PluginJob {
     task: Pending<plugins::Outcome>,
+    activity: PluginActivity,
     // A gear click belongs to an existing window. An unconfigured tool may
     // instead need to open settings from a capture or a global shortcut.
     editor_owner: Option<HWND>,
@@ -922,12 +924,16 @@ impl App {
             match overlay.start_text_pick() {
                 Ok((id, frame)) => {
                     let engine = self.plugins.recognition(&self.options.borrow());
-                    self.plugin_task("正在识别截图文字…", move |manager| {
-                        Ok(plugins::Outcome::Layout(
-                            id,
-                            manager.text_layout(frame, engine),
-                        ))
-                    });
+                    self.plugin_task(
+                        PluginActivity::Row("st.textpick".into(), "识别中…"),
+                        "正在识别截图文字…",
+                        move |manager| {
+                            Ok(plugins::Outcome::Layout(
+                                id,
+                                manager.text_layout(frame, engine),
+                            ))
+                        },
+                    );
                     if self.pending_plugin.is_none()
                         && let Some(overlay) = &self.overlay
                     {
@@ -1740,9 +1746,11 @@ impl App {
         }
         match selection::Progress::start(self.instance) {
             Ok((progress, request)) => {
-                self.plugin_task("正在翻译选中文字…", move |m| {
-                    m.translate_selection(request)
-                });
+                self.plugin_task(
+                    PluginActivity::Row("st.translate".into(), "翻译中…"),
+                    "正在翻译选中文字…",
+                    move |m| m.translate_selection(request),
+                );
                 if self.pending_plugin.is_some() {
                     self.selection_progress = Some(progress);
                 }
@@ -1760,10 +1768,8 @@ impl App {
         let plugin_id = id.clone();
         let engine = self.plugins.recognition(&self.options.borrow());
         let frame = Arc::new(frame);
-        let image = matches!(
-            id.as_str(),
-            "st.textpick" | "st.translate" | plugins::PADDLE
-        )
+        let image = (matches!(id.as_str(), "st.textpick" | "st.translate")
+            || self.plugins.is_engine(&id))
         .then(|| frame.clone());
         self.run_plugin_window(&plugin_id, progress, image, move |manager| {
             manager.run(&id, &frame, engine)
@@ -1784,25 +1790,19 @@ impl App {
         if self.pending_plugin.is_some() {
             return Err(Error::new(E_FAIL, "已有插件任务正在运行，请稍后重试"));
         }
-        if self
-            .options
-            .borrow()
-            .plugins
-            .get(id)
-            .is_some_and(|t| !t.enabled)
-        {
+        if !self.plugins.enabled(id, &self.options.borrow()) {
             return Err(Error::new(E_FAIL, "插件已停用，请在扩展管理中启用"));
         }
         let name = self.plugins.plugin_name(id)?;
         let mut view = ocr::View::plain(self.options.borrow().appearance.light());
         view.image = image;
-        view.translate = matches!(id, "st.textpick" | plugins::PADDLE)
+        view.translate = (id == "st.textpick" || self.plugins.is_engine(id))
             && self.plugins.can_translate(&self.options.borrow());
         if id == "st.translate" {
             view.label = "翻译结果";
         }
         let window = ocr::PluginWindow::open(self.instance, self.hwnd, &name, progress, view)?;
-        self.plugin_task(progress, job);
+        self.plugin_task(PluginActivity::Row(id.into(), "运行中…"), progress, job);
         if self.pending_plugin.is_some() {
             self.plugin_window = Some(window);
         }
@@ -1811,12 +1811,14 @@ impl App {
 
     fn plugin_task(
         &mut self,
+        activity: PluginActivity,
         status: &str,
         job: impl FnOnce(plugins::Manager) -> Result<plugins::Outcome> + Send + 'static,
     ) {
         if let Some(task) = self.spawn_plugin_task(job) {
             self.pending_plugin = Some(PluginJob {
                 task,
+                activity,
                 editor_owner: None,
             });
             self.plugin_status = status.to_owned();
@@ -1830,6 +1832,7 @@ impl App {
         {
             self.pending_plugin = Some(PluginJob {
                 task,
+                activity: PluginActivity::Background,
                 editor_owner: Some(window.hwnd()),
             });
             window.begin_editor_load();
@@ -1891,7 +1894,7 @@ impl App {
                 self.pending_catalog = Some(task);
                 "正在更新插件目录…".into()
             }
-            Err(_) => "无法启动目录刷新，请稍后重新进入扩展管理".into(),
+            Err(_) => "无法启动目录刷新，请稍后重新打开当前页面".into(),
         };
         self.sync_settings();
     }
@@ -1908,7 +1911,7 @@ impl App {
             Ok(catalog) => self.plugins.set_catalog(catalog),
             Err(err) => {
                 log_error("更新插件目录失败", &err);
-                "目录更新失败，已保留原列表。请稍后重新进入扩展管理。".into()
+                "目录暂时不可用，已安装的插件仍可使用。".into()
             }
         };
         self.sync_settings();
@@ -1951,8 +1954,15 @@ impl App {
             .unwrap_or(self.hwnd);
         match outcome {
             Ok(plugins::Outcome::Updated(manager, msg)) => {
-                self.update_plugins(manager);
+                let activation = manager.install_settings(&self.plugins, &self.options.borrow());
                 self.plugin_status = msg;
+                if let Some(settings) = activation
+                    && let Err(err) = self.apply_settings(settings)
+                {
+                    self.plugin_status.push_str("，插件设置未保存");
+                    report_error(Some(owner), "未能保存插件设置", &err);
+                }
+                self.update_plugins(manager);
             }
             Ok(plugins::Outcome::Editor(editor)) => {
                 drop(window);
@@ -2036,7 +2046,7 @@ impl App {
                 if self
                     .settings_window
                     .as_ref()
-                    .is_some_and(|w| w.showing_extensions()) =>
+                    .is_some_and(|w| w.showing_plugins()) =>
             {
                 log_error("插件操作失败", &e);
                 self.plugin_status = user_message(&e);
@@ -2053,7 +2063,7 @@ impl App {
         let Some(window) = &self.settings_window else {
             return;
         };
-        window.set_plugin_busy(self.pending_plugin.is_some());
+        window.set_plugin_activity(self.pending_plugin.as_ref().map(|job| &job.activity));
         if let Err(e) = window.sync_with_plugins(
             &self.options.borrow(),
             self.history.as_ref().map(history::History::usage),
@@ -2098,30 +2108,51 @@ impl App {
                 self.refresh_catalog();
                 return;
             }
-            Request::Plugin(cmd) => {
-                if let plugins::Command::Download(id) = &cmd {
-                    let Some(prompt) = self.plugins.download_prompt(id) else {
-                        return;
-                    };
-                    let text: Vec<_> = prompt.encode_utf16().chain(Some(0)).collect();
-                    if unsafe {
-                        MessageBoxW(
-                            Some(hwnd),
-                            PCWSTR(text.as_ptr()),
-                            w!("安装插件"),
-                            MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
-                        )
-                    } != IDYES
-                    {
-                        return;
+            Request::Plugin(plugins::Command::Download(id)) => {
+                if let Some(prompt) = self.plugins.download_prompt(&id) {
+                    if let Err(err) = window.confirm_download(prompt) {
+                        report_error(Some(hwnd), "无法显示扩展确认窗口", &err);
                     }
+                } else {
+                    self.plugin_status = "扩展目录已变化，请重新选择扩展".into();
+                    self.sync_settings();
                 }
-                let status = match &cmd {
-                    plugins::Command::ReloadLocal => "正在重载本地插件配置…",
-                    plugins::Command::Download(_) => "正在下载并校验插件…",
-                    _ => "正在处理插件…",
+                return;
+            }
+            Request::DownloadConfirmed(prompt) => {
+                if self.plugins.download_prompt(&prompt.id).as_ref() != Some(&prompt) {
+                    self.plugin_status = "扩展目录已变化，请重新确认下载".into();
+                    self.sync_settings();
+                    return;
+                }
+                let label = if prompt.current.is_some() {
+                    "更新中…"
+                } else {
+                    "下载中…"
                 };
-                self.plugin_task(status, move |m| m.execute(cmd));
+                let status = format!("正在下载并校验 {} v{}…", prompt.name, prompt.version);
+                self.plugin_task(
+                    PluginActivity::Row(prompt.id.clone(), label),
+                    &status,
+                    move |m| m.execute(plugins::Command::Download(prompt.id)),
+                );
+                return;
+            }
+            Request::Plugin(cmd) => {
+                let (activity, status) = match &cmd {
+                    plugins::Command::ReloadLocal => {
+                        (PluginActivity::Background, "正在重载本地插件配置…")
+                    }
+                    plugins::Command::Remove(id) => {
+                        (PluginActivity::Row(id.clone(), "卸载中…"), "正在卸载扩展…")
+                    }
+                    plugins::Command::Rollback(id) => (
+                        PluginActivity::Row(id.clone(), "回退中…"),
+                        "正在切换到备份版本…",
+                    ),
+                    plugins::Command::Download(_) => unreachable!(),
+                };
+                self.plugin_task(activity, status, move |m| m.execute(cmd));
                 return;
             }
             Request::PluginSettings(id) => {
@@ -2134,9 +2165,11 @@ impl App {
                         plugins::configuration::Action::Test => "正在测试连接…",
                         _ => "正在获取选项…",
                     };
-                    self.plugin_task(status, move |m| {
-                        m.check_settings(&id, action, values, field)
-                    });
+                    self.plugin_task(
+                        PluginActivity::Row(id.clone(), "检查中…"),
+                        status,
+                        move |m| m.check_settings(&id, action, values, field),
+                    );
                 }
                 return;
             }
@@ -2216,6 +2249,10 @@ impl App {
             Request::AutoStart(enabled) => startup::set(enabled),
             change => {
                 let mut updated = self.options.borrow().clone();
+                if let Request::PluginToggle(id, _) = &change {
+                    let enabled = self.plugins.enabled(id, &updated);
+                    updated.plugins.entry(id.clone()).or_default().enabled = enabled;
+                }
                 change
                     .update(&mut updated)
                     .and_then(|()| self.apply_settings(updated))

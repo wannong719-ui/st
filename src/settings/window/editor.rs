@@ -46,7 +46,7 @@ fn mask(hwnd: HWND, masked: bool) {
 impl Window {
     pub fn begin_editor_load(&self) {
         // Block duplicate commands without changing the visible list or focus.
-        self.set_plugin_busy(true);
+        self.set_plugin_activity(Some(&PluginActivity::Background));
         self.0.editor_load.set(EditorLoad::Waiting);
         unsafe {
             SetTimer(Some(self.hwnd()), EDITOR_TIMER, 200, None);
@@ -54,7 +54,7 @@ impl Window {
     }
 
     pub fn edit_plugin(&self, editor: Editor) -> Result<()> {
-        self.set_plugin_busy(false);
+        self.set_plugin_activity(None);
         let state = &self.0;
         state.plugin_status.borrow_mut().clear();
         state.discard_editor()?;
@@ -154,7 +154,7 @@ impl State {
                 let _ = InvalidateRect(Some(self.control(id)), None, false);
             }
             let mut editor = self.editor.borrow_mut();
-            if self.plugin_busy.get()
+            if self.plugin_busy()
                 && let Some(e) = editor.as_mut()
             {
                 e.edited_while_busy = true;
@@ -236,7 +236,7 @@ impl State {
             }
             return Ok(());
         }
-        if self.plugin_busy.get() || self.plugin_access_error.is_some() {
+        if self.plugin_busy() || self.plugin_access_error.is_some() {
             return Ok(());
         }
         if id == SAVE {
