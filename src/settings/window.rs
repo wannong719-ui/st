@@ -1958,6 +1958,9 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop"]
     fn render_settings_and_test_controls() -> Result<()> {
+        if let Some(dir) = std::env::var_os("ST_PREVIEW_INSTALL_DIR") {
+            crate::data::preview_install(dir.into());
+        }
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             Window::register(instance)?;

@@ -5,9 +5,14 @@ mod package;
 mod recognition;
 mod runtime;
 mod user;
+pub(crate) mod worker;
 pub(crate) use recognition::{LayoutReply, PADDLE, Recognition};
 use user::User;
 pub(crate) use user::can_replace_in;
+
+pub(crate) fn as_normal_user<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    User::current()?.files(work)
+}
 #[cfg(test)]
 mod tests;
 
@@ -80,7 +85,7 @@ pub fn development() -> bool {
     false
 }
 
-#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Deserialize, serde::Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
@@ -247,12 +252,8 @@ impl Manager {
         *self = updated;
     }
 
-    fn directory() -> Result<PathBuf> {
-        Ok(PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").ok_or_else(|| error("无法定位插件目录"))?,
-        )
-        .join(crate::settings::data_folder())
-        .join("plugins"))
+    pub(crate) fn directory() -> Result<PathBuf> {
+        Ok(crate::data::local()?.join("plugins"))
     }
 
     pub fn load() -> Result<Self> {
