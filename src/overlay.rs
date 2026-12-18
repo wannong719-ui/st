@@ -3233,7 +3233,7 @@ mod tests {
         );
         key(VK_F6);
         assert_eq!(request(), Some(TEXT_PICK));
-        let (old, full) = overlay.start_text_pick()?;
+        let (old, full) = overlay.start_text_pick_with(|| Ok(None))?;
         assert_eq!((full.width, full.height), (1000, 600));
         state.render()?;
         key(VK_ESCAPE);
@@ -3252,7 +3252,7 @@ mod tests {
         send_mouse(&overlay, WM_LBUTTONDOWN, x as u16, y as u16);
         send_mouse(&overlay, WM_LBUTTONUP, x as u16, y as u16);
         assert_eq!(request(), Some(TEXT_PICK));
-        let (id, region) = overlay.start_text_pick()?;
+        let (id, region) = overlay.start_text_pick_with(|| Ok(None))?;
         assert_eq!((region.width, region.height), (700, 200));
         let bytes = r#"{"lines":[[[10,10,60,30,false,"Hello"],[70,10,120,30,true,"world"]],[[10,45,30,65,false,"中"],[30,45,50,65,false,"文"]]]}"#.as_bytes();
         overlay.text_pick_ready(id, crate::plugins::LayoutReply::parse(bytes, 700, 200));
@@ -3273,7 +3273,7 @@ mod tests {
         assert!(state.text_pick.borrow().is_none());
         assert_eq!(request(), None);
         assert_eq!(overlay.image()?.unwrap().pixels, region.pixels);
-        let (id, _) = overlay.start_text_pick()?;
+        let (id, _) = overlay.start_text_pick_with(|| Ok(None))?;
         overlay.text_pick_ready(id, crate::plugins::LayoutReply::parse(bytes, 700, 200));
         send_mouse(&overlay, WM_LBUTTONDOWN, 110, 120);
         send_mouse(&overlay, WM_MOUSEMOVE, 149, 155);

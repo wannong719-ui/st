@@ -29,14 +29,9 @@ fn enabled_overlay(translate: bool) -> Result<Overlay> {
 
 fn fixture(translate: bool, multi_pick: bool) -> Result<Overlay> {
     let overlay = enabled_overlay(translate)?;
-    let (id, _) = if multi_pick {
-        overlay.start_text_pick_with(Options {
-            multi_pick: true,
-            ..Options::load()?
-        })?
-    } else {
-        overlay.start_text_pick()?
-    };
+    let (id, _) = overlay.start_text_pick_with(|| {
+        Ok(multi_pick.then(|| configuration::Values::from([("multi_pick".into(), "true".into())])))
+    })?;
     let bytes = r#"{"lines":[[[10,10,60,30,false,"Hello"],[70,10,120,30,true,"world"]],[[10,45,30,65,false,"中"],[30,45,50,65,false,"文"]]]}"#;
     overlay.text_pick_ready(id, LayoutReply::parse(bytes.as_bytes(), 1000, 600));
     Ok(overlay)
@@ -56,6 +51,20 @@ fn has_append(bar: &Bar) -> bool {
             y: bar.rect.top + 20,
         }) == Some(Button::Append)
     })
+}
+
+#[test]
+fn configuration_error_stops_text_pick_before_scanning() -> Result<()> {
+    let overlay = enabled_overlay(false)?;
+    let result = overlay.start_text_pick_with(|| Err(Error::new(E_FAIL, "configuration failed")));
+    assert_eq!(result.err().unwrap().message(), "configuration failed");
+    assert!(
+        unsafe { overlay.state.as_ref() }
+            .text_pick
+            .borrow()
+            .is_none()
+    );
+    Ok(())
 }
 
 #[test]
@@ -246,7 +255,7 @@ fn scan_moves_inside_the_region_and_leaves_the_border_after_ocr() -> Result<()> 
     send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
     send_mouse(&overlay, WM_MOUSEMOVE, 800, 400);
     send_mouse(&overlay, WM_LBUTTONUP, 800, 400);
-    let (id, original) = overlay.start_text_pick()?;
+    let (id, original) = overlay.start_text_pick_with(|| Ok(None))?;
     let start = state
         .text_pick
         .borrow()
@@ -308,15 +317,15 @@ fn scan_stops_on_cancel_empty_and_error_and_ignores_stale_results() -> Result<()
             .as_ref()
             .is_some_and(|p| p.scanning_since.is_some())
     };
-    let (old, _) = overlay.start_text_pick()?;
+    let (old, _) = overlay.start_text_pick_with(|| Ok(None))?;
     state.pick_action(Button::Back, |_| unreachable!());
     assert!(!scanning());
-    let (id, _) = overlay.start_text_pick()?;
+    let (id, _) = overlay.start_text_pick_with(|| Ok(None))?;
     overlay.text_pick_ready(old, Err(Error::new(E_FAIL, "old")));
     assert!(scanning());
     overlay.text_pick_ready(id, LayoutReply::parse(br#"{"lines":[]}"#, 1000, 600));
     assert!(!scanning());
-    let (id, _) = overlay.start_text_pick()?;
+    let (id, _) = overlay.start_text_pick_with(|| Ok(None))?;
     overlay.text_pick_ready(id, Err(Error::new(E_FAIL, "failed")));
     assert!(!scanning());
     Ok(())
