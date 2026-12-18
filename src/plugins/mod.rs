@@ -159,6 +159,17 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    // Old signed packages keep their original metadata, even offline.
+    // Only replace the obsolete usage hint in the UI, never in signed data.
+    fn display_description(&self) -> &str {
+        if self.id == PADDLE && self.description == "离线识别中英文，为取词、图片翻译和 F7 提供文字"
+        {
+            "离线识别横排中文和英文，无需安装系统语言包"
+        } else {
+            &self.description
+        }
+    }
+
     fn profile(&self) -> Profile {
         let legacy = Profile::legacy(&self.id);
         Profile {
@@ -507,7 +518,7 @@ impl Manager {
                 profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
-                description: m.description.clone(),
+                description: m.display_description().into(),
                 version: m.version.clone(),
                 installed: self.installed.contains_key(&m.id),
                 configurable: m.api_version == 2,
@@ -532,7 +543,7 @@ impl Manager {
             profile: m.profile(),
             id: m.id.clone(),
             name: m.name.clone(),
-            description: m.description.clone(),
+            description: m.display_description().into(),
             version: m.version.clone(),
             current,
             size: candidate.size,

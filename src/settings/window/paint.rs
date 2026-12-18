@@ -23,7 +23,7 @@ const PATH_STYLE: usize = 7;
 const VERSION: usize = 8;
 const DESCRIPTION: usize = 9;
 const NAME: usize = 10;
-const DOWNLOAD_X: f32 = 776.;
+const END_X: f32 = 776.;
 const RIGHT_ACTION_X: f32 = 720.;
 const ACTION_SPACING: f32 = 39.;
 
@@ -68,6 +68,11 @@ enum Action {
     Settings,
     Pin(bool),
     More(bool),
+}
+
+struct EngineRow {
+    description: Option<IDWriteTextLayout>,
+    height: f32,
 }
 
 pub(super) struct Canvas {
@@ -338,32 +343,48 @@ impl Canvas {
         }
     }
 
-    fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
-        let t = self.theme;
-        let width = first_action - 276. - 12.;
-        let version = format!("v{}", p.version);
-        let version_width = self.width(&version, VERSION).min(110.);
-        let name_width = self.width(&p.name, NAME).min(width - version_width - 8.);
-        self.text(&p.name, NAME, 276., y - 10., name_width, t.text);
+    fn name_with_meta(&self, name: &str, meta: &str, x: f32, y: f32, width: f32) {
+        let meta_width = self.width(meta, VERSION).min(110.);
+        let name_width = self.width(name, NAME).min(width - meta_width - 8.);
+        self.text(name, NAME, x, y, name_width, self.theme.text);
         self.text(
-            &version,
+            meta,
             VERSION,
-            284. + name_width,
-            y - 9.,
-            version_width,
-            t.muted,
+            x + name_width + 8.,
+            y + 1.,
+            meta_width,
+            self.theme.muted,
         );
-        self.text(&p.description, DESCRIPTION, 276., y + 11., width, t.muted);
+    }
+
+    fn description_tip(&mut self, index: usize, description: &str, area: [f32; 4]) {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let [left, top, right, bottom] = area.map(px);
+        self.tips.push(Tip::description(
+            index,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            description,
+        ));
+    }
+
+    fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
+        let width = first_action - 276. - 12.;
+        self.name_with_meta(&p.name, &format!("v{}", p.version), 276., y - 10., width);
+        self.text(
+            &p.description,
+            DESCRIPTION,
+            276.,
+            y + 11.,
+            width,
+            self.theme.muted,
+        );
         if self.width(&p.description, DESCRIPTION) > width {
-            let px = |dip: f32| (dip * self.scale).round() as i32;
-            let rect = RECT {
-                left: px(276.),
-                top: px(y),
-                right: px(276. + width),
-                bottom: px(y + 24.),
-            };
-            self.tips
-                .push(Tip::description(index, rect, &p.description));
+            self.description_tip(index, &p.description, [276., y, 276. + width, y + 24.]);
         }
     }
 
@@ -386,12 +407,12 @@ impl Canvas {
                 self.action(
                     base,
                     &p.name,
-                    DOWNLOAD_X,
+                    END_X,
                     y,
                     Action::Download,
                     activity.is_none(),
                 );
-                DOWNLOAD_X - 16.
+                END_X - 16.
             } else {
                 // Pack visible actions from the switch leftwards. Use the same
                 // positions for drawing, native hit targets and text clipping.
@@ -448,6 +469,14 @@ impl Canvas {
                 Action::Pin(item.pinned),
                 true,
             );
+        }
+        if item.id == 0 {
+            let x = if item.active {
+                RIGHT_ACTION_X - ACTION_SPACING
+            } else {
+                RIGHT_ACTION_X
+            };
+            self.action(OCR_SETTINGS, item.label, x, y, Action::Settings, true);
         }
         self.switch(TOGGLE + item.id, item.label, y, item.active);
     }
@@ -799,7 +828,7 @@ impl Canvas {
             );
         }
         self.text(
-            "F7 可在「文字识别」中启停，其他扩展快捷键跟随对应工具。",
+            "可在「扩展管理」中启用或停用文字识别（F7）等功能。",
             0,
             210.,
             555.,
@@ -808,17 +837,112 @@ impl Canvas {
         );
     }
 
-    fn ocr(&mut self, s: &Settings, state: &State) {
+    fn paragraph(&self, text: &str, width: f32, spacing: f32) -> Result<(IDWriteTextLayout, f32)> {
+        let text: Vec<_> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let layout = self
+                .write
+                .CreateTextLayout(&text, &self.formats[0], width, 160.)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                spacing,
+                spacing / 2. + 5.,
+            )?;
+            layout.GetMetrics(&mut metrics)?;
+            Ok((layout, metrics.height.ceil()))
+        }
+    }
+
+    fn engine_row(&self, description: &str) -> Result<EngineRow> {
+        if description.trim().is_empty() {
+            return Ok(EngineRow {
+                description: None,
+                height: 54.,
+            });
+        }
+        // Keep text clear of the action buttons, even during a download.
+        let (text, height) = self.paragraph(description, 460., 20.)?;
+        Ok(EngineRow {
+            description: Some(text),
+            height: 44. + height,
+        })
+    }
+
+    fn engine_title(&self, row: &EngineRow, name: &str, meta: &str, top: f32) {
+        let y = if row.description.is_some() {
+            top + 21.
+        } else {
+            top + row.height / 2.
+        };
+        self.name_with_meta(name, meta, 230., y, 460.);
+        if let Some(layout) = &row.description {
+            self.draw_paragraph(layout, 230., top + 33., self.theme.muted);
+        }
+    }
+
+    fn draw_paragraph(&self, layout: &IDWriteTextLayout, x: f32, y: f32, tone: u32) {
+        unsafe {
+            self.brush.SetColor(&rgb(tone));
+            self.target.DrawTextLayout(
+                windows_numerics::Vector2 { X: x, Y: y },
+                layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+
+    fn ocr(&mut self, s: &Settings, state: &State) -> Result<()> {
         let t = self.theme;
-        self.card(77., 68.);
-        self.row(&extensions::ocr_entry(s.extensions), 111., 0, None);
-        self.text("默认识别引擎", 6, 209., 172., 320., t.muted);
+        self.text(
+            "OCR（光学字符识别）可以把截图或图片中的文字转成可复制、编辑的文本。",
+            0,
+            209.,
+            84.,
+            608.,
+            t.text,
+        );
+        self.text(
+            "文字识别（F7）、截图取词和图片翻译共用下方选中的引擎。",
+            0,
+            209.,
+            107.,
+            608.,
+            t.muted,
+        );
+        self.text("默认识别引擎", 6, 209., 150., 320., t.muted);
         let engines = state.engines.borrow();
-        let pages = engines.len().div_ceil(ENGINES_PER_PAGE).max(1);
+        const TOP: f32 = 172.;
+        // Reserve the lower area for the retry switch, privacy note and pager.
+        const LIST_BOTTOM: f32 = 450.;
+        let windows = self.engine_row("使用 Windows 已安装的语言包，在本机识别文字")?;
+        let layouts = engines
+            .iter()
+            .map(|p| self.engine_row(&p.description))
+            .collect::<Result<Vec<_>>>()?;
+        let mut starts = vec![0];
+        let mut first = 0;
+        let mut used = 0.;
+        for (i, row) in layouts.iter().enumerate() {
+            if used > 0.
+                && (used + row.height > LIST_BOTTOM - TOP - windows.height
+                    || i - first >= ENGINES_PER_PAGE)
+            {
+                first = i;
+                starts.push(i);
+                used = 0.;
+            }
+            used += row.height;
+        }
+        let pages = starts.len();
         let page = state.plugin_page.get().min(pages - 1);
         state.plugin_page.set(page);
-        let rows =
-            &engines[page * ENGINES_PER_PAGE..engines.len().min((page + 1) * ENGINES_PER_PAGE)];
+        let range = starts[page]..starts.get(page + 1).copied().unwrap_or(engines.len());
+        let rows = &engines[range.clone()];
+        let layouts = &layouts[range];
         state
             .plugin_rows
             .replace(rows.iter().cloned().map(Some).collect());
@@ -831,25 +955,33 @@ impl Canvas {
         {
             self.text(
                 &format!("当前使用 {}", p.name),
-                0,
+                DESCRIPTION,
                 343.,
-                172.,
+                150.,
                 450.,
                 t.muted,
             );
         }
-        let bottom = 260. + 64. * rows.len() as f32;
-        self.card(194., bottom - 194.);
-        self.label("Windows OCR", "使用 Windows 已安装的识别语言包", 227.);
-        self.ocr_radio(OCR_WINDOWS, "Windows OCR", 227., !active);
+        let bottom = TOP + windows.height + layouts.iter().map(|r| r.height).sum::<f32>();
+        self.card(TOP, bottom - TOP);
+        self.engine_title(&windows, "Windows OCR", "系统内置", TOP);
+        self.ocr_radio(
+            OCR_WINDOWS,
+            "Windows OCR",
+            TOP + windows.height / 2.,
+            !active,
+        );
+        let mut top = TOP + windows.height;
         let activity = state.plugin_activity.borrow();
-        for (i, p) in rows.iter().enumerate() {
-            let y = 292. + 64. * i as f32;
-            self.line(y - 32.);
-            self.extension_icon(Some(p.profile.icon), 0, false, 226., y, 36.);
-            self.plugin_title(p, y, i, RIGHT_ACTION_X - 16.);
+        for (i, (p, row)) in rows.iter().zip(layouts).enumerate() {
+            self.line(top);
+            self.engine_title(row, &p.name, &format!("v{}", p.version), top);
+            let y = top + row.height / 2.;
+            top += row.height;
+            let more_x = END_X - ACTION_SPACING;
+            let progress = activity.as_ref().and_then(|task| task.label_for(&p.id));
             let action = PLUGIN + 3 * i;
-            if let Some(label) = activity.as_ref().and_then(|task| task.label_for(&p.id)) {
+            if let Some(label) = progress {
                 self.fill(705., y - 15., 93., 30., 7., t.tint);
                 self.text(label, 3, 705., y, 93., t.accent);
             } else if p.installed {
@@ -857,7 +989,7 @@ impl Canvas {
                     self.action(
                         action,
                         &p.name,
-                        RIGHT_ACTION_X,
+                        more_x,
                         y,
                         Action::More(p.update),
                         activity.is_none(),
@@ -873,7 +1005,7 @@ impl Canvas {
                 self.action(
                     action,
                     &p.name,
-                    785.,
+                    END_X,
                     y,
                     Action::Download,
                     activity.is_none(),
@@ -882,23 +1014,16 @@ impl Canvas {
         }
         let note_y = if active {
             self.card(bottom + 14., 67.);
-            self.label(
-                "自动使用 Windows OCR",
-                "当前引擎出错或未识别到文字时，改用系统引擎",
-                bottom + 47.,
-            );
-            self.switch(
-                OCR_FALLBACK,
-                "自动使用 Windows OCR",
-                bottom + 47.,
-                s.ocr_fallback,
-            );
+            let y = bottom + 47.;
+            let label = "使用 Windows OCR 重试";
+            self.label(label, "默认引擎出错或未找到文字时，自动用系统引擎重试", y);
+            self.switch(OCR_FALLBACK, label, y, s.ocr_fallback);
             bottom + 101.
         } else {
             bottom + 26.
         };
         self.text(
-            "截图取词、图片翻译和 F7 共用此引擎。AI 翻译会将识别结果发送给配置的翻译服务。",
+            "使用 AI 翻译时，识别出的文字会发送到你配置的翻译服务。",
             0,
             210.,
             note_y,
@@ -907,12 +1032,13 @@ impl Canvas {
         );
         let status = state.plugin_status.borrow();
         self.plugin_footer(state.plugin_access_error.unwrap_or(&status), page, pages);
+        Ok(())
     }
 
     fn ocr_radio(&mut self, id: usize, title: &str, y: f32, selected: bool) {
         let t = self.theme;
         self.fill(
-            775.,
+            END_X - 10.,
             y - 10.,
             20.,
             20.,
@@ -920,11 +1046,11 @@ impl Canvas {
             if selected { t.accent } else { t.muted },
         );
         let r = if selected { 5. } else { 8.5 };
-        self.fill(785. - r, y - r, 2. * r, 2. * r, r, t.bg);
+        self.fill(END_X - r, y - r, 2. * r, 2. * r, r, t.bg);
         self.button(
             id,
             &format!("{title}{}", if selected { "，已选中" } else { "" }),
-            763.,
+            END_X - 22.,
             y - 22.,
             44.,
             44.,
@@ -1258,35 +1384,8 @@ impl Canvas {
         }
     }
 
-    fn download_prompt(&mut self, prompt: &DownloadPrompt) -> Result<()> {
+    fn prompt_frame(&mut self, title: &str, height: f32) -> f32 {
         let t = self.theme;
-        let (title, action, version) = match &prompt.current {
-            Some(old) => (
-                "更新扩展",
-                "更新",
-                format!("v{old}  →  v{}", prompt.version),
-            ),
-            None => ("安装扩展", "下载安装", format!("v{}", prompt.version)),
-        };
-        let size = if prompt.size >= 1024 * 1024 {
-            format!("{:.1} MiB", prompt.size as f64 / 1048576.)
-        } else {
-            format!("{:.1} KiB", prompt.size as f64 / 1024.)
-        };
-        let meta = format!("{version}   ·   {size}   ·   Windows x64");
-        let text: Vec<_> = prompt.description.encode_utf16().collect();
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        let paragraph = unsafe {
-            let layout = self
-                .write
-                .CreateTextLayout(&text, &self.formats[0], 420., 160.)?;
-            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 22., 16.)?;
-            layout.GetMetrics(&mut metrics)?;
-            layout
-        };
-        let height = 306. + metrics.height.ceil();
         let y = ((HEIGHT as f32 - height) / 2.).round();
         let bottom = y + height;
         let shade = |rect, radius, alpha| {
@@ -1327,33 +1426,126 @@ impl Canvas {
         self.fill(190., y, 468., height, 16., t.line);
         self.fill(191., y + 1., 466., height - 2., 15., t.bg);
         self.text(title, 11, 214., y + 33., 300., t.text);
-        if self.hovered == Some(DOWNLOAD_CLOSE) {
+        if self.hovered == Some(PROMPT_CLOSE) {
             self.fill(609., y + 16., 32., 32., 8., t.hover);
         }
         self.text("\u{e711}", 5, 609., y + 32., 32., t.muted);
-        self.button(DOWNLOAD_CLOSE, "关闭", 609., y + 16., 32., 32.);
+        self.button(PROMPT_CLOSE, "关闭", 609., y + 16., 32., 32.);
+        y
+    }
+
+    fn prompt_buttons(&mut self, buttons: f32, action: &str, accessible: &str, destructive: bool) {
+        let t = self.theme;
+        self.fill(430., buttons - 18., 90., 36., 8., t.line);
+        self.fill(
+            431.,
+            buttons - 17.,
+            88.,
+            34.,
+            7.,
+            if self.hovered == Some(PROMPT_CANCEL) {
+                t.hover
+            } else {
+                t.bg
+            },
+        );
+        self.text("取消", 3, 430., buttons, 90., t.text);
+        self.button(PROMPT_CANCEL, "取消", 430., buttons - 18., 90., 36.);
+        self.fill(
+            530.,
+            buttons - 18.,
+            104.,
+            36.,
+            8.,
+            match (destructive, self.hovered == Some(PROMPT_ACCEPT)) {
+                (true, true) => 0xa5263a,
+                (true, false) => 0xc03347,
+                (false, true) => 0x3246c9,
+                (false, false) => PRIMARY,
+            },
+        );
+        self.text(action, 3, 530., buttons, 104., WHITE);
+        self.button(PROMPT_ACCEPT, accessible, 530., buttons - 18., 104., 36.);
+    }
+
+    fn remove_prompt(&mut self, p: &crate::plugins::Row, settings: &Settings) -> Result<()> {
+        let engine = p.profile.category == Category::Ocr;
+        let title = if engine {
+            "卸载识别引擎？"
+        } else {
+            "卸载扩展？"
+        };
+        let mut detail = if p.rollback {
+            "当前版本和备份版本都将从本机删除。"
+        } else {
+            "当前版本将从本机删除。"
+        }
+        .to_string();
+        if engine && settings.ocr_engine.id() == Some(p.id.as_str()) {
+            detail.push_str("\n默认识别引擎将切换为 Windows OCR。");
+        }
+        let (paragraph, text_height) = self.paragraph(&detail, 420., 22.)?;
+        let height = 183. + text_height;
+        let y = self.prompt_frame(title, height);
+        self.name_with_meta(&p.name, &format!("v{}", p.version), 214., y + 78., 420.);
+        self.draw_paragraph(&paragraph, 214., y + 98., self.theme.muted);
+        self.prompt_buttons(
+            y + height - 40.,
+            "卸载",
+            &format!("卸载 {} v{}", p.name, p.version),
+            true,
+        );
+        Ok(())
+    }
+
+    fn download_prompt(&mut self, prompt: &DownloadPrompt) -> Result<()> {
+        let t = self.theme;
+        let engine = prompt.profile.category == Category::Ocr;
+        let (title, action, version) = match &prompt.current {
+            Some(old) => (
+                if engine {
+                    "更新识别引擎"
+                } else {
+                    "更新扩展"
+                },
+                "更新",
+                format!("v{old}  →  v{}", prompt.version),
+            ),
+            None => (
+                if engine {
+                    "安装识别引擎"
+                } else {
+                    "安装扩展"
+                },
+                "下载安装",
+                format!("v{}", prompt.version),
+            ),
+        };
+        let size = if prompt.size >= 1024 * 1024 {
+            format!("{:.1} MiB", prompt.size as f64 / 1048576.)
+        } else {
+            format!("{:.1} KiB", prompt.size as f64 / 1024.)
+        };
+        let meta = format!("{version}   ·   {size}   ·   Windows x64");
+        let (paragraph, text_height) = self.paragraph(&prompt.description, 420., 22.)?;
+        let height = 306. + text_height;
+        let y = self.prompt_frame(title, height);
+        let bottom = y + height;
         self.extension_icon(Some(prompt.profile.icon), 7, false, 214., y + 88., 46.);
         self.text(&prompt.name, NAME, 274., y + 77., 360., t.text);
         self.text(&meta, VERSION, 274., y + 100., 360., t.muted);
-        unsafe {
-            self.brush.SetColor(&rgb(t.text));
-            self.target.DrawTextLayout(
-                windows_numerics::Vector2 {
-                    X: 214.,
-                    Y: y + 125.,
-                },
-                &paragraph,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
-        }
+        self.draw_paragraph(&paragraph, 214., y + 125., t.text);
 
         let info = bottom - 165.;
         self.fill(214., info, 420., 88., 10., t.tone(0xf4f6fb, 0x2d3039));
         self.text("\u{ea18}", 5, 226., info + 22., 22., t.accent);
         self.text("运行权限", 0, 255., info + 22., 350., t.text);
         self.text(
-            "扩展以普通用户权限运行，未使用沙箱，可访问文件和网络。",
+            if engine {
+                "引擎以普通用户权限运行，未使用沙箱，可访问文件和网络。"
+            } else {
+                "扩展以普通用户权限运行，未使用沙箱，可访问文件和网络。"
+            },
             0,
             230.,
             info + 45.,
@@ -1363,6 +1555,7 @@ impl Canvas {
         let usage = match prompt.id.as_str() {
             "st.translate" => "扩展会读取图片或选中文字，将文字发送给配置的翻译服务。",
             "st.textpick" => "使用取词时，扩展会在本机处理截图。",
+            _ if engine => "识别时，引擎会收到截图选区或所选图片。",
             _ => "使用时，扩展会收到截图选区或所选图片。",
         };
         self.text(usage, 0, 230., info + 66., 388., t.muted);
@@ -1378,41 +1571,11 @@ impl Canvas {
             "安装后自动启用"
         };
         self.text(note, 0, 214., buttons, 210., t.muted);
-        self.fill(430., buttons - 18., 90., 36., 8., t.line);
-        self.fill(
-            431.,
-            buttons - 17.,
-            88.,
-            34.,
-            7.,
-            if self.hovered == Some(DOWNLOAD_CANCEL) {
-                t.hover
-            } else {
-                t.bg
-            },
-        );
-        self.text("取消", 3, 430., buttons, 90., t.text);
-        self.button(DOWNLOAD_CANCEL, "取消", 430., buttons - 18., 90., 36.);
-        self.fill(
-            530.,
-            buttons - 18.,
-            104.,
-            36.,
-            8.,
-            if self.hovered == Some(DOWNLOAD_ACCEPT) {
-                0x3246c9
-            } else {
-                PRIMARY
-            },
-        );
-        self.text(action, 3, 530., buttons, 104., WHITE);
-        self.button(
-            DOWNLOAD_ACCEPT,
+        self.prompt_buttons(
+            buttons,
+            action,
             &format!("{action} {} v{}", prompt.name, prompt.version),
-            530.,
-            buttons - 18.,
-            104.,
-            36.,
+            false,
         );
         Ok(())
     }
@@ -1577,7 +1740,7 @@ impl Canvas {
         }
     }
 
-    fn panel(&mut self, state: &State, rows: &[&Entry], empty: bool) {
+    fn panel(&mut self, state: &State, rows: &[&Entry], empty: bool) -> Result<()> {
         let t = self.theme;
         let page = state.page.get();
         let s = state.settings.borrow();
@@ -1610,7 +1773,7 @@ impl Canvas {
             ("\u{e765}", "快捷键"),
             ("\u{e81c}", "历史记录"),
             ("\u{e74c}", "扩展管理"),
-            ("\u{e8d2}", "文字识别"),
+            ("\u{e8d2}", "图文识别"),
             ("\u{e946}", "关于"),
         ];
         for (i, (glyph, name)) in nav.iter().enumerate() {
@@ -1649,7 +1812,7 @@ impl Canvas {
         self.fill(21., 513., 135., 1., 0., t.tone(0xeaeef5, 0x353943));
         if let Some(e) = state.editor.borrow().as_ref() {
             self.plugin_editor(state, e);
-            return;
+            return Ok(());
         }
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
         if let Some(message) = state
@@ -1668,9 +1831,10 @@ impl Canvas {
             Page::Keys => self.keys(&s, state.recording.get()),
             Page::History => self.history(&s, state.usage.get()),
             Page::Extensions => self.extensions(state, rows, empty),
-            Page::Ocr => self.ocr(&s, state),
+            Page::Ocr => self.ocr(&s, state)?,
             Page::About => self.about(state),
         }
+        Ok(())
     }
 
     pub(super) fn new(instance: HINSTANCE, scale: f32) -> Result<Self> {
@@ -1812,8 +1976,9 @@ impl Canvas {
             self.tips.clear();
             self.target.BindDC(dc, &area)?;
             self.target.BeginDraw();
-            self.panel(state, rows, empty);
+            let drawn = self.panel(state, rows, empty);
             self.target.EndDraw(None, None)?;
+            drawn?;
             let px = |v: f32| (v * self.scale).round() as i32;
             DrawIconEx(
                 dc,
@@ -1826,11 +1991,14 @@ impl Canvas {
                 None,
                 DI_NORMAL,
             )?;
-            if let Some(prompt) = state.download.borrow().as_ref() {
+            if let Some(prompt) = state.prompt.borrow().as_ref() {
                 self.controls.clear();
                 self.tips.clear();
                 self.target.BeginDraw();
-                let drawn = self.download_prompt(prompt);
+                let drawn = match prompt {
+                    PluginPrompt::Download(p) => self.download_prompt(p),
+                    PluginPrompt::Remove(p) => self.remove_prompt(p, &state.settings.borrow()),
+                };
                 self.target.EndDraw(None, None)?;
                 drawn?;
             }

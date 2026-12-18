@@ -1,17 +1,13 @@
 use super::*;
-use windows::{
-    Win32::UI::Controls::{
-        ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_IDISHWND,
-        TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETMAXTIPWIDTH, TTS_NOPREFIX, TTTOOLINFOW,
-    },
-    core::PWSTR,
-};
+use crate::popup::hint::Bubble;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+pub(super) const TIP_TIMER: usize = 2;
 
 #[derive(PartialEq)]
 pub(super) struct Tip {
     id: usize,
     rect: Option<RECT>,
-    text: Vec<u16>,
+    text: String,
 }
 
 impl Tip {
@@ -19,7 +15,7 @@ impl Tip {
         Self {
             id,
             rect: None,
-            text: label.encode_utf16().chain(Some(0)).collect(),
+            text: label.to_owned(),
         }
     }
 
@@ -29,106 +25,103 @@ impl Tip {
             ..Self::button(index + 1, label)
         }
     }
-
-    fn register(&mut self, state: &State, tooltip: HWND, message: u32) {
-        let mut info = TTTOOLINFOW {
-            // Use TTTOOLINFO_V2_SIZE for both classic and themed common controls.
-            cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
-            hwnd: state.hwnd,
-            uFlags: TTF_SUBCLASS,
-            lpszText: PWSTR(self.text.as_mut_ptr()),
-            ..Default::default()
-        };
-        if let Some(rect) = self.rect {
-            info.rect = rect;
-            info.uId = self.id;
-        } else {
-            info.uFlags |= TTF_IDISHWND;
-            info.uId = state.control(self.id).0 as usize;
-        }
-        unsafe {
-            SendMessageW(
-                tooltip,
-                message,
-                None,
-                Some(LPARAM((&raw const info) as isize)),
-            );
-        }
-    }
 }
 
+#[derive(Default)]
 pub(super) struct Tips {
-    hwnd: HWND,
     items: Vec<Tip>,
     scale: f32,
+    light: bool,
+    current: Option<(usize, HWND)>,
+    bubble: Option<Bubble>,
 }
 
 impl Tips {
-    pub(super) fn new(owner: HWND, instance: HINSTANCE) -> Self {
-        // The owner destroys the tooltip together with its child controls.
-        let hwnd = unsafe {
-            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_BAR_CLASSES,
-            });
-            CreateWindowExW(
-                WS_EX_TOPMOST,
-                TOOLTIPS_CLASSW,
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX),
-                0,
-                0,
-                0,
-                0,
-                Some(owner),
-                None,
-                Some(instance),
-                None,
-            )
-            .unwrap_or_default()
-        };
-        Self {
-            hwnd,
-            items: Vec::new(),
-            scale: 0.,
+    #[cfg(test)]
+    pub(super) fn registered(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn clear(&mut self, hwnd: HWND) {
+        if self.current.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIP_TIMER);
+            }
+        }
+        self.bubble = None;
+    }
+
+    fn target(&self, state: &State, hwnd: HWND, mut point: POINT) -> Option<usize> {
+        if !unsafe { ScreenToClient(state.hwnd, &mut point) }.as_bool() {
+            return None;
+        }
+        self.items.iter().position(|t| match t.rect {
+            Some(r) => {
+                hwnd == state.hwnd
+                    && point.x >= r.left
+                    && point.x < r.right
+                    && point.y >= r.top
+                    && point.y < r.bottom
+            }
+            None => state.control(t.id) == hwnd,
+        })
+    }
+
+    pub(super) fn event(&mut self, state: &State, msg: &MSG) {
+        match msg.message {
+            WM_MOUSEMOVE => {
+                let next = self.target(state, msg.hwnd, msg.pt).map(|i| (i, msg.hwnd));
+                if self.current == next {
+                    return;
+                }
+                self.clear(state.hwnd);
+                if next.is_some() {
+                    self.current = next;
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: msg.hwnd,
+                            ..Default::default()
+                        });
+                        SetTimer(Some(state.hwnd), TIP_TIMER, 450, None);
+                    }
+                }
+            }
+            WM_MOUSELEAVE if self.current.is_some_and(|(_, h)| h == msg.hwnd) => {
+                self.clear(state.hwnd)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_HOTKEY | WM_LBUTTONDOWN | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_NCMOUSEMOVE => self.clear(state.hwnd),
+            _ => {}
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn registered(&self) -> usize {
+    pub(super) fn timer(&mut self, state: &State) {
         unsafe {
-            SendMessageW(
-                self.hwnd,
-                windows::Win32::UI::Controls::TTM_GETTOOLCOUNT,
-                None,
-                None,
-            )
-            .0 as usize
+            let _ = KillTimer(Some(state.hwnd), TIP_TIMER);
+            let Some((i, hwnd)) = self.current else {
+                return;
+            };
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err()
+                || WindowFromPoint(point) != hwnd
+                || GetForegroundWindow() != state.hwnd
+                || self.target(state, hwnd, point) != Some(i)
+            {
+                self.clear(state.hwnd);
+                return;
+            }
+            self.bubble = Bubble::hover(point, &self.items[i].text, self.light).ok();
         }
     }
 
     pub(super) fn sync(&mut self, state: &State, items: &mut Vec<Tip>, scale: f32) {
-        // Keep native hover timers alive across repaints. Row IDs are reused
-        // after searching, paging, or changing the enabled state.
-        if self.items == *items && self.scale == scale {
+        if self.items == *items && self.scale == scale && self.light == state.theme.get().light {
             return;
         }
-        if !self.hwnd.is_invalid() {
-            unsafe {
-                SendMessageW(
-                    self.hwnd,
-                    TTM_SETMAXTIPWIDTH,
-                    None,
-                    Some(LPARAM((420. * scale) as isize)),
-                );
-            }
-            for tip in &mut self.items {
-                tip.register(state, self.hwnd, TTM_DELTOOLW);
-            }
-            for tip in items.iter_mut() {
-                tip.register(state, self.hwnd, TTM_ADDTOOLW);
-            }
-        }
+        self.clear(state.hwnd);
+        self.light = state.theme.get().light;
         self.scale = scale;
         std::mem::swap(&mut self.items, items);
         if state
@@ -141,8 +134,8 @@ impl Tips {
     }
 
     fn tracks(&self, state: &State, id: usize) -> bool {
-        if state.download.borrow().is_some() {
-            matches!(id, DOWNLOAD_CANCEL | DOWNLOAD_ACCEPT | DOWNLOAD_CLOSE)
+        if state.prompt.borrow().is_some() {
+            matches!(id, PROMPT_CANCEL | PROMPT_ACCEPT | PROMPT_CLOSE)
         } else {
             self.items.iter().any(|t| t.rect.is_none() && t.id == id)
         }

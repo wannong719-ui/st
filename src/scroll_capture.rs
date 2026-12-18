@@ -39,7 +39,6 @@ impl Session {
                 hIcon: crate::icon::application(instance)?,
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
@@ -111,12 +110,20 @@ impl Session {
                 (w!("BUTTON"), w!("贴图"), PIN, 284, 38, 72, 30),
                 (w!("BUTTON"), w!("取消"), CLOSE, 366, 38, 72, 30),
             ];
+            let font = crate::popup::legacy::attach(hwnd, ADD)?;
             for (class, title, id, left, top, width, height) in controls {
+                let button = id != STATUS as usize;
                 let child = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
                     title,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | if button {
+                            WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32)
+                        } else {
+                            WINDOW_STYLE(0)
+                        },
                     left,
                     top,
                     width,
@@ -126,12 +133,7 @@ impl Session {
                     Some(instance),
                     None,
                 )?;
-                SendMessageW(
-                    child,
-                    WM_SETFONT,
-                    Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
-                    Some(LPARAM(1)),
-                );
+                crate::popup::legacy::control(child, font, button);
             }
             Ok(session)
         }

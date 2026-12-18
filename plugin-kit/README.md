@@ -132,7 +132,7 @@ Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Art
 
 ## 离线识别引擎
 
-ST 通过 `st.paddleocr` 调用独立的 PaddleOCR 插件。它使用现有 `image-to-text` 协议（API 1），不固定到截图工具栏。扩展管理中的设置按钮打开 ST 的「文字识别」页。引擎只接收 PNG，不接收翻译接口配置、密钥或其他插件的设置。
+ST 通过 `st.paddleocr` 调用独立的 PaddleOCR 插件。它使用现有 `image-to-text` 协议（API 1），不固定到截图工具栏。扩展管理中的设置按钮打开 ST 的「图文识别」页。引擎只接收 PNG，不接收翻译接口配置、密钥或其他插件的设置。
 
 - 无参数时，标准输出为 `{"text":"Hello"}`，最多 64 KiB。用于 F7、从图片运行和图片翻译。ST 通过 `--st-text` 把识别出的文字送入 AI 翻译插件，保留截图的原文显示偏好。
 - `--st-layout` 返回原图坐标，供 F6 选词。PaddleOCR 和截图取词的 Windows OCR 路径均支持此接口，返回不超过 2 MiB 的 UTF-8 JSON，例如 `{"lines":[[[10,20,80,42,false,"Hello"]]]}`。词条依次包含左、上、右、下边界（右下不含）、前置空格标志和文字。

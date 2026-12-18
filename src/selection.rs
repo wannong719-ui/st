@@ -9,17 +9,14 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, POINT, WPARAM},
-        Graphics::Gdi::{
-            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromPoint,
-        },
+        Foundation::{E_FAIL, HWND, LPARAM, POINT, WPARAM},
+        Graphics::Gdi::ClientToScreen,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         },
         UI::{Accessibility::*, Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{Error, Interface, Result, w},
+    core::{Error, Interface, Result},
 };
 
 const MAX_TEXT: usize = 48 * 1024;
@@ -93,7 +90,7 @@ unsafe extern "system" fn foreground_changed(
 }
 
 pub struct Progress {
-    tip: HWND,
+    _tip: crate::popup::hint::Bubble,
     hook: HWINEVENTHOOK,
 }
 
@@ -104,7 +101,7 @@ pub struct Request {
 }
 
 impl Progress {
-    pub fn start(instance: HINSTANCE) -> Result<(Self, Request)> {
+    pub fn start() -> Result<(Self, Request)> {
         let (focus, gui) = Focus::current()?;
         let active = Arc::new(AtomicBool::new(true));
         unsafe {
@@ -115,35 +112,7 @@ impl Progress {
             if gui.hwndCaret.is_invalid() || !ClientToScreen(gui.hwndCaret, &mut point).as_bool() {
                 GetCursorPos(&mut point)?;
             }
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(
-                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            )
-            .as_bool()
-            {
-                let area = monitor.rcWork;
-                point.x = point.x.min(area.right - 168).max(area.left);
-                point.y = (point.y + 12).min(area.bottom - 40).max(area.top);
-            }
-            let tip = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-                w!("STATIC"),
-                w!("正在翻译…"),
-                WS_POPUP | WS_BORDER | WINDOW_STYLE(0x201), // SS_CENTER | SS_CENTERIMAGE
-                point.x,
-                point.y,
-                160,
-                36,
-                None,
-                None,
-                Some(instance),
-                None,
-            )?;
-            let _ = ShowWindow(tip, SW_SHOWNOACTIVATE);
+            let tip = crate::popup::hint::Bubble::progress(point)?;
             ACTIVE.with_borrow_mut(|slot| *slot = Some(active.clone()));
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -155,7 +124,7 @@ impl Progress {
                 WINEVENT_OUTOFCONTEXT,
             );
             Ok((
-                Self { tip, hook },
+                Self { _tip: tip, hook },
                 Request {
                     focus,
                     active,
@@ -175,7 +144,6 @@ impl Drop for Progress {
             if !self.hook.is_invalid() {
                 let _ = UnhookWinEvent(self.hook);
             }
-            let _ = DestroyWindow(self.tip);
         }
     }
 }
@@ -427,6 +395,7 @@ fn modifiers_down() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::w;
 
     #[test]
     fn edit_limit_counts_only_replaced_utf16_units() -> Result<()> {

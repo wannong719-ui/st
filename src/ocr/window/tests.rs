@@ -1,50 +1,17 @@
 use super::*;
 
 fn export_result(hwnd: HWND, prefix: &str, light: bool, suffix: &str) -> Result<()> {
-    unsafe {
-        if let Some(dir) = std::env::var_os("ST_OCR_PREVIEW") {
-            let mut r = RECT::default();
-            GetClientRect(hwnd, &mut r)?;
-            let mut outer = RECT::default();
-            GetWindowRect(hwnd, &mut outer)?;
-            let mut origin = POINT::default();
-            ClientToScreen(hwnd, &mut origin).ok()?;
-            let surface = Surface::new(SIZE {
-                cx: outer.right - outer.left,
-                cy: outer.bottom - outer.top,
-            })?;
-            SendMessageW(
-                hwnd,
-                WM_PRINT,
-                Some(WPARAM(surface.dc.0 as usize)),
-                Some(LPARAM((PRF_CLIENT | PRF_CHILDREN | PRF_NONCLIENT) as isize)),
-            );
-            let client = Surface::new(SIZE {
-                cx: r.right,
-                cy: r.bottom,
-            })?;
-            BitBlt(
-                client.dc,
-                0,
-                0,
-                r.right,
-                r.bottom,
-                Some(surface.dc),
-                origin.x - outer.left,
-                origin.y - outer.top,
-                SRCCOPY,
-            )?;
-            let name = format!(
-                "{prefix}-{}{suffix}.png",
-                if light { "light" } else { "dark" }
-            );
-            crate::pin::export_preview(
-                &client,
-                std::path::PathBuf::from(dir).join(name).into_os_string(),
-            );
-        }
-        Ok(())
+    if let Some(dir) = std::env::var_os("ST_OCR_PREVIEW") {
+        let name = format!(
+            "{prefix}-{}{suffix}.png",
+            if light { "light" } else { "dark" }
+        );
+        crate::pin::export_preview(
+            &crate::popup::client_preview(hwnd)?,
+            std::path::PathBuf::from(dir).join(name).into_os_string(),
+        );
     }
+    Ok(())
 }
 
 #[test]

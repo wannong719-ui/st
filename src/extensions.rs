@@ -93,24 +93,6 @@ pub fn change(settings: &mut Settings, id: usize, pin: bool) -> bool {
     true
 }
 
-pub(crate) fn ocr_entry(p: Preferences) -> Entry {
-    Entry {
-        plugin: None,
-        id: 0,
-        label: "文字识别",
-        description: if cfg!(feature = "legacy-tools") {
-            "在本机识别文字和二维码"
-        } else {
-            "使用默认引擎离线识别截图和图片中的文字"
-        },
-        shortcut: "F7",
-        active: p.ocr.enabled,
-        installed: true,
-        pinnable: true,
-        pinned: p.ocr.pinned,
-    }
-}
-
 pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
     let row = |id, label, description, shortcut, active, pinned: Option<bool>| Entry {
         plugin: None,
@@ -124,6 +106,18 @@ pub(crate) fn entries(p: Preferences, clipboard: bool) -> Vec<Entry> {
         pinned: pinned.unwrap_or(false),
     };
     let mut items = vec![
+        row(
+            0,
+            "文字识别",
+            if cfg!(feature = "legacy-tools") {
+                "在本机识别文字和二维码"
+            } else {
+                "从截图或本地图片中提取可复制的文字"
+            },
+            "F7",
+            p.ocr.enabled,
+            Some(p.ocr.pinned),
+        ),
         row(
             4,
             "剪贴板历史",
@@ -212,7 +206,7 @@ pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
         return false;
     }
     let alias = [
-        "ocr 文字识别",
+        "ocr 图文识别",
         "scroll",
         "record",
         "translate",
@@ -278,6 +272,7 @@ mod tests {
         assert_eq!(
             names(0),
             [
+                "文字识别",
                 "演示画布",
                 "st.demo",
                 "st.qrcode",
@@ -289,7 +284,7 @@ mod tests {
         assert_eq!(names(3), ["st.translate"]);
         sort_entries(&mut items, true);
         assert_eq!(items[0].plugin.as_ref().unwrap().id, "st.demo");
-        assert!(items[..3].iter().all(|item| item.active));
+        assert!(items[..4].iter().all(|item| item.active));
     }
 
     #[cfg(not(feature = "legacy-tools"))]
@@ -299,7 +294,10 @@ mod tests {
             toml::from_str("[extensions]\ntranslation=true\n[extensions.scroll]\nenabled=true")
                 .unwrap();
         let items = entries(s.extensions, s.clipboard_history);
-        assert_eq!(items.iter().map(|row| row.id).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(
+            items.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [0, 4, 5]
+        );
         assert!(!items.iter().any(|row| matches(row, 3, "")));
         for id in [1, 2, 3, 6] {
             assert!(!change(&mut s, id, false));
@@ -311,9 +309,11 @@ mod tests {
     fn search_and_toggle_respect_defaults() {
         let mut settings: Settings = toml::from_str("format = 'png'").unwrap();
         let items = entries(settings.extensions, settings.clipboard_history);
-        assert!(!items.iter().any(|e| matches(e, 0, "OCR")));
-        assert!(matches(&items[0], 2, "Alt + V"));
-        assert!(!matches(&items[0], 1, ""));
+        for query in ["OCR", "图文识别", "文字识别", "F7"] {
+            assert!(matches(&items[0], 1, query));
+        }
+        assert!(matches(&items[1], 2, "Alt + V"));
+        assert!(!matches(&items[1], 1, ""));
         assert!(change(&mut settings, 0, true));
         assert!(change(&mut settings, 0, false));
         assert!(!change(&mut settings, 0, true));

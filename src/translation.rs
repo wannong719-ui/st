@@ -2,7 +2,6 @@ use std::{ffi::c_void, ptr};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH},
         Networking::WinHttp::*,
         UI::WindowsAndMessaging::*,
     },
@@ -32,7 +31,6 @@ impl Window {
                 lpfnWndProc: Some(procedure),
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
@@ -59,12 +57,21 @@ impl Window {
                 None,
             )?;
             let window = Self(hwnd);
+            let font = crate::popup::legacy::attach(hwnd, RUN)?;
             let create = |class, title, style, id, x, y, width, height| -> Result<HWND> {
+                let button = matches!(id, RUN | COPY | CLOSE);
                 let control = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
                     title,
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WINDOW_STYLE(style)
+                        | if button {
+                            WINDOW_STYLE(BS_OWNERDRAW as u32)
+                        } else {
+                            WINDOW_STYLE(0)
+                        },
                     x,
                     y,
                     width,
@@ -74,17 +81,11 @@ impl Window {
                     Some(instance),
                     None,
                 )?;
-                SendMessageW(
-                    control,
-                    WM_SETFONT,
-                    Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
-                    Some(LPARAM(1)),
-                );
+                crate::popup::legacy::control(control, font, button);
                 Ok(control)
             };
-            let edit = WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
-            let multiline = WS_BORDER.0
-                | WS_TABSTOP.0
+            let edit = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
+            let multiline = WS_TABSTOP.0
                 | WS_VSCROLL.0
                 | ES_MULTILINE as u32
                 | ES_WANTRETURN as u32

@@ -65,7 +65,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
         default_enabled: None,
         id: PADDLE.into(),
         name: "PaddleOCR".into(),
-        description: "离线识别".into(),
+        description: "离线识别中英文，为取词、图片翻译和 F7 提供文字".into(),
         version: Version::new(0, 1, 0),
         min_st_version: Version::new(0, 3, 0),
         api_version: 1,
@@ -83,13 +83,24 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     );
     let prompt = before.download_prompt(PADDLE).unwrap();
     assert!(prompt.activates_engine());
+    assert_eq!(
+        prompt.description,
+        "离线识别横排中文和英文，无需安装系统语言包"
+    );
+    assert_ne!(prompt.description, manifest.description);
     let mut after = before.clone();
     after.installed.insert(PADDLE.into(), manifest);
     assert!(after.download_prompt(PADDLE).is_none());
+    assert_eq!(
+        after.rows(&Settings::default())[0].description,
+        prompt.description
+    );
     let release = after.catalog.get_mut(PADDLE).unwrap();
     release.manifest.version = Version::new(0, 2, 0);
+    release.manifest.description = "新版引擎简介".into();
     let update = after.download_prompt(PADDLE).unwrap();
     assert!(!update.activates_engine());
+    assert_eq!(update.description, "新版引擎简介");
     assert_eq!(update.current, Some(prompt.version));
     assert_eq!(update.version, Version::new(0, 2, 0));
     after.catalog.get_mut(PADDLE).unwrap().sha256 = "1".repeat(64);
@@ -333,7 +344,11 @@ fn local_picked_translation() -> Result<()> {
     if let Some(path) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
         let frame = output::decode_image(&fs::read(path)?, image::ImageFormat::Png)?;
         let mut settings = Settings::default();
+        // Disabling the F7 action must leave the engine available to both plugins.
+        let initial = manager.recognition(&settings);
+        settings.extensions.ocr.enabled = false;
         let engine = manager.recognition(&settings);
+        assert_eq!(engine, initial);
         assert_eq!(
             engine,
             Recognition::Plugin {

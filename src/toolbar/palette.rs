@@ -327,23 +327,17 @@ impl Palette {
     }
 }
 
-pub fn choose_opacity(hwnd: HWND, current: u8) -> Result<Option<u8>> {
-    let id = popup_menu(hwnd, |menu| unsafe {
-        for (value, title) in [
-            (255, w!("100%")),
-            (192, w!("75%")),
-            (128, w!("50%")),
-            (92, w!("36%")),
-            (64, w!("25%")),
-        ] {
-            let flag = if current == value {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-            AppendMenuW(menu, MF_STRING | flag, value as usize, title)?;
-        }
-        Ok(())
-    })?;
+pub fn choose_opacity(hwnd: HWND, light: bool, current: u8) -> Result<Option<u8>> {
+    let items = [
+        (255, "100%"),
+        (192, "75%"),
+        (128, "50%"),
+        (92, "36%"),
+        (64, "25%"),
+    ]
+    .into_iter()
+    .map(|(value, label)| Item::new(value as usize, "", label).checked(current == value))
+    .collect();
+    let id = menu::at_cursor(hwnd, light, items)?;
     Ok((id != 0).then_some(id as u8))
 }

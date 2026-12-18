@@ -186,22 +186,44 @@ enum HostEvent {
     Quit,
 }
 
-// TrackPopupMenu dispatches window messages but blocks App's event queue.
-// Keep the capture here until the menu returns control to App.
-enum TrayCapture {
+// Native menus dispatch WM_HOTKEY inside a nested loop, while App cannot
+// drain HOST_EVENTS. Freeze the desktop before dismissing the menu.
+enum MenuCapture {
     Inactive,
     Armed,
     Started(std::io::Result<Pending<CaptureScene>>),
 }
 
-enum TrayAction {
-    Command(usize),
-    Capture(std::io::Result<Pending<CaptureScene>>),
+impl MenuCapture {
+    fn started() -> bool {
+        MENU_CAPTURE.with_borrow(|state| matches!(state, Self::Started(_)))
+    }
+
+    fn take_task() -> Option<std::io::Result<Pending<CaptureScene>>> {
+        match MENU_CAPTURE.replace(Self::Inactive) {
+            Self::Started(task) => Some(task),
+            _ => None,
+        }
+    }
+}
+
+fn in_native_menu() -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // Never dismiss another application's menu. It stays visible for the
+    // regular asynchronous screenshot path.
+    unsafe {
+        GetGUIThreadInfo(GetCurrentThreadId(), &mut gui).is_ok()
+            && gui.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0
+    }
 }
 
 thread_local! {
     static HOST_EVENTS: RefCell<VecDeque<HostEvent>> = const { RefCell::new(VecDeque::new()) };
-    static TRAY_CAPTURE: RefCell<TrayCapture> = const { RefCell::new(TrayCapture::Inactive) };
+    static MENU_CAPTURE: RefCell<MenuCapture> = const { RefCell::new(MenuCapture::Inactive) };
 }
 
 fn main() {
@@ -405,6 +427,7 @@ struct App {
     history_window: Option<history::Window>,
     clipboard_history: Option<clipboard_history::History>,
     clipboard_window: Option<clipboard_history::Window>,
+    notice: RefCell<Option<popup::hint::Bubble>>,
     #[cfg(feature = "legacy-tools")]
     translation_window: Option<translation::Window>,
     #[cfg(feature = "legacy-tools")]
@@ -480,6 +503,7 @@ fn spawn_capture(
 
 impl App {
     fn new(options: settings::Settings) -> Result<Self> {
+        popup::set_appearance(options.appearance);
         let plugins = plugins::Manager::load()?;
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -611,6 +635,7 @@ impl App {
                 history_window: None,
                 clipboard_history,
                 clipboard_window: None,
+                notice: RefCell::new(None),
                 #[cfg(feature = "legacy-tools")]
                 translation_window: None,
                 #[cfg(feature = "legacy-tools")]
@@ -623,6 +648,7 @@ impl App {
     fn run(&mut self) -> Result<()> {
         unsafe {
             let mut message = MSG::default();
+            self.sync_menu_capture();
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(Error::from_thread()),
@@ -662,7 +688,13 @@ impl App {
                     DispatchMessageW(&message);
                 }
 
-                while let Some(event) = HOST_EVENTS.with(|events| events.borrow_mut().pop_front()) {
+                loop {
+                    // Both dispatch and host events can run modal menus. Adopt
+                    // their worker before handling a queued WM_CAPTURE_READY.
+                    self.sync_menu_capture();
+                    let Some(event) = HOST_EVENTS.with_borrow_mut(VecDeque::pop_front) else {
+                        break;
+                    };
                     match event {
                         HostEvent::StartCapture => self.start_capture(),
                         HostEvent::PastePin => self.pin_from_clipboard(),
@@ -749,6 +781,9 @@ impl App {
                         HostEvent::RefreshTray { restore } => {
                             if self.options.borrow().appearance == settings::Appearance::System {
                                 self.sync_settings();
+                                if let Some(window) = &self.clipboard_window {
+                                    window.sync_theme();
+                                }
                             }
                             let icon = icon::tray(self.instance).unwrap_or(self.tray.hIcon);
                             if restore || icon != self.tray.hIcon {
@@ -788,6 +823,15 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn sync_menu_capture(&mut self) {
+        if let Some(task) = MenuCapture::take_task() {
+            self.accept_capture(task);
+        }
+        if !self.capture_busy() {
+            MENU_CAPTURE.replace(MenuCapture::Armed);
         }
     }
 
@@ -848,6 +892,7 @@ impl App {
         } else {
             None
         };
+        self.notice.take();
         let fullscreen = matches!(mode, CaptureMode::CurrentMonitor | CaptureMode::Desktop);
         self.accept_capture(spawn_capture(self.hwnd, monitor, fullscreen, previous));
     }
@@ -1312,15 +1357,7 @@ impl App {
             return Ok(());
         };
         if action == Action::Clear {
-            if unsafe {
-                MessageBoxW(
-                    Some(self.hwnd),
-                    w!("清空所有截图历史？已单独保存的图片不会被删除。"),
-                    w!("截图历史"),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                )
-            } == IDYES
-            {
+            if popup::dialog::clear_history(self.hwnd) {
                 history.delete(None)?;
                 self.sync_settings();
             }
@@ -1426,15 +1463,13 @@ impl App {
         }
         let result = (|| {
             if action == CLEAR {
-                if unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        w!("清空所有剪贴板历史？"),
-                        w!("剪贴板历史"),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
-                } == IDYES
-                {
+                if popup::dialog::confirm(
+                    hwnd,
+                    "清空剪贴板历史？",
+                    "所有剪贴板历史记录都将被删除，此操作无法撤销。",
+                    "清空",
+                    true,
+                ) {
                     history.clear()?;
                 }
             } else if let Some(index) = window.selected() {
@@ -1483,7 +1518,7 @@ impl App {
     }
 
     fn start_ocr_for(&mut self, frame: Frame, translate: bool) {
-        if !self.options.borrow().extensions.ocr.enabled {
+        if !translate && !self.options.borrow().extensions.ocr.enabled {
             return;
         }
         if self.pending_ocr.is_some() {
@@ -1733,6 +1768,7 @@ impl App {
 
     fn configure_overlay(&self, overlay: &Overlay) {
         let s = self.options.borrow();
+        overlay.set_appearance(s.appearance);
         overlay.set_extensions(s.extensions, self.plugins.shortcuts(&s));
     }
 
@@ -1744,7 +1780,7 @@ impl App {
             self.notify("已有插件任务正在运行");
             return;
         }
-        match selection::Progress::start(self.instance) {
+        match selection::Progress::start() {
             Ok((progress, request)) => {
                 self.plugin_task(
                     PluginActivity::Row("st.translate".into(), "翻译中…"),
@@ -1908,7 +1944,19 @@ impl App {
         };
         self.pending_catalog = None;
         self.catalog_status = match result {
-            Ok(catalog) => self.plugins.set_catalog(catalog),
+            Ok(catalog) => {
+                let summary = self.plugins.set_catalog(catalog);
+                // The full catalog counts are unrelated to the OCR engine list.
+                if self
+                    .settings_window
+                    .as_ref()
+                    .is_some_and(settings::Window::showing_extensions)
+                {
+                    summary
+                } else {
+                    String::new()
+                }
+            }
             Err(err) => {
                 log_error("更新插件目录失败", &err);
                 "目录暂时不可用，已安装的插件仍可使用。".into()
@@ -2201,14 +2249,13 @@ impl App {
                 } else {
                     if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
                         && pin::has_open_pins(self.hwnd)
-                        && unsafe {
-                            MessageBoxW(
-                                Some(hwnd),
-                                w!("当前贴图无法自动恢复，重启将关闭这些贴图。仍要继续吗？"),
-                                w!("重新启动 ST"),
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                            )
-                        } != IDYES
+                        && !popup::dialog::confirm(
+                            hwnd,
+                            "重新启动 ST？",
+                            "当前贴图无法自动恢复，重启后这些贴图将关闭。",
+                            "继续重启",
+                            true,
+                        )
                     {
                         return;
                     }
@@ -2385,6 +2432,9 @@ impl App {
         if rebind_translation && new.extensions.translation {
             register_translation_hotkey(self.hwnd);
         }
+        if let Some(overlay) = &self.overlay {
+            overlay.set_appearance(new.appearance);
+        }
         if old.extensions != new.extensions || old.plugins != new.plugins {
             if let Some(overlay) = &self.overlay {
                 overlay.set_extensions(new.extensions, self.plugins.shortcuts(&new));
@@ -2401,7 +2451,11 @@ impl App {
                 let _ = window.refresh(history);
             }
         }
+        popup::set_appearance(new.appearance);
         self.options.replace(new);
+        if let Some(window) = &self.clipboard_window {
+            window.sync_theme();
+        }
         if backup {
             self.backup_pins();
         }
@@ -2412,6 +2466,11 @@ impl App {
     }
 
     fn notify(&self, message: &str) {
+        if let Ok(bubble) = popup::hint::Bubble::notice(message) {
+            self.notice.replace(Some(bubble));
+            return;
+        }
+        // Keep errors visible if the custom surface could not be allocated.
         let mut notice = NOTIFYICONDATAW {
             uFlags: NIF_INFO,
             ..self.tray
@@ -2438,13 +2497,7 @@ impl App {
 
     fn tray_menu(&mut self) -> Result<usize> {
         let options = self.options.borrow().clone();
-        let action = match tray::show(self.hwnd, &options, !self.capture_busy())? {
-            TrayAction::Command(id) => id,
-            TrayAction::Capture(task) => {
-                self.accept_capture(task);
-                return Ok(0);
-            }
-        };
+        let action = tray::show(self.hwnd, &options)?;
         match action {
             MENU_SNIP => self.start_capture(),
             MENU_FULLSCREEN => self.start_capture_with(CaptureMode::CurrentMonitor),
@@ -2532,28 +2585,6 @@ impl Drop for App {
     }
 }
 
-fn track_tray_menu(hwnd: HWND, menu: HMENU, position: POINT, can_capture: bool) -> TrayAction {
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
-        if can_capture {
-            TRAY_CAPTURE.replace(TrayCapture::Armed);
-        }
-        let action = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            position.x,
-            position.y,
-            None,
-            hwnd,
-            None,
-        );
-        match TRAY_CAPTURE.replace(TrayCapture::Inactive) {
-            TrayCapture::Started(task) => TrayAction::Capture(task),
-            _ => TrayAction::Command(action.0 as usize),
-        }
-    }
-}
-
 unsafe extern "system" fn host_proc(
     hwnd: HWND,
     message: u32,
@@ -2561,10 +2592,7 @@ unsafe extern "system" fn host_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if matches!(message, WM_MEASUREITEM | WM_DRAWITEM)
-            && wparam.0 == 0
-            && tray::paint(message, lparam)
-        {
+        if popup::menu::handle_message(message, wparam, lparam) {
             return LRESULT(1);
         }
         if message == WM_DESTROY {
@@ -2611,16 +2639,18 @@ unsafe extern "system" fn host_proc(
             #[cfg(feature = "legacy-tools")]
             WM_RECORD_READY => HostEvent::RecordingReady,
             WM_HOTKEY if wparam.0 == HOTKEY_SNIP as usize => {
-                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Armed)) {
+                if MENU_CAPTURE.with_borrow(|state| matches!(state, MenuCapture::Armed))
+                    && in_native_menu()
+                {
                     let task = spawn_capture(hwnd, None, false, None);
                     let failed = task.is_err();
-                    TRAY_CAPTURE.replace(TrayCapture::Started(task));
+                    MENU_CAPTURE.replace(MenuCapture::Started(task));
                     if failed {
                         let _ = EndMenu();
                     }
                     return LRESULT(0);
                 }
-                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Started(_))) {
+                if MenuCapture::started() {
                     return LRESULT(0);
                 }
                 HostEvent::StartCapture
@@ -2645,7 +2675,7 @@ unsafe extern "system" fn host_proc(
             WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => HostEvent::TrayMenu,
             WM_CAPTURE_READY => {
                 // Keep the popup on screen through both pixel and window capture.
-                if TRAY_CAPTURE.with_borrow(|state| matches!(state, TrayCapture::Started(_))) {
+                if MenuCapture::started() {
                     let _ = EndMenu();
                 }
                 HostEvent::CaptureReady
@@ -2718,16 +2748,7 @@ fn user_message(error: &Error) -> String {
 
 fn report_error(owner: Option<HWND>, title: &str, error: &Error) {
     log_error(title, error);
-    let text: Vec<u16> = user_message(error).encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+    popup::dialog::error(owner, title, &user_message(error));
 }
 
 fn active_keys(
@@ -2824,41 +2845,86 @@ mod tray_tests {
         );
     }
 
-    #[test]
-    #[ignore = "opens a native popup and captures the Windows desktop"]
-    fn capture_hotkey_freezes_visible_tray_menu() -> Result<()> {
-        unsafe extern "system" fn on_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), id);
-                if id == 2 {
-                    for _ in 0..2 {
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_HOTKEY,
-                            WPARAM(HOTKEY_SNIP as usize),
-                            LPARAM((VK_F1.0 as isize) << 16),
-                        );
-                    }
-                } else {
-                    let _ = EndMenu();
+    pub(crate) unsafe extern "system" fn on_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), id);
+            if id == 2 {
+                for _ in 0..2 {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_HOTKEY,
+                        WPARAM(HOTKEY_SNIP as usize),
+                        LPARAM((VK_F1.0 as isize) << 16),
+                    );
                 }
+            } else {
+                let _ = EndMenu();
             }
         }
+    }
 
+    pub(crate) fn capture_menu(hwnd: HWND, open: impl FnOnce()) -> Result<CaptureScene> {
+        unsafe {
+            HOST_EVENTS.with_borrow_mut(|events| events.clear());
+            assert_ne!(SetTimer(Some(hwnd), 2, 350, Some(on_timer)), 0);
+            assert_ne!(SetTimer(Some(hwnd), 3, 5000, Some(on_timer)), 0);
+            MENU_CAPTURE.replace(MenuCapture::Armed);
+            open();
+            let _ = KillTimer(Some(hwnd), 2);
+            let _ = KillTimer(Some(hwnd), 3);
+            let Some(Ok(task)) = MenuCapture::take_task() else {
+                panic!("menu did not hand off the capture");
+            };
+            let scene = task.receiver.recv().unwrap()?;
+            task.worker.join().unwrap();
+            // A focus change can dismiss the popup during capture. Mirror
+            // App::run by dispatching any completion still in the host queue.
+            let mut msg = MSG::default();
+            if PeekMessageW(
+                &mut msg,
+                Some(hwnd),
+                WM_CAPTURE_READY,
+                WM_CAPTURE_READY,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                DispatchMessageW(&msg);
+            }
+            HOST_EVENTS.with_borrow(|events| {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, HostEvent::CaptureReady))
+                        .count(),
+                    1
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, HostEvent::StartCapture))
+                );
+            });
+            Ok(scene)
+        }
+    }
+
+    pub(crate) fn menu_host() -> Result<HWND> {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
                 lpfnWndProc: Some(host_proc),
                 hInstance: instance,
-                lpszClassName: w!("StTestTrayMenu"),
+                lpszClassName: w!("StTestMenuHost"),
                 ..Default::default()
             };
-            assert_ne!(RegisterClassW(&class), 0);
-            let hwnd = CreateWindowExW(
+            static REGISTER: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+            assert_ne!(*REGISTER.get_or_init(|| RegisterClassW(&class)), 0);
+            CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class.lpszClassName,
-                w!("ST test"),
+                w!("ST menu test"),
                 WS_POPUP,
                 0,
                 0,
@@ -2868,7 +2934,15 @@ mod tray_tests {
                 None,
                 Some(instance),
                 None,
-            )?;
+            )
+        }
+    }
+
+    #[test]
+    #[ignore = "opens a native popup and captures the Windows desktop"]
+    fn capture_hotkey_freezes_visible_tray_menu() -> Result<()> {
+        unsafe {
+            let hwnd = menu_host()?;
             let mut work = RECT::default();
             SystemParametersInfoW(
                 SPI_GETWORKAREA,
@@ -2892,51 +2966,14 @@ mod tray_tests {
                 };
                 let mut options = settings::Settings::default();
                 options.extensions.ocr.enabled = false;
-                let menu = tray::Menu::new(&options, 1., light)?;
-                HOST_EVENTS.with_borrow_mut(|events| events.clear());
+                let menu = popup::menu::Menu::new(tray::items(&options), 1., light)?;
                 if expand {
                     // Only post to the test owner. The real popup loop navigates the submenu.
                     for key in [VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT] {
                         PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1))?;
                     }
                 }
-                assert_ne!(SetTimer(Some(hwnd), 2, 350, Some(on_timer)), 0);
-                assert_ne!(SetTimer(Some(hwnd), 3, 5000, Some(on_timer)), 0);
-                let action = menu.track(hwnd, origin, true);
-                let _ = KillTimer(Some(hwnd), 3);
-                let TrayAction::Capture(Ok(task)) = action else {
-                    panic!("{case} menu did not hand off the capture");
-                };
-                let scene = task.receiver.recv().unwrap()?;
-                task.worker.join().unwrap();
-                // A focus change can dismiss the popup during capture. Mirror
-                // App::run by dispatching any completion still in the host queue.
-                let mut msg = MSG::default();
-                if PeekMessageW(
-                    &mut msg,
-                    Some(hwnd),
-                    WM_CAPTURE_READY,
-                    WM_CAPTURE_READY,
-                    PM_REMOVE,
-                )
-                .as_bool()
-                {
-                    DispatchMessageW(&msg);
-                }
-                HOST_EVENTS.with_borrow(|events| {
-                    assert_eq!(
-                        events
-                            .iter()
-                            .filter(|event| matches!(event, HostEvent::CaptureReady))
-                            .count(),
-                        1
-                    );
-                    assert!(
-                        !events
-                            .iter()
-                            .any(|event| matches!(event, HostEvent::StartCapture))
-                    );
-                });
+                let scene = capture_menu(hwnd, || assert_eq!(menu.track(hwnd, origin), 0))?;
                 let p = POINT {
                     x: origin.x + 15 - scene.frame.bounds.left,
                     y: origin.y + 15 - scene.frame.bounds.top,
@@ -3001,7 +3038,8 @@ mod tray_tests {
                 y: work.top + 100,
             };
             for expected in [MENU_SNIP, MENU_FULLSCREEN, 0] {
-                let menu = tray::Menu::new(&settings::Settings::default(), 1., false)?;
+                let menu =
+                    popup::menu::Menu::new(tray::items(&settings::Settings::default()), 1., false)?;
                 if expected == MENU_SNIP {
                     // The menu loop reads mouse coordinates in screen pixels.
                     let point =
@@ -3019,12 +3057,12 @@ mod tray_tests {
                     }
                 }
                 assert_ne!(SetTimer(Some(hwnd), 3, 5000, Some(on_timer)), 0);
-                let action = menu.track(hwnd, origin, true);
+                MENU_CAPTURE.replace(MenuCapture::Armed);
+                let action = menu.track(hwnd, origin);
                 let _ = KillTimer(Some(hwnd), 3);
-                assert!(matches!(action, TrayAction::Command(id) if id == expected));
+                assert_eq!(action, expected);
             }
             DestroyWindow(hwnd)?;
-            UnregisterClassW(class.lpszClassName, Some(instance))?;
             Ok(())
         }
     }
