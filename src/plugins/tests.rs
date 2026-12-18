@@ -1,12 +1,47 @@
 use super::*;
 
 #[test]
+#[ignore = "run the test binary as administrator in the signed QR fixture directory"]
+fn elevated_signed_qrcode() -> Result<()> {
+    assert!(crate::admin::elevated());
+    assert!(!can_replace_in(std::process::id()));
+    let user = User::current()?;
+    assert!(user.token().is_some());
+    let (path, manifest, png) = user.files(|| {
+        assert!(!crate::admin::elevated());
+        let dir = std::env::current_dir()?;
+        let path = dir.join("qrcode-1.0.0.stplugin");
+        let manifest = package::metadata(&path)?;
+        assert_eq!(manifest.id, "st.qrcode");
+        Ok((path, manifest, fs::read(dir.join("qr.png"))?))
+    })?;
+    assert!(crate::admin::elevated());
+    let reply = runtime::installed(&path, &manifest, None, png)?;
+    assert_eq!(runtime::text(&reply)?, "ST local plugin test");
+    assert!(crate::admin::elevated());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires access to the published plugin catalog on GitHub"]
+fn published_catalog_refresh() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut manager = Manager::default();
+    let status = manager.set_catalog(fetch_catalog(tmp.path(), download)?);
+    println!("{status}");
+    assert!(!manager.catalog.is_empty());
+    let cached = Manager::at(tmp.path());
+    assert!(cached.catalog.keys().eq(manager.catalog.keys()));
+    Ok(())
+}
+
+#[test]
 fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let cache = tmp.path().join("catalog.dat");
     fs::write(&cache, b"previous")?;
     let requests = std::cell::RefCell::new(Vec::new());
-    let result = Manager::default().apply(tmp.path(), Command::Refresh, |host, path, limit| {
+    let result = fetch_catalog(tmp.path(), |host, path, limit| {
         assert_eq!(host, "raw.githubusercontent.com");
         requests.borrow_mut().push((path.to_owned(), limit));
         Ok(vec![0; package::SIGNATURE_BYTES])
@@ -72,7 +107,6 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     assert!(manager.shortcuts(&s).is_empty());
     assert!(!manager.rows(&s)[0].tool.enabled);
     for cmd in [
-        Command::Import(config.clone()),
         Command::Download("st.test".into()),
         Command::Remove("st.test".into()),
         Command::Rollback("st.test".into()),
@@ -87,11 +121,11 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
         entry.replace("demo.exe", "C:/Windows/System32/cmd.exe"),
     ] {
         fs::write(&config, bad)?;
-        assert!(manager.clone().execute(Command::Refresh).is_err());
+        assert!(manager.clone().execute(Command::ReloadLocal).is_err());
         assert_eq!(manager.rows(&s)[0].name, "示例");
     }
     fs::write(&config, entry.replace("示例", "新名称"))?;
-    let Outcome::Updated(next, _) = manager.execute(Command::Refresh)? else {
+    let Outcome::Updated(next, _) = manager.execute(Command::ReloadLocal)? else {
         panic!()
     };
     assert_eq!(next.rows(&s)[0].name, "新名称");
@@ -327,19 +361,15 @@ fn signed_plugin_lifecycle() -> Result<()> {
         Ok::<_, Error>(next)
     };
     let id = "st.qrcode".to_owned();
-    let synced = apply(Manager::default(), Command::Refresh)?;
+    let mut synced = Manager::default();
+    synced.set_catalog(fetch_catalog(dir, fixture)?);
     assert!(synced.catalog.contains_key(&id));
     let cached = Manager::at(dir);
     assert!(cached.catalog.contains_key(&id));
     let current = apply(cached, Command::Download(id.clone()))?;
     let path = dir.join("st.qrcode.stplugin");
     let invalid = |_: &str, _: &str, _: usize| Ok(vec![0u8; 384]);
-    assert!(
-        current
-            .clone()
-            .apply(dir, Command::Refresh, invalid)
-            .is_err()
-    );
+    assert!(fetch_catalog(dir, invalid).is_err());
     assert!(Manager::at(dir).catalog.contains_key(&id));
     assert!(
         current
@@ -347,7 +377,7 @@ fn signed_plugin_lifecycle() -> Result<()> {
             .apply(dir, Command::Download(id.clone()), invalid)
             .is_err()
     );
-    assert!(apply(current.clone(), Command::Import(path.clone())).is_err());
+    assert!(apply(current.clone(), Command::Download(id.clone())).is_err());
     let png = fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
     let frame = output::decode_image(&png, image::ImageFormat::Png)?;
     assert_eq!(
@@ -363,11 +393,38 @@ fn signed_plugin_lifecycle() -> Result<()> {
     let mut broken = active.clone();
     broken[100] ^= 1;
     assert!(package::inspect(&broken, None).is_err());
-    fs::write(dir.join("bad"), &broken)?;
-    assert!(apply(current.clone(), Command::Import(dir.join("bad"))).is_err());
+    assert!(
+        current
+            .clone()
+            .apply(dir, Command::Download(id.clone()), |_, _, _| Ok(
+                broken.clone()
+            ))
+            .is_err()
+    );
     assert_eq!(fs::read(&path)?, active);
-    let imported = apply(current, Command::Import(root.join("qrcode-1.1.0.stplugin")))?;
-    assert_eq!(imported.installed[&id].version.to_string(), "1.1.0");
+    let next = fs::read(root.join("qrcode-1.1.0.stplugin"))?;
+    let release = Release {
+        manifest: package::inspect(&next, None)?.0,
+        sha256: package::digest(&next)?,
+        size: next.len(),
+    };
+    let mut current = current;
+    current.set_catalog(Catalog(BTreeMap::from([(id.clone(), release)])));
+    let Outcome::Updated(updated, _) =
+        current
+            .clone()
+            .apply(dir, Command::Download(id.clone()), |_, path, _| {
+                assert!(path.ends_with("/qrcode-v1.1.0/qrcode-1.1.0.stplugin"));
+                Ok(next.clone())
+            })?
+    else {
+        panic!()
+    };
+    // A catalog refresh that finishes during the download must survive its completion.
+    current.set_catalog(Catalog(BTreeMap::new()));
+    current.update_installed(updated);
+    assert!(current.catalog.is_empty());
+    assert_eq!(current.installed[&id].version.to_string(), "1.1.0");
     let rolled = apply(Manager::at(dir), Command::Rollback(id.clone()))?;
     assert_eq!(rolled.installed[&id].version.to_string(), "1.0.0");
     let empty = apply(rolled, Command::Remove(id))?;

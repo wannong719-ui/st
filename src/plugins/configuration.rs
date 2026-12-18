@@ -1,4 +1,4 @@
-use super::{Manager, Outcome, error, package, require_normal_user, valid_id};
+use super::{Manager, Outcome, User, error, package, valid_id};
 use crate::{output, protection::protect};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -203,6 +203,10 @@ pub(super) fn encode(values: &Values) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn load(id: &str) -> Result<Option<Values>> {
+    User::current()?.files(|| read_settings(id))
+}
+
+fn read_settings(id: &str) -> Result<Option<Values>> {
     let (path, scope) = location(id)?;
     if !path.try_exists()? {
         return Ok(None);
@@ -217,7 +221,10 @@ pub(crate) fn load(id: &str) -> Result<Option<Values>> {
 }
 
 pub fn save(id: &str, values: Values) -> Result<()> {
-    require_normal_user()?;
+    User::current()?.files(|| write_settings(id, values))
+}
+
+fn write_settings(id: &str, values: Values) -> Result<()> {
     let (path, scope) = location(id)?;
     encode(&values)?;
     let data =

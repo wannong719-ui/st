@@ -32,8 +32,8 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
    ```
 
 2. 在 `wannong719-ui/st-plugins` 的 `main` 分支创建一个初始提交。创建 Release，标签用 `qrcode-v1.0.0`，上传 `plugin-kit/out/qrcode-1.0.0.stplugin` 原文件后发布。
-3. 将同一批输出的 `.gitattributes`、`index.json`、`index.sig` 一起放到该仓库的 `main` 根目录并提交。不要让编辑器改写 JSON 的编码、空白或换行。签名针对原始字节。
-4. 在 ST 中打开「扩展管理 → 刷新目录 → 下载安装」。如果目录和签名在 GitHub 上的缓存尚未同时更新，稍后重试。签名验证失败时保留原缓存。
+3. 将同一批输出的 `.gitattributes`、`index.json`、`index.sig` 一起放到该仓库的 `catalog` 分支根目录并提交。不要让编辑器改写 JSON 的编码、空白或换行。签名针对原始字节。
+4. 在 ST 中打开「扩展管理」，等待目录自动更新后点击「下载安装」。如果目录和签名在 GitHub 上的缓存尚未同时更新，稍后重新进入页面即可重试。签名验证失败时保留原缓存。
 
 插件包地址由签名目录中的 ID 和版本推导。例如 `st.qrcode` 的版本 `1.0.0` 对应 `https://github.com/wannong719-ui/st-plugins/releases/download/qrcode-v1.0.0/qrcode-1.0.0.stplugin`。先发布附件，再更新目录。每个版本使用独立标签，避免覆盖已发布文件。
 
@@ -59,7 +59,7 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 - 主程序编译时嵌入 `plugin-kit/publisher.blob`，格式为 Windows CNG RSA 公钥。公钥可提交。私钥默认位于 `%LOCALAPPDATA%\ST-Publisher\plugin-rsa.dpapi`，仅当前 Windows 用户可通过 DPAPI 解密。不要提交、发布或传到 GitHub Actions。
 - **发布前请安排可恢复的离线密钥备份。** 单独复制 DPAPI 文件到另一台电脑通常无法解密。丢失密钥后需要发布内嵌新公钥的 ST，重新签署目录与插件。普通构建与安装无需私钥。
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
-- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。ST 提权时不加载外部插件。
+- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。ST 提权时使用同一账户的 UAC 受限令牌管理和启动签名插件，启动前再次核对进程权限。无法取得普通权限时停用外部插件。未签名的本地开发模式仍要求 ST 以普通权限启动。
 
 ## 接口 v1
 
@@ -86,7 +86,7 @@ ST 将安装包、上一个版本和目录缓存放在 `%LOCALAPPDATA%\ST\plugin
 | 手动选择分支，留空 `release_tag` | 所选分支和 `Cargo.toml` 版本 | 上传 Beta |
 | 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 自动生成带签名的 Release 草稿，手动确认发布 |
 
-工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。手动刷新已签名插件目录保持可用，本地插件调试模式仅重载本地配置。
+工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。进入「扩展管理」时会自动刷新签名插件目录，本地插件调试模式只读取本地配置。
 
 ### 发布新版本
 

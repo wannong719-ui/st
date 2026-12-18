@@ -13,7 +13,6 @@ pub(crate) enum Recognition {
 impl Manager {
     pub fn recognition(&self, settings: &Settings) -> Recognition {
         if settings.ocr_engine == OcrEngine::PaddleOcr
-            && !crate::admin::elevated()
             && settings.plugins.get(PADDLE).is_none_or(|t| t.enabled)
             && self.plugin_name(PADDLE).is_ok()
         {
