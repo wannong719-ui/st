@@ -44,6 +44,29 @@ fn mask(hwnd: HWND, masked: bool) {
 }
 
 impl Window {
+    // Both the capture overlay and its translation window are topmost. Keep
+    // settings above them only for the duration of this editor.
+    pub fn raise_for_capture(&self) -> Result<()> {
+        unsafe {
+            let hwnd = self.hwnd();
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            )?;
+            self.0.above_capture.set(true);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        Ok(())
+    }
+
     pub fn begin_editor_load(&self) {
         // Block duplicate commands without changing the visible list or focus.
         self.set_plugin_activity(Some(&PluginActivity::Background));
@@ -137,7 +160,26 @@ impl Window {
 }
 
 impl State {
+    pub(super) fn restore_capture_order(&self) -> Result<()> {
+        if self.above_capture.get() {
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )?;
+            }
+            self.above_capture.set(false);
+        }
+        Ok(())
+    }
+
     pub(super) fn discard_editor(&self) -> Result<()> {
+        self.restore_capture_order()?;
         if self.editor.take().is_some() {
             for i in 0..MAX_FIELDS {
                 let control = self.control(INPUT + i);

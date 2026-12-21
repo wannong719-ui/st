@@ -70,6 +70,7 @@ pub struct Settings {
     pub ocr_fallback: bool,
     pub capture_hotkey: String,
     pub pin_hotkey: String,
+    pub history_hotkey: String,
     pub selection_hotkey: String,
     pub save_directory: String,
     pub format: Format,
@@ -80,7 +81,10 @@ pub struct Settings {
     pub restore_pins: bool,
     pub run_as_admin: bool,
     pub clipboard_history: bool,
+    pub plugin_updates: crate::plugin_updates::Preferences,
     pub extensions: crate::extensions::Preferences,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub toolbar_order: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub plugins: std::collections::BTreeMap<String, crate::extensions::Tool>,
 }
@@ -93,6 +97,7 @@ impl Default for Settings {
             ocr_fallback: true,
             capture_hotkey: crate::channel::ID.capture.to_owned(),
             pin_hotkey: crate::channel::ID.pin.to_owned(),
+            history_hotkey: crate::channel::ID.history.to_owned(),
             selection_hotkey: "Ctrl+Alt+T".into(),
             save_directory: String::new(),
             format: Format::Png,
@@ -103,7 +108,9 @@ impl Default for Settings {
             restore_pins: true,
             run_as_admin: false,
             clipboard_history: false,
+            plugin_updates: Default::default(),
             extensions: Default::default(),
+            toolbar_order: Vec::new(),
             plugins: Default::default(),
         }
     }
@@ -114,6 +121,9 @@ pub struct Hotkey {
     pub modifiers: HOT_KEY_MODIFIERS,
     pub key: u32,
 }
+
+pub const HOTKEY_NAMES: [&str; 4] = ["截图", "贴图", "截图历史", "划词翻译"];
+pub const HOTKEY_COUNT: usize = HOTKEY_NAMES.len();
 
 impl Settings {
     fn validate(&self) -> Result<()> {
@@ -126,20 +136,27 @@ impl Settings {
         }
         Ok(())
     }
-    pub fn hotkeys(&self) -> Result<[Option<Hotkey>; 3]> {
-        let capture = parse_hotkey(&self.capture_hotkey)?;
-        let pin = parse_hotkey(&self.pin_hotkey)?;
-        if capture.is_some() && capture == pin {
-            return Err(Error::new(E_FAIL, "截图和贴图不能使用同一个快捷键"));
+    pub fn hotkeys(&self) -> Result<[Option<Hotkey>; HOTKEY_COUNT]> {
+        let keys = [
+            parse_hotkey(&self.capture_hotkey)?,
+            parse_hotkey(&self.pin_hotkey)?,
+            parse_hotkey(&self.history_hotkey)?,
+            parse_hotkey(&self.selection_hotkey)?,
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            if key.is_some()
+                && let Some(other) = keys[..i].iter().position(|k| k == key)
+            {
+                return Err(Error::new(
+                    E_FAIL,
+                    format!(
+                        "{}和{}不能使用同一个快捷键",
+                        HOTKEY_NAMES[other], HOTKEY_NAMES[i]
+                    ),
+                ));
+            }
         }
-        let selection = parse_hotkey(&self.selection_hotkey)?;
-        if selection.is_some() && [capture, pin].contains(&selection) {
-            return Err(Error::new(
-                E_FAIL,
-                "划词翻译不能与截图、贴图使用同一个快捷键",
-            ));
-        }
-        Ok([capture, pin, selection])
+        Ok(keys)
     }
 
     pub fn load() -> Result<Self> {
@@ -175,6 +192,18 @@ impl Settings {
             .contains(&parse_hotkey(&settings.selection_hotkey)?)
         {
             settings.selection_hotkey.clear();
+        }
+        if !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("history_hotkey"))
+            && [
+                parse_hotkey(&settings.capture_hotkey)?,
+                parse_hotkey(&settings.pin_hotkey)?,
+                parse_hotkey(&settings.selection_hotkey)?,
+            ]
+            .contains(&parse_hotkey(&settings.history_hotkey)?)
+        {
+            settings.history_hotkey.clear();
         }
         settings.validate()?;
         Ok(settings)
@@ -322,7 +351,9 @@ mod tests {
         assert_eq!(version.pre.as_str(), suffix);
         assert_eq!(data_folder(), folder);
         assert!(settings_path()?.ends_with(Path::new(folder).join("settings.toml")));
-        let [capture, pin, _] = Settings::default().hotkeys()?;
+        let [capture, pin, history, _] = Settings::default().hotkeys()?;
+        assert_eq!(history, parse_hotkey(ID.history)?);
+        assert_eq!(history.unwrap().key, u32::from(b'H'));
         assert_eq!(capture.unwrap().modifiers, keys | MOD_NOREPEAT);
         assert_eq!(pin.unwrap().modifiers, keys | MOD_NOREPEAT);
         for key in [ID.clipboard, ID.translation] {
@@ -339,7 +370,7 @@ mod tests {
         let settings: Settings =
             toml::from_str("capture_hotkey = 'Ctrl+Shift+A'\nformat = 'jpeg'\n")
                 .map_err(win_error)?;
-        let [capture, pin, _] = settings.hotkeys()?;
+        let [capture, pin, ..] = settings.hotkeys()?;
         assert_eq!(
             capture.unwrap().modifiers,
             MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT
@@ -394,9 +425,33 @@ mod tests {
         fs::write(&path, "capture_hotkey = 'Alt+Ctrl+T'")?;
         let settings = Settings::read_path(&path)?;
         assert_eq!(settings.capture_hotkey, "Alt+Ctrl+T");
-        assert!(settings.hotkeys()?[2].is_none());
+        assert!(settings.hotkeys()?[3].is_none());
         settings.write_path(&path)?;
         assert_eq!(Settings::read_path(&path)?, settings);
+        Ok(())
+    }
+
+    #[test]
+    fn history_default_preserves_existing_bindings_and_explicit_clears() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        let default = crate::channel::ID.history;
+        for name in ["capture_hotkey", "pin_hotkey", "selection_hotkey"] {
+            fs::write(
+                &path,
+                format!("{name} = '{}'", default.to_ascii_lowercase()),
+            )?;
+            let settings = Settings::read_path(&path)?;
+            assert!(settings.history_hotkey.is_empty());
+            assert!(settings.hotkeys()?.contains(&parse_hotkey(default)?));
+        }
+        fs::write(&path, "history_hotkey = ''")?;
+        assert!(Settings::read_path(&path)?.history_hotkey.is_empty());
+        fs::write(
+            &path,
+            "history_hotkey = 'Alt+Ctrl+T'\nselection_hotkey = 'Ctrl+Alt+T'",
+        )?;
+        assert!(Settings::read_path(&path).is_err());
         Ok(())
     }
 
@@ -444,6 +499,7 @@ mod tests {
         let settings = Settings {
             capture_hotkey: "Alt+F8".to_owned(),
             pin_hotkey: String::new(),
+            history_hotkey: "Alt+F9".into(),
             run_as_admin: true,
             appearance: Appearance::System,
             format: Format::Jpeg,

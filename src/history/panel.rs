@@ -716,11 +716,61 @@ mod tests {
         System::LibraryLoader::GetModuleHandleW,
     };
 
+    fn instance() -> Result<HINSTANCE> {
+        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+        static REGISTER: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+        REGISTER
+            .get_or_init(|| Window::register(instance))
+            .clone()?;
+        Ok(instance)
+    }
+
+    #[test]
+    fn history_button_hover_preserves_the_footer_corners() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let history = History::at(temp.path().to_owned())?;
+        for light in [true, false] {
+            let anchor = Anchor {
+                point: POINT::default(),
+                work: RECT {
+                    right: 1280,
+                    bottom: 720,
+                    ..Default::default()
+                },
+                scale: 1.25,
+            };
+            let panel =
+                Window::create(instance()?, HWND::default(), &history, true, anchor, light)?;
+            let s = &panel.0;
+            s.hover.set(Some(Hit::Command(Action::Manage)));
+            s.draw();
+            let r = s
+                .style
+                .draw(s.surface.dc)
+                .rect([334, s.footer() + 7, 100, 34]);
+            let pixel = |x| unsafe { GetPixel(s.surface.dc, x, r.top) };
+            assert_eq!(pixel(r.left), crate::popup::color(s.style.theme.bg));
+            assert_eq!(
+                pixel((r.left + r.right) / 2),
+                crate::popup::color(s.style.theme.tint)
+            );
+            assert_eq!(pixel(r.right - 1), pixel(r.left));
+            crate::popup::preview(
+                &s.surface,
+                if light {
+                    "history-light.png"
+                } else {
+                    "history-dark.png"
+                },
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a Windows desktop"]
     fn history_panel_loads_visible_rows_and_dispatches_by_id() -> Result<()> {
-        let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
-        Window::register(instance)?;
+        let instance = instance()?;
         let path = std::env::temp_dir().join(format!(
             "st-panel-{}-{}",
             std::process::id(),

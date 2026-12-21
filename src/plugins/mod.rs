@@ -248,7 +248,8 @@ pub struct Manager {
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
     catalog: BTreeMap<String, Release>,
-    backups: std::collections::BTreeSet<String>,
+    // A backup newer than the active version records a deliberate rollback.
+    backups: BTreeMap<String, Version>,
     access_error: Option<&'static str>,
 }
 
@@ -258,7 +259,7 @@ pub struct Catalog(BTreeMap<String, Release>);
 
 // Bind the confirmation to the exact signed release, even if the catalog
 // refresh completes while the user is reading the prompt.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DownloadPrompt {
     pub profile: Profile,
     pub id: String,
@@ -324,6 +325,12 @@ pub enum Outcome {
     Text(String, String),
     Selection(Option<String>),
     Layout(usize, Result<LayoutReply>),
+    TranslationSetup,
+    TranslationSource(String),
+    Translation {
+        text: String,
+        detected_source: Option<String>,
+    },
     Editor(configuration::Editor),
     Checked(configuration::Action, Vec<String>),
 }
@@ -386,6 +393,14 @@ impl Manager {
         {
             let profile = m.profile();
             next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
+            if profile.category == Category::Extension {
+                let existing = previous
+                    .installed
+                    .values()
+                    .filter(|p| p.profile().category == Category::Extension)
+                    .map(|p| p.id.as_str());
+                crate::extensions::append_plugin(&mut next.toolbar_order, existing, &m.id);
+            }
             if profile.category == Category::Ocr && profile.default_enabled {
                 next.ocr_engine = OcrEngine::plugin(&m.id);
             }
@@ -492,8 +507,12 @@ impl Manager {
             if let Ok(manifest) = package::metadata(&path)
                 && manifest.id == id
             {
-                if path.with_extension("backup").is_file() {
-                    state.backups.insert(id.into());
+                let backup = path.with_extension("backup");
+                if backup.is_file()
+                    && let Ok(old) = package::metadata(&backup)
+                    && old.id == id
+                {
+                    state.backups.insert(id.into(), old.version);
                 }
                 state.installed.insert(manifest.id.clone(), manifest);
             }
@@ -522,11 +541,11 @@ impl Manager {
                 version: m.version.clone(),
                 installed: self.installed.contains_key(&m.id),
                 configurable: m.api_version == 2,
-                update: self
-                    .catalog
-                    .get(&m.id)
-                    .is_some_and(|r| r.manifest.version > m.version),
-                rollback: self.backups.contains(&m.id),
+                update: self.catalog.get(&m.id).is_some_and(|r| {
+                    r.manifest.version > m.version
+                        && r.manifest.profile().category == m.profile().category
+                }),
+                rollback: self.backups.contains_key(&m.id),
                 tool: m.profile().tool(s, &m.id),
             })
             .collect()
@@ -549,6 +568,38 @@ impl Manager {
             size: candidate.size,
             sha256: candidate.sha256.clone(),
         })
+    }
+
+    pub fn updates(&self, category: Category, automatic: bool) -> Vec<DownloadPrompt> {
+        self.installed
+            .values()
+            .filter(|m| m.profile().category == category)
+            .filter_map(|m| self.download_prompt(&m.id))
+            .filter(|p| {
+                p.profile.category == category
+                    && (!automatic || self.backups.get(&p.id).is_none_or(|v| v < &p.version))
+            })
+            .collect()
+    }
+
+    fn update_release(&self, prompt: &DownloadPrompt) -> Result<&Release> {
+        if prompt.current.is_none() || self.download_prompt(&prompt.id).as_ref() != Some(prompt) {
+            return Err(error("插件目录已变化"));
+        }
+        Ok(&self.catalog[&prompt.id])
+    }
+
+    // Download separately so that a slow network never occupies the plugin worker.
+    pub fn fetch_update(&self, prompt: &DownloadPrompt) -> Result<Vec<u8>> {
+        let r = self.update_release(prompt)?;
+        as_normal_user(|| download("github.com", &r.path(), r.size))
+    }
+
+    pub fn apply_update(mut self, prompt: &DownloadPrompt, bytes: Vec<u8>) -> Result<Outcome> {
+        let release = self.update_release(prompt)?.clone();
+        let status =
+            as_normal_user(|| self.install(&Self::directory()?, bytes, Some(&release), false))?;
+        Ok(Outcome::Updated(self, status))
     }
 
     pub fn shortcuts(&self, s: &Settings) -> Vec<Shortcut> {
@@ -627,6 +678,7 @@ impl Manager {
         request
             .translate(replace, |text, editable| {
                 self.translate_text(&values, text, editable)
+                    .map(|reply| reply.text)
             })
             .map(Outcome::Selection)
     }
@@ -636,7 +688,7 @@ impl Manager {
         values: &configuration::Values,
         text: &str,
         editable: bool,
-    ) -> Result<String> {
+    ) -> Result<runtime::TextReply> {
         if text.len() > 48 * 1024 || text.trim().is_empty() {
             return Err(error("请选择有效文字，最多 48 KiB"));
         }
@@ -644,14 +696,31 @@ impl Manager {
         data.push(b'\n');
         data.extend_from_slice(text.as_bytes());
         let mode = if editable { "--st-input" } else { "--st-text" };
-        runtime::text(&self.invoke("st.translate", Some(mode), data)?)
+        runtime::text_reply(&self.invoke("st.translate", Some(mode), data)?)
+    }
+
+    pub fn translate_ocr(&self, text: &str, source: String, target: String) -> Result<Outcome> {
+        let mut values = configuration::load("st.translate")?
+            .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
+        // Only this invocation uses the window's language choices.
+        if source == "自动检测" {
+            // Older translation plugins ignore this request and return plain text.
+            values.insert("report_source".into(), "true".into());
+        }
+        values.insert("source".into(), source);
+        values.insert("target".into(), target);
+        let translated = self.translate_text(&values, text, false)?;
+        Ok(Outcome::Translation {
+            text: translated.text,
+            detected_source: translated.detected_source,
+        })
     }
 
     pub fn translate_picked(&self, text: &str) -> Result<Outcome> {
         let values = configuration::load("st.translate")?
             .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
         let translated = self.translate_text(&values, text, false)?;
-        Ok(Outcome::Text("取词翻译".into(), translated))
+        Ok(Outcome::Text("取词翻译".into(), translated.text))
     }
 
     pub fn run(&self, id: &str, frame: &Frame, engine: Recognition) -> Result<Outcome> {
@@ -659,26 +728,33 @@ impl Manager {
         let (mut data, arg) = if self.configurable(id) {
             let values = match configuration::load(id)? {
                 Some(values) => values,
-                None if id == "st.textpick" => configuration::Values::new(),
+                None if matches!(id, "st.textpick" | "st.translate") => {
+                    configuration::Values::new()
+                }
                 None => return self.open_editor(id),
             };
-            if matches!(id, "st.textpick" | "st.translate")
+            // Keep the capture open and ask for setup before OCR or a network request.
+            // Local services may not require an API key.
+            if id == "st.translate"
+                && ["base_url", "model"]
+                    .iter()
+                    .any(|key| values.get(*key).is_none_or(|v| v.trim().is_empty()))
+            {
+                return Ok(Outcome::TranslationSetup);
+            }
+            if id == "st.translate" {
+                // Use the same local OCR and two-pane workflow as F7. Never
+                // re-run OCR after a translation error or send the image.
+                let source = match engine.text(self, frame)? {
+                    Some(text) => text,
+                    None => crate::ocr::recognize(frame)?,
+                };
+                return Ok(Outcome::TranslationSource(source));
+            }
+            if id == "st.textpick"
                 && let Some(original) = engine.text(self, frame)?
             {
-                let text = if id == "st.translate" && !original.trim().is_empty() {
-                    // Only recognized text goes to the translator. A translation error
-                    // must not trigger a second request through the OCR fallback.
-                    let translated = self.translate_text(&values, &original, false)?;
-                    if values.get("show_original").is_some_and(|v| v == "true") {
-                        let source = original.replace("\r\n", "\n").replace('\n', "\r\n");
-                        format!("译文\r\n{translated}\r\n\r\n原文\r\n{source}")
-                    } else {
-                        translated
-                    }
-                } else {
-                    original
-                };
-                return Ok(Outcome::Text(name, text));
+                return Ok(Outcome::Text(name, original));
             }
             let mut line = configuration::encode(&values)?;
             line.push(b'\n');
@@ -738,7 +814,8 @@ impl Manager {
             Command::Remove(id) => {
                 let m = self.installed.get(&id).ok_or_else(|| error("插件未安装"))?;
                 let path = dir.join(format!("{id}.stplugin"));
-                if self.backups.remove(&id) {
+                if path.with_extension("backup").is_file() {
+                    self.backups.remove(&id);
                     fs::remove_file(path.with_extension("backup"))?;
                 }
                 fs::remove_file(path)?;
@@ -747,7 +824,7 @@ impl Manager {
                 msg
             }
             Command::Rollback(id) => {
-                if !self.backups.contains(&id) {
+                if !self.backups.contains_key(&id) {
                     return Err(error("没有可用的旧版本"));
                 }
                 let bytes = package::read(&dir.join(format!("{id}.backup")), package::MAX_PACKAGE)?;
@@ -783,7 +860,7 @@ impl Manager {
                     return Err(error("已安装相同版本"));
                 }
                 output::write_image(&path.with_extension("backup"), &old)?;
-                self.backups.insert(m.id.clone());
+                self.backups.insert(m.id.clone(), previous.version.clone());
             }
         }
         output::write_image(&path, &data)?;

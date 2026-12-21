@@ -9,7 +9,7 @@ use crate::{
         Theme,
         menu::{self, Item},
     },
-    settings::{Appearance, OcrEngine, Settings},
+    settings::{Appearance, HOTKEY_COUNT, OcrEngine, Settings},
     startup, updates,
 };
 use std::{
@@ -37,12 +37,14 @@ use windows::{
 
 mod editor;
 mod paint;
+mod reorder;
 mod tips;
 use crate::plugins::configuration::{
     self, Action as ConfigAction, Editor, Kind, MAX_FIELDS, Values,
 };
 use crate::plugins::{Category, DownloadPrompt};
 use editor::*;
+use reorder::{Drag, GRIP, WM_GRIP};
 use tips::{Tip, Tips};
 
 pub const WM_SETTINGS_REQUEST: u32 = WM_APP + 8;
@@ -56,9 +58,9 @@ const RESTORE: usize = 115;
 const RESTART_ADMIN: usize = 116;
 const ALWAYS_ADMIN: usize = 117;
 const AUTO_START: usize = 118;
-const RECORD: usize = 120;
-const DEFAULT_KEY: usize = 123;
-const CLEAR_KEY: usize = 126;
+const RECORD: usize = 180;
+const DEFAULT_KEY: usize = RECORD + HOTKEY_COUNT;
+const CLEAR_KEY: usize = DEFAULT_KEY + HOTKEY_COUNT;
 const HISTORY: usize = 130;
 const LIMIT: usize = 131;
 const DAYS: usize = 132;
@@ -87,6 +89,9 @@ const OCR_FALLBACK: usize = 162;
 const PROMPT_CANCEL: usize = 164;
 const PROMPT_ACCEPT: usize = 165;
 const PROMPT_CLOSE: usize = 166;
+const UPDATE_ALL: usize = 167;
+const AUTO_UPDATE: usize = 168;
+const UPDATES_PER_PAGE: usize = 7;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
 const TABS: [&str; 4] = ["全部扩展", "已启用", "已停用", "待下载"];
@@ -116,12 +121,16 @@ pub enum Request {
     Close,
     ClearHistory,
     RefreshCatalog,
+    AutoUpdate(Category),
+    UpdateAll(Category),
+    UpdatesConfirmed(Vec<DownloadPrompt>),
     Plugin(crate::plugins::Command),
     DownloadConfirmed(Box<DownloadPrompt>),
     PluginImage(String),
     PluginSettings(String),
     CheckPlugin(ConfigAction),
     PluginToggle(String, bool),
+    ToolbarOrder(Vec<String>),
     Toggle(usize),
     Pin(usize),
     Directory(String),
@@ -149,6 +158,7 @@ impl Request {
             Self::Hotkey(..) | Self::Toggle(4 | 3) | Self::Defaults
         );
         match self {
+            Self::ToolbarOrder(order) => settings.toolbar_order = order,
             Self::PluginToggle(id, pin) => {
                 let tool = settings.plugins.entry(id).or_default();
                 if pin {
@@ -158,6 +168,8 @@ impl Request {
                 }
             }
             Self::RefreshCatalog
+            | Self::UpdateAll(_)
+            | Self::UpdatesConfirmed(_)
             | Self::Plugin(_)
             | Self::DownloadConfirmed(_)
             | Self::PluginImage(_)
@@ -181,11 +193,14 @@ impl Request {
             Self::Directory(path) => settings.save_directory = path,
             Self::Restore => settings.restore_pins = !settings.restore_pins,
             Self::AlwaysAdmin => settings.run_as_admin = !settings.run_as_admin,
+            Self::AutoUpdate(category) => settings.plugin_updates.toggle(category),
             Self::History => settings.history_enabled = !settings.history_enabled,
             Self::Hotkey(i, key) => match i {
                 0 => settings.capture_hotkey = key,
                 1 => settings.pin_hotkey = key,
-                _ => settings.selection_hotkey = key,
+                crate::HISTORY_INDEX => settings.history_hotkey = key,
+                crate::SELECTION_INDEX => settings.selection_hotkey = key,
+                _ => unreachable!(),
             },
             Self::Defaults => {
                 // Reset built-in tools without re-enabling external programs.
@@ -304,6 +319,7 @@ const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
 enum PluginPrompt {
+    Updates(Vec<DownloadPrompt>, usize),
     Download(Box<DownloadPrompt>),
     Remove(Box<crate::plugins::Row>),
 }
@@ -311,6 +327,7 @@ enum PluginPrompt {
 impl PluginPrompt {
     fn id(&self) -> &str {
         match self {
+            Self::Updates(..) => "",
             Self::Download(p) => &p.id,
             Self::Remove(p) => &p.id,
         }
@@ -370,15 +387,20 @@ struct State {
     theme: Cell<Theme>,
     font: Cell<HFONT>,
     items: RefCell<Vec<Entry>>,
+    drag: Cell<Option<Drag>>,
 
     filter: Cell<i32>,
     plugin_page: Cell<usize>,
     engines: RefCell<Vec<crate::plugins::Row>>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
+    catalog_checking: Cell<bool>,
+    catalog_fresh: Cell<bool>,
+    update_progress: Cell<Option<(Category, usize, usize)>>,
     plugin_activity: RefCell<Option<PluginActivity>>,
     prompt: RefCell<Option<PluginPrompt>>,
     editor_load: Cell<EditorLoad>,
+    above_capture: Cell<bool>,
     editor: RefCell<Option<Editor>>,
     feedback: RefCell<Option<String>>,
     update: RefCell<updates::Status>,
@@ -494,15 +516,20 @@ impl Window {
                 theme: Cell::new(Theme::new(true)),
                 font: Cell::default(),
                 items: RefCell::default(),
+                drag: Cell::default(),
 
                 filter: Cell::new(0),
                 plugin_page: Cell::new(0),
                 engines: RefCell::default(),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
+                catalog_checking: Cell::default(),
+                catalog_fresh: Cell::default(),
+                update_progress: Cell::default(),
                 plugin_activity: RefCell::default(),
                 prompt: RefCell::default(),
                 editor_load: Cell::default(),
+                above_capture: Cell::default(),
                 editor: RefCell::default(),
                 feedback: RefCell::default(),
                 update: RefCell::default(),
@@ -531,7 +558,7 @@ impl Window {
                 .chain(APPEARANCE..APPEARANCE + Appearance::ALL.len())
                 .chain(DIRECTORY..FORMAT + Format::ALL.len())
                 .chain([AUTO_START, RESTORE, RESTART_ADMIN, ALWAYS_ADMIN])
-                .chain(RECORD..CLEAR_KEY + 3)
+                .chain(RECORD..CLEAR_KEY + HOTKEY_COUNT)
                 .chain(HISTORY..=CLIPBOARD)
                 .chain([OCR_WINDOWS, OCR_FALLBACK, OCR_SETTINGS])
                 .chain(OCR_ENGINE..OCR_ENGINE + ENGINES_PER_PAGE)
@@ -555,10 +582,12 @@ impl Window {
             ]);
             if crate::plugins::development() {
                 ids.push(RELOAD_LOCAL);
+            } else {
+                ids.extend([AUTO_UPDATE, UPDATE_ALL]);
             }
             for i in 0..PER_PAGE {
                 let base = PLUGIN + 3 * i;
-                ids.extend([CONFIGURE + i, base + 1, base, base + 2]);
+                ids.extend([GRIP + i, CONFIGURE + i, base + 1, base, base + 2]);
             }
             ids.push(BACK);
             for i in 0..MAX_FIELDS {
@@ -593,7 +622,11 @@ impl Window {
                     );
                     edit
                 } else {
-                    child(w!("BUTTON"), BS_OWNERDRAW as u32, id)?
+                    let button = child(w!("BUTTON"), BS_OWNERDRAW as u32, id)?;
+                    if (GRIP..GRIP + PER_PAGE).contains(&id) {
+                        SetWindowSubclass(button, Some(reorder::grip_proc), id, 0).ok()?;
+                    }
+                    button
                 };
                 window.0.controls.push((id, hwnd));
             }
@@ -672,14 +705,35 @@ impl Window {
         matches!(self.0.page.get(), Page::Extensions | Page::Ocr)
     }
 
+    pub fn confirm_updates(&self, items: Vec<DownloadPrompt>) -> Result<()> {
+        if items.is_empty() || Some(items[0].profile.category) != self.0.update_category() {
+            return Ok(());
+        }
+        self.0.show_plugin_prompt(PluginPrompt::Updates(items, 0))
+    }
+
+    pub fn set_update_state(
+        &self,
+        checking: bool,
+        fresh: bool,
+        progress: Option<(Category, usize, usize)>,
+    ) {
+        self.0.catalog_checking.set(checking);
+        self.0.catalog_fresh.set(fresh);
+        self.0.update_progress.set(progress);
+    }
+
     pub fn confirm_download(&self, prompt: DownloadPrompt) -> Result<()> {
         self.0
             .show_plugin_prompt(PluginPrompt::Download(Box::new(prompt)))
     }
 
+    pub fn editing_plugin(&self) -> bool {
+        self.0.editor.borrow().is_some() || self.0.prompt.borrow().is_some()
+    }
+
     pub fn busy_for_setup(&self) -> bool {
-        self.0.editor.borrow().is_some()
-            || self.0.prompt.borrow().is_some()
+        self.editing_plugin()
             || self.0.update_pending.borrow().is_some()
             || matches!(*self.0.update.borrow(), updates::Status::Ready(_))
     }
@@ -720,7 +774,13 @@ impl Window {
         engines.sort_by_key(|p| !p.installed);
         self.0.engines.replace(engines);
         extensions::add_plugins(&mut items, plugins);
-        extensions::sort_entries(&mut items, crate::plugins::development());
+        extensions::sort_entries(&mut items, &s.toolbar_order);
+        if self.0.drag.get().is_some_and(|d| !d.released)
+            && !extensions::active_tools(&self.0.items.borrow())
+                .eq(extensions::active_tools(&items))
+        {
+            self.0.stop_drag();
+        }
         self.0.items.replace(items);
         self.0.plugin_status.replace(status.to_string());
         for (id, text) in [
@@ -775,6 +835,31 @@ enum UpdateTask {
 }
 
 impl State {
+    fn update_category(&self) -> Option<Category> {
+        if crate::plugins::development() || self.plugin_access_error.is_some() {
+            return None;
+        }
+        match self.page.get() {
+            Page::Extensions => Some(Category::Extension),
+            Page::Ocr => Some(Category::Ocr),
+            _ => None,
+        }
+    }
+
+    fn update_count(&self, category: Category) -> usize {
+        let available = |p: &&crate::plugins::Row| p.installed && p.update;
+        match category {
+            Category::Extension => self
+                .items
+                .borrow()
+                .iter()
+                .filter_map(|i| i.plugin.as_ref())
+                .filter(available)
+                .count(),
+            Category::Ocr => self.engines.borrow().iter().filter(available).count(),
+        }
+    }
+
     fn plugin_busy(&self) -> bool {
         self.plugin_activity.borrow().is_some()
     }
@@ -786,6 +871,7 @@ impl State {
     }
 
     fn show_plugin_prompt(&self, prompt: PluginPrompt) -> Result<()> {
+        self.stop_drag();
         if !matches!(self.page.get(), Page::Extensions | Page::Ocr)
             || self.plugin_busy()
             || self.editor.borrow().is_some()
@@ -809,6 +895,7 @@ impl State {
         let Some(prompt) = self.prompt.take() else {
             return Ok(());
         };
+        self.restore_capture_order()?;
         self.refresh()?;
         let focus = self
             .plugin_rows
@@ -817,7 +904,9 @@ impl State {
             .position(|p| p.as_ref().is_some_and(|p| p.id == prompt.id()))
             .filter(|_| !self.plugin_busy())
             .map_or(
-                if self.page.get() == Page::Ocr {
+                if matches!(prompt, PluginPrompt::Updates(..)) {
+                    UPDATE_ALL
+                } else if self.page.get() == Page::Ocr {
                     OCR_WINDOWS
                 } else {
                     SEARCH
@@ -829,6 +918,7 @@ impl State {
         }
         if accept && !self.plugin_busy() {
             match prompt {
+                PluginPrompt::Updates(list, _) => self.send(Request::UpdatesConfirmed(list))?,
                 PluginPrompt::Download(p) => self.send(Request::DownloadConfirmed(p))?,
                 PluginPrompt::Remove(p) => {
                     // A refresh can reorder the list while the prompt is visible.
@@ -850,6 +940,7 @@ impl State {
     }
 
     fn navigate(&self, page: Page) -> Result<()> {
+        self.stop_drag();
         let previous = self.page.replace(page);
         if previous != page {
             self.plugin_page.set(0);
@@ -875,6 +966,7 @@ impl State {
     }
 
     fn resize(&self) -> Result<()> {
+        self.stop_drag();
         unsafe {
             let mut r = RECT::default();
             GetClientRect(self.hwnd, &mut r)?;
@@ -1059,6 +1151,23 @@ impl State {
     }
 
     fn key(&self, msg: &MSG) -> Result<bool> {
+        if self.drag.get().is_some_and(|d| d.released)
+            && matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN | WM_SYSKEYDOWN
+            )
+        {
+            self.stop_drag();
+            self.refresh()?;
+        }
+        if self.drag.get().is_some() {
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                self.stop_drag();
+                self.refresh()?;
+                return Ok(msg.wParam.0 == VK_ESCAPE.0 as usize);
+            }
+            return Ok(false);
+        }
         self.tips.borrow_mut().event(self, msg);
         if matches!(
             msg.message,
@@ -1282,8 +1391,24 @@ impl State {
     }
 
     fn command(&self, id: usize, notification: u32) -> Result<()> {
+        if self.drag.get().is_some() {
+            self.stop_drag();
+            self.refresh()?;
+        }
         if self.prompt.borrow().is_some() {
             return match (id, notification) {
+                (PREVIOUS | NEXT, 0) => {
+                    if let Some(PluginPrompt::Updates(list, page)) =
+                        self.prompt.borrow_mut().as_mut()
+                    {
+                        *page = if id == NEXT {
+                            (*page + 1).min((list.len() - 1) / UPDATES_PER_PAGE)
+                        } else {
+                            page.saturating_sub(1)
+                        };
+                    }
+                    self.refresh()
+                }
                 (PROMPT_ACCEPT, 0) => self.finish_plugin_prompt(true),
                 (PROMPT_CANCEL | PROMPT_CLOSE | 2, 0) => self.finish_plugin_prompt(false),
                 _ => Ok(()),
@@ -1319,6 +1444,9 @@ impl State {
         if self.editor.borrow().is_some() {
             return self.editor_command(id);
         }
+        if (GRIP..GRIP + PER_PAGE).contains(&id) {
+            return self.order_menu(id);
+        }
         if (CONFIGURE..CONFIGURE + PER_PAGE).contains(&id) {
             if self.plugin_access_error.is_none()
                 && let Some(Some(row)) = self.plugin_rows.borrow().get(id - CONFIGURE)
@@ -1342,26 +1470,44 @@ impl State {
         if let Some(&appearance) = Appearance::ALL.get(id.wrapping_sub(APPEARANCE)) {
             return self.send(Request::Appearance(appearance));
         }
-        if (RECORD..RECORD + 3).contains(&id) {
+        if (RECORD..DEFAULT_KEY).contains(&id) {
             self.feedback.take();
             self.recording.set(Some(id - RECORD));
             return self.refresh();
         }
-        if (DEFAULT_KEY..CLEAR_KEY + 3).contains(&id) {
-            let i = (id - DEFAULT_KEY) % 3;
+        if (DEFAULT_KEY..CLEAR_KEY + HOTKEY_COUNT).contains(&id) {
+            let i = (id - DEFAULT_KEY) % HOTKEY_COUNT;
             let value = if id >= CLEAR_KEY {
                 String::new()
-            } else if i == 0 {
-                Settings::default().capture_hotkey
-            } else if i == 1 {
-                Settings::default().pin_hotkey
             } else {
-                Settings::default().selection_hotkey
+                let defaults = Settings::default();
+                match i {
+                    0 => defaults.capture_hotkey,
+                    1 => defaults.pin_hotkey,
+                    crate::HISTORY_INDEX => defaults.history_hotkey,
+                    crate::SELECTION_INDEX => defaults.selection_hotkey,
+                    _ => unreachable!(),
+                }
             };
             return self.send(Request::Hotkey(i, value));
         }
         use crate::plugins::Command;
         let request = match id {
+            AUTO_UPDATE | UPDATE_ALL => {
+                let Some(category) = self.update_category() else {
+                    return Ok(());
+                };
+                if id == AUTO_UPDATE {
+                    Request::AutoUpdate(category)
+                } else if !self.plugin_busy()
+                    && self.catalog_fresh.get()
+                    && self.update_count(category) > 0
+                {
+                    Request::UpdateAll(category)
+                } else {
+                    return Ok(());
+                }
+            }
             CHECK_APP | DOWNLOAD_APP if !crate::channel::STABLE => return Ok(()),
             AUTO_START if crate::channel::DEV => return Ok(()),
             RESTART_ADMIN | ALWAYS_ADMIN if crate::plugins::development() => {
@@ -1630,6 +1776,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
         let result = match msg {
+            WM_GRIP => state.start_drag(wp.0, lp),
+            WM_MOUSEMOVE | WM_LBUTTONUP if state.drag.get().is_some() => {
+                state.move_drag(lp, msg == WM_LBUTTONUP)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE | WM_RBUTTONDOWN if state.drag.get().is_some() => {
+                state.stop_drag();
+                state.refresh()
+            }
             WM_CTLCOLOREDIT => {
                 let dc = HDC(wp.0 as _);
                 let theme = state.theme.get();
@@ -1650,12 +1804,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
                 state.tips.borrow_mut().clear(hwnd);
-                if state.recording.take().is_some() {
+                let dragging = state.stop_drag();
+                if state.recording.take().is_some() || dragging {
                     state.refresh()
                 } else {
                     Ok(())
                 }
             }
+            WM_TIMER if wp.0 == reorder::SLIDE_TIMER => state.slide_tick(std::time::Instant::now()),
             WM_TIMER if wp.0 == tips::TIP_TIMER => {
                 state.tips.borrow_mut().timer(state);
                 Ok(())
@@ -1688,7 +1844,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DRAWITEM if lp.0 != 0 => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
                 state.blit(item.hDC, item.rcItem, Some(item.hwndItem));
-                if item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0
+                if state.drag.get().is_none()
+                    && item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0
                     && let Some(canvas) = state.canvas.borrow().as_ref()
                 {
                     canvas.focus_ring(item.hDC, item.rcItem);
@@ -1974,6 +2131,127 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "legacy-tools"))]
+    fn drag_toolbar_extensions_and_keep_order_across_updates() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut settings = Settings::default();
+        let mut rows = catalog_rows();
+        for row in &mut rows {
+            row.installed = true;
+            row.configurable = matches!(row.id.as_str(), "st.translate" | "st.textpick");
+        }
+        let preview = |name: &str| {
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir).join(name).into_os_string(),
+                );
+            }
+        };
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        let visible =
+            |id| unsafe { GetWindowLongW(state.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        let start = |i| unsafe {
+            let handle = state.control(GRIP + i);
+            let mut rect = RECT::default();
+            GetClientRect(handle, &mut rect).unwrap();
+            let center = LPARAM(((rect.bottom as isize / 2) << 16) | (rect.right as isize / 2));
+            SendMessageW(handle, WM_LBUTTONDOWN, None, Some(center));
+            assert_eq!(GetCapture(), panel.hwnd());
+        };
+        let mouse = |message, y: usize| unsafe {
+            let mut rect = RECT::default();
+            GetClientRect(panel.hwnd(), &mut rect).unwrap();
+            let px = |v: usize| (v as isize * rect.right as isize) / WIDTH as isize;
+            let lp = LPARAM(px(224) | px(y) << 16);
+            SendMessageW(panel.hwnd(), message, None, Some(lp));
+        };
+        let finish_slide =
+            || state.slide_tick(std::time::Instant::now() + std::time::Duration::from_millis(200));
+        assert!(visible(GRIP + 3) && !visible(GRIP + 4));
+        assert!(control_text(state.control(GRIP)).starts_with("截图取词"));
+        assert!(control_text(state.control(GRIP + 1)).starts_with("文字识别"));
+        preview("extensions-default.png");
+        start(2);
+        mouse(WM_MOUSEMOVE, 282);
+        assert_eq!(state.drag.get().unwrap().offset, None);
+        mouse(WM_MOUSEMOVE, 190);
+        let pixels = || crate::pin::surface_pixels(state.surface.borrow().as_ref().unwrap());
+        let first = pixels();
+        mouse(WM_MOUSEMOVE, 175);
+        assert!(first != pixels());
+        finish_slide()?;
+        preview("extensions-drag.png");
+        mouse(WM_LBUTTONUP, 175);
+        assert!(state.drag.get().is_some_and(|d| d.released));
+        assert_ne!(unsafe { GetCapture() }, panel.hwnd());
+        panel.next_request().unwrap().update(&mut settings)?;
+        assert_eq!(
+            settings.toolbar_order,
+            ["st.translate", "st.textpick", "ocr", "st.qrcode"]
+        );
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        finish_slide()?;
+        assert!(state.drag.get().is_none());
+        assert!(control_text(state.control(GRIP + 1)).starts_with("截图取词"));
+        assert!(control_text(state.control(GRIP + 2)).starts_with("文字识别"));
+        preview("extensions-dropped.png");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        settings.write_path(&path)?;
+        settings = Settings::read_path(&path)?;
+        rows[3].version.patch += 1;
+        settings.appearance = Appearance::Dark;
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        assert!(control_text(state.control(GRIP)).starts_with("AI 翻译"));
+        preview("extensions-custom-dark.png");
+        state.command(CONFIGURE, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::PluginSettings("st.translate".into()))
+        );
+        let before = pixels();
+        start(0);
+        mouse(WM_MOUSEMOVE, 341);
+        mouse(WM_MOUSEMOVE, 225);
+        mouse(WM_MOUSEMOVE, 283);
+        finish_slide()?;
+        preview("extensions-drag-dark.png");
+        assert!(panel.handle_key(&MSG {
+            hwnd: panel.hwnd(),
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_ESCAPE.0 as usize),
+            ..Default::default()
+        }));
+        assert!(state.drag.get().is_none() && panel.next_request().is_none());
+        preview("extensions-cancel-dark.png");
+        assert!(before == pixels());
+        start(0);
+        mouse(WM_LBUTTONUP, 399);
+        assert!(panel.next_request().is_none());
+        start(1);
+        rows[1].tool.enabled = false;
+        panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+        assert!(state.drag.get().is_none());
+        assert!(!visible(GRIP + 3));
+        start(0);
+        mouse(WM_LBUTTONUP, 283);
+        panel.next_request().unwrap().update(&mut settings)?;
+        assert_eq!(
+            settings.toolbar_order,
+            ["st.textpick", "ocr", "st.translate", "st.qrcode"]
+        );
+        unsafe {
+            SetWindowTextW(state.control(SEARCH), w!("st."))?;
+        }
+        assert!(!visible(GRIP));
+        state.command(RESET, 0)?;
+        assert!(panel.next_request().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn extension_actions_pack_against_the_switch() -> Result<()> {
         let panel = plugin_panel()?;
         let state = &panel.0;
@@ -2055,6 +2333,98 @@ mod tests {
         assert_eq!(center(PLUGIN + 3 * pick + 1)?, middle);
         assert!(((middle - center(CONFIGURE + pick)?) - (right - middle)).abs() <= 1);
         assert_eq!(center(CONFIGURE + index("st.translate"))?, middle);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_update_controls_are_scoped_to_the_page_and_confirm_once() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut rows = catalog_rows();
+        for row in &mut rows {
+            row.installed = true;
+            row.update = true;
+        }
+        rows[3].tool.enabled = false;
+        let mut s = Settings::default();
+        let preview = |name: &str| {
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir).join(name).into_os_string(),
+                );
+            }
+        };
+        panel.set_update_state(true, false, None);
+        panel.sync_with_plugins(&s, None, rows.clone(), "")?;
+        state.command(UPDATE_ALL, 0)?;
+        assert!(panel.next_request().is_none());
+        panel.set_update_state(false, true, None);
+        state.refresh()?;
+        preview("updates.png");
+        assert_eq!(state.update_count(Category::Extension), 3);
+        assert_eq!(state.update_count(Category::Ocr), 1);
+        state.command(AUTO_UPDATE, 0)?;
+        panel.next_request().unwrap().update(&mut s)?;
+        assert!(s.plugin_updates.enabled(Category::Extension));
+        assert!(!s.plugin_updates.enabled(Category::Ocr));
+        panel.sync_with_plugins(&s, None, rows.clone(), "")?;
+        state.command(UPDATE_ALL, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::UpdateAll(Category::Extension))
+        );
+        let list: Vec<_> = rows[1..]
+            .iter()
+            .map(|p| DownloadPrompt {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                profile: p.profile,
+                description: p.description.clone(),
+                version: semver::Version::new(0, 2, 0),
+                current: Some(p.version.clone()),
+                size: 344535,
+                sha256: "a".repeat(64),
+            })
+            .collect();
+        panel.confirm_updates(list.clone())?;
+        preview("confirm.png");
+        state.command(PROMPT_CANCEL, 0)?;
+        assert!(panel.next_request().is_none());
+        panel.confirm_updates(list.clone())?;
+        state.command(PROMPT_ACCEPT, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::UpdatesConfirmed(list.clone()))
+        );
+        panel.confirm_updates(list.iter().cycle().take(9).cloned().collect())?;
+        state.command(NEXT, 0)?;
+        assert!(matches!(
+            *state.prompt.borrow(),
+            Some(PluginPrompt::Updates(_, 1))
+        ));
+        state.command(PROMPT_CANCEL, 0)?;
+        panel.set_update_state(false, true, Some((Category::Extension, 2, 3)));
+        panel.set_plugin_activity(Some(&PluginActivity::Row(rows[2].id.clone(), "更新中…")));
+        panel.sync_with_plugins(&s, None, rows.clone(), "2/3　正在下载 截图取词 v0.2.0")?;
+        preview("progress.png");
+        state.command(UPDATE_ALL, 0)?;
+        assert!(panel.next_request().is_none());
+        panel.set_plugin_activity(None);
+        panel.set_update_state(false, true, None);
+        state.page.set(Page::Ocr);
+        s.appearance = Appearance::Dark;
+        panel.sync_with_plugins(&s, None, rows, "")?;
+        preview("engines.png");
+        state.command(UPDATE_ALL, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::UpdateAll(Category::Ocr))
+        );
+        state.command(AUTO_UPDATE, 0)?;
+        panel.next_request().unwrap().update(&mut s)?;
+        assert!(s.plugin_updates.enabled(Category::Ocr));
+        assert!(s.plugin_updates.enabled(Category::Extension));
         Ok(())
     }
 
@@ -2425,12 +2795,9 @@ mod tests {
             panel.0.command(OCR_FALLBACK, 0)?;
             assert_eq!(panel.next_request(), Some(Request::Fallback));
             panel.0.navigate(Page::Extensions)?;
-            let extensions = manager
-                .rows(&s)
-                .into_iter()
-                .filter(|p| p.profile.category == Category::Extension)
-                .collect::<Vec<_>>();
-            for (i, row) in extensions.iter().take(PER_PAGE).enumerate() {
+            let extensions = panel.0.plugin_rows.borrow().clone();
+            for (i, row) in extensions.iter().enumerate() {
+                let Some(row) = row else { continue };
                 let button = PLUGIN + i * 3;
                 assert!(visible(button));
                 assert_eq!(visible(CONFIGURE + i), row.configurable);
@@ -2454,10 +2821,10 @@ mod tests {
                     Some(Request::PluginImage(row.id.clone()))
                 );
             }
-            if let Some(i) = extensions
-                .iter()
-                .position(|r| r.id == "st.textpick" && r.configurable)
-            {
+            if let Some(i) = extensions.iter().position(|r| {
+                r.as_ref()
+                    .is_some_and(|r| r.id == "st.textpick" && r.configurable)
+            }) {
                 panel.0.command(CONFIGURE + i, 0)?;
                 assert_eq!(
                     panel.next_request(),
@@ -2521,7 +2888,10 @@ mod tests {
                 assert_eq!(reopened.values["multi_pick"], "true");
                 assert_eq!(reopened.values["auto_copy"], "true");
             }
-            if let Some(i) = extensions.iter().position(|r| r.id == "st.translate") {
+            if let Some(i) = extensions
+                .iter()
+                .position(|r| r.as_ref().is_some_and(|r| r.id == "st.translate"))
+            {
                 panel.0.command(CONFIGURE + i, 0)?;
                 assert_eq!(
                     panel.next_request(),
@@ -2559,7 +2929,12 @@ mod tests {
                     );
                     panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
                 }
+                let topmost =
+                    || GetWindowLongW(panel.hwnd(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+                panel.raise_for_capture()?;
+                assert!(topmost());
                 panel.0.command(SAVE, 0)?;
+                assert!(topmost());
                 assert!(panel.0.editor.borrow().as_ref().unwrap().failed);
                 SetWindowTextW(panel.0.control(INPUT), w!("http://127.0.0.1:8080/v1"))?;
                 SetWindowTextW(panel.0.control(INPUT + 1), w!("synthetic-key"))?;
@@ -2573,6 +2948,7 @@ mod tests {
                 SetWindowTextW(panel.0.control(INPUT + 2), w!("example-model"))?;
                 panel.0.command(FIELD + 5, 0)?;
                 panel.0.command(SAVE, 0)?;
+                assert!(!topmost());
                 assert!(!visible(INPUT) && visible(PLUGIN));
                 assert!(control_text(panel.0.control(INPUT + 1)).is_empty());
                 let values = configuration::load("st.translate")?.unwrap();
@@ -2586,9 +2962,12 @@ mod tests {
                     panic!()
                 };
                 panel.edit_plugin(editor)?;
+                panel.raise_for_capture()?;
+                assert!(topmost());
                 SetWindowTextW(panel.0.control(INPUT), w!("https://example.com/v1"))?;
                 assert!(panel.plugin_values(ConfigAction::Test).is_none());
                 panel.0.command(CANCEL, 0)?;
+                assert!(!topmost());
                 assert_eq!(
                     configuration::load("st.translate")?.unwrap()["base_url"],
                     "http://127.0.0.1:8080/v1"
@@ -2685,6 +3064,45 @@ mod tests {
     }
 
     #[test]
+    fn history_shortcut_records_clears_and_resets_independently() -> Result<()> {
+        let panel = plugin_panel()?;
+        panel.0.page.set(Page::Keys);
+        let mut options = Settings::default();
+        panel.sync(&options, None)?;
+        if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+            export_preview(
+                panel.0.surface.borrow().as_ref().unwrap(),
+                std::path::PathBuf::from(dir)
+                    .join("hotkeys.png")
+                    .into_os_string(),
+            );
+        }
+        for (id, expected) in [
+            (RECORD, "F10"),
+            (CLEAR_KEY, ""),
+            (DEFAULT_KEY, crate::channel::ID.history),
+        ] {
+            let control = panel.0.control(id + crate::HISTORY_INDEX);
+            unsafe {
+                assert_ne!(GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+                SendMessageW(control, BM_CLICK, None, None);
+            }
+            if id == RECORD {
+                assert!(panel.handle_key(&MSG {
+                    message: WM_HOTKEY,
+                    lParam: LPARAM((VK_F10.0 as isize) << 16),
+                    ..Default::default()
+                }));
+            }
+            panel.next_request().unwrap().update(&mut options)?;
+            assert_eq!(options.history_hotkey, expected);
+            assert_eq!(options.selection_hotkey, "Ctrl+Alt+T");
+            panel.sync(&options, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_or_conflicting_edits_are_rejected() {
         let s = Settings::default();
         for change in [
@@ -2695,6 +3113,8 @@ mod tests {
             Request::Hotkey(1, s.capture_hotkey.clone()),
             Request::Hotkey(0, "A".into()),
             Request::Hotkey(2, s.pin_hotkey.clone()),
+            Request::Hotkey(2, s.selection_hotkey.clone()),
+            Request::Hotkey(3, s.pin_hotkey.clone()),
         ] {
             assert!(change.update(&mut s.clone()).is_err())
         }
@@ -2715,6 +3135,9 @@ mod tests {
     #[test]
     fn successive_changes_preserve_other_settings() -> Result<()> {
         let mut s = Settings::default();
+        Request::Hotkey(2, "Alt+F9".into()).update(&mut s)?;
+        assert_eq!(s.history_hotkey, "Alt+F9");
+        assert_eq!(s.selection_hotkey, "Ctrl+Alt+T");
         Request::Limit(LIMIT, "100".into()).update(&mut s)?;
         Request::Directory("D:\\截图".into()).update(&mut s)?;
         Request::Format(Format::Jpeg).update(&mut s)?;
@@ -2968,7 +3391,12 @@ mod tests {
             click(DEFAULT_KEY + 2);
             assert_eq!(
                 panel.next_request(),
-                Some(Request::Hotkey(2, "Ctrl+Alt+T".into()))
+                Some(Request::Hotkey(2, crate::channel::ID.history.into()))
+            );
+            click(DEFAULT_KEY + 3);
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Hotkey(3, "Ctrl+Alt+T".into()))
             );
             click(RECORD + 2);
             assert!(panel.handle_key(&MSG {
@@ -3170,7 +3598,7 @@ mod tests {
                 click(RESET);
                 assert!(visible(TOGGLE) && visible(TOGGLE + 4));
                 assert_eq!(
-                    panel.0.plugin_rows.borrow()[2].as_ref().unwrap().id,
+                    panel.0.plugin_rows.borrow()[0].as_ref().unwrap().id,
                     "st.textpick"
                 );
                 if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
@@ -3208,7 +3636,8 @@ mod tests {
             update.tool.pinned = false;
             update.description = "从截图或本地图片中识别二维码，支持将识别到的内容复制到剪贴板，也可以直接打开识别到的链接。".into();
             panel.sync_with_plugins(&settings, None, vec![update.clone()], "")?;
-            assert_eq!(panel.0.tips.borrow().registered(), 3);
+            // Auto-update, pin, more actions, and the truncated description.
+            assert_eq!(panel.0.tips.borrow().registered(), 4);
             assert!(control_text(control(PLUGIN + 1)).ends_with("，固定到截图工具栏"));
             panel.0.key(&MSG {
                 hwnd: control(PLUGIN),
@@ -3231,7 +3660,7 @@ mod tests {
             panel.sync_with_plugins(&settings, None, vec![update], "")?;
             assert!(visible(PLUGIN) && !visible(PLUGIN + 1));
             panel.sync_with_plugins(&settings, None, vec![row.clone()], "")?;
-            assert_eq!(panel.0.tips.borrow().registered(), 2);
+            assert_eq!(panel.0.tips.borrow().registered(), 3);
             click(PLUGIN + 1);
             assert_eq!(
                 panel.next_request(),

@@ -14,7 +14,7 @@ fn enabled_overlay(translate: bool) -> Result<Overlay> {
         plugins.push("st.translate");
     }
     overlay.set_extensions(
-        Default::default(),
+        &Default::default(),
         plugins
             .into_iter()
             .map(|id| crate::plugins::Shortcut {

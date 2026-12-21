@@ -15,6 +15,7 @@ use windows::{
     },
     core::{PCWSTR, Result, w},
 };
+use windows_numerics::Matrix3x2;
 
 const WHITE: u32 = 0xffffff;
 const PRIMARY: u32 = 0x4157e5;
@@ -87,6 +88,7 @@ pub(super) struct Canvas {
     hovered: Option<usize>,
     pub(super) tips: Vec<Tip>,
     target: ID2D1DCRenderTarget,
+    drag_list: Option<ID2D1BitmapBrush>,
     brush: ID2D1SolidColorBrush,
     formats: [IDWriteTextFormat; 12],
     scale: f32,
@@ -98,6 +100,9 @@ impl Canvas {
         let px = |dip: f32| (dip * self.scale).round().max(1.) as i32;
         let inset = px(1.);
         let diameter = px(14.);
+        if crate::popup::rounded::paint(dc, r, px(8.), FOCUS, px(2.)).is_ok() {
+            return;
+        }
         unsafe {
             let pen = CreatePen(PS_SOLID, px(2.), crate::popup::color(FOCUS));
             if pen.is_invalid() {
@@ -186,7 +191,6 @@ impl Canvas {
         fill: bool,
         stroke: bool,
     ) {
-        use windows_numerics::Matrix3x2;
         unsafe {
             self.target.SetTransform(&Matrix3x2::translation(x, y));
             self.brush.SetColor(&rgb(color));
@@ -373,18 +377,18 @@ impl Canvas {
     }
 
     fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
-        let width = first_action - 276. - 12.;
-        self.name_with_meta(&p.name, &format!("v{}", p.version), 276., y - 10., width);
+        let width = first_action - 288. - 12.;
+        self.name_with_meta(&p.name, &format!("v{}", p.version), 288., y - 10., width);
         self.text(
             &p.description,
             DESCRIPTION,
-            276.,
+            288.,
             y + 11.,
             width,
             self.theme.muted,
         );
         if self.width(&p.description, DESCRIPTION) > width {
-            self.description_tip(index, &p.description, [276., y, 276. + width, y + 24.]);
+            self.description_tip(index, &p.description, [288., y, 288. + width, y + 24.]);
         }
     }
 
@@ -394,7 +398,7 @@ impl Canvas {
             item.plugin.as_ref().map(|p| p.profile.icon),
             item.id,
             item.installed && !item.active,
-            226.,
+            239.,
             y,
             36.,
         );
@@ -452,14 +456,14 @@ impl Canvas {
             }
             return;
         }
-        self.text(item.label, 1, 276., y - 10., 140., t.text);
+        self.text(item.label, 1, 288., y - 10., 140., t.text);
         if !item.shortcut.is_empty() {
-            let x = if item.id == 4 { 364. } else { 354. };
+            let x = if item.id == 4 { 376. } else { 366. };
             let width = if item.shortcut.len() > 6 { 92. } else { 52. };
             self.fill(x, y - 20., width, 20., 5., t.hover);
             self.text(item.shortcut, 4, x, y - 10., width, t.muted);
         }
-        self.text(item.description, 0, 276., y + 11., 346., t.muted);
+        self.text(item.description, 0, 288., y + 11., 334., t.muted);
         if item.active && item.pinnable {
             self.action(
                 PIN + item.id,
@@ -493,9 +497,13 @@ impl Canvas {
     }
 
     fn switch(&mut self, id: usize, label: &str, y: f32, on: bool) {
+        self.switch_at(id, label, 756., y, on);
+    }
+
+    fn switch_at(&mut self, id: usize, label: &str, x: f32, y: f32, on: bool) {
         let t = self.theme;
         self.fill(
-            756.,
+            x,
             y - 11.,
             40.,
             22.,
@@ -506,11 +514,11 @@ impl Canvas {
                 t.tone(0xb3bfd2, 0x606d86)
             },
         );
-        self.fill(if on { 777. } else { 759. }, y - 8., 16., 16., 8., WHITE);
+        self.fill(x + if on { 21. } else { 3. }, y - 8., 16., 16., 8., WHITE);
         self.button(
             id,
             &format!("{}{}", if on { "关闭" } else { "开启" }, label),
-            750.,
+            x - 6.,
             y - 18.,
             52.,
             36.,
@@ -715,18 +723,20 @@ impl Canvas {
     fn keys(&mut self, s: &Settings, recording: Option<usize>) {
         let t = self.theme;
         self.text("全局快捷键", 6, 209., 95., 300., t.muted);
-        self.card(117., 198.);
-        self.line(183.);
-        self.line(249.);
+        self.card(117., 240.);
+        for y in [177., 237., 297.] {
+            self.line(y);
+        }
         for (i, (title, detail, value)) in [
             ("截图", "框选屏幕区域并标注", &s.capture_hotkey),
             ("贴图", "将剪贴板图片置顶显示", &s.pin_hotkey),
+            ("截图历史", "查看和管理最近的截图", &s.history_hotkey),
             ("划词翻译", "启用 AI 翻译插件后生效", &s.selection_hotkey),
         ]
         .iter()
         .enumerate()
         {
-            let y = 150. + 66. * i as f32;
+            let y = 147. + 60. * i as f32;
             self.label(title, detail, y);
             let active = recording == Some(i);
             let key = if active {
@@ -792,13 +802,13 @@ impl Canvas {
             },
             0,
             210.,
-            335.,
+            377.,
             608.,
             t.muted,
         );
-        self.text("扩展快捷键", 6, 209., 371., 300., t.muted);
-        self.card(384., 144.);
-        self.line(456.);
+        self.text("扩展快捷键", 6, 209., 409., 300., t.muted);
+        self.card(423., 120.);
+        self.line(483.);
         for (i, (title, detail, key, on)) in [
             (
                 "文字识别",
@@ -816,7 +826,7 @@ impl Canvas {
         .iter()
         .enumerate()
         {
-            let y = 420. + 72. * i as f32;
+            let y = 453. + 60. * i as f32;
             self.label(title, detail, y);
             self.text(
                 if *on { key } else { "已停用" },
@@ -831,7 +841,7 @@ impl Canvas {
             "可在「扩展管理」中启用或停用文字识别（F7）等功能。",
             0,
             210.,
-            555.,
+            565.,
             608.,
             t.muted,
         );
@@ -1277,6 +1287,76 @@ impl Canvas {
         }
     }
 
+    fn update_actions(&mut self, state: &State) {
+        if state.feedback.borrow().is_some() && state.page.get() == Page::Ocr {
+            return;
+        }
+        let Some(category) = state.update_category() else {
+            return;
+        };
+        let t = self.theme;
+        let on = state.settings.borrow().plugin_updates.enabled(category);
+        self.text("自动更新", 0, 554., 44., 64., t.text);
+        self.switch_at(AUTO_UPDATE, "自动更新", 622., 44., on);
+        self.tips.push(Tip::button(
+            AUTO_UPDATE,
+            if category == Category::Ocr {
+                "每天自动更新已安装的识别引擎"
+            } else {
+                "每天自动更新已安装的扩展，包括已停用的扩展"
+            },
+        ));
+        let count = state.update_count(category);
+        let label = if let Some((kind, current, total)) = state.update_progress.get()
+            && kind == category
+        {
+            format!("更新中 {current}/{total}")
+        } else if state.catalog_checking.get() {
+            "检查中…".into()
+        } else if !state.catalog_fresh.get() {
+            "暂无法检查".into()
+        } else if count == 0 {
+            "已是最新".into()
+        } else {
+            format!("全部更新 ({count})")
+        };
+        if count > 0 && state.catalog_fresh.get() && !state.plugin_busy() {
+            self.link(UPDATE_ALL, &label, 687., 44., 131.);
+        } else {
+            self.text(&label, 4, 687., 44., 131., t.muted);
+        }
+    }
+
+    fn grip(&mut self, item: &Entry, index: usize, y: f32, dragging: bool) {
+        let id = GRIP + index;
+        let t = self.theme;
+        let hover = self.hovered == Some(id);
+        if hover {
+            self.fill(213., y - 15., 21., 30., 6., t.tint);
+        }
+        let tone = if dragging || hover {
+            t.accent
+        } else {
+            t.tone(0x98a3b6, 0x8994a9)
+        };
+        for x in [220., 226.] {
+            for dy in [-6., 0., 6.] {
+                self.fill(x - 1., y + dy - 1., 3., 3., 1.5, tone);
+            }
+        }
+        let name = item.plugin.as_ref().map_or(item.label, |p| p.name.as_str());
+        self.button(
+            id,
+            &format!("{name}，调整截图工具栏顺序"),
+            210.,
+            y - 21.,
+            27.,
+            42.,
+        );
+        self.tips
+            .push(Tip::button(id, "拖动调整截图工具栏顺序，单击可选择位置"));
+    }
+
     fn extensions(&mut self, state: &State, rows: &[&Entry], empty: bool) {
         let t = self.theme;
         let items = state.items.borrow();
@@ -1287,7 +1367,7 @@ impl Canvas {
             0,
             326.,
             45.,
-            240.,
+            118.,
             t.muted,
         );
         let dev = crate::plugins::development();
@@ -1325,10 +1405,20 @@ impl Canvas {
         state
             .plugin_rows
             .replace(rows.iter().map(|e| e.plugin.clone()).collect());
+        let count = state.sortable_count(empty);
+        let drag = state.drag.get().filter(|d| !d.released);
         for (i, item) in rows.iter().enumerate() {
-            let y = 167. + 58. * i as f32;
+            let y = reorder::TOP + reorder::ROW * (i as f32 + 0.5);
             if i > 0 {
                 self.line(y - 29.);
+            }
+            let index = page * PER_PAGE + i;
+            if count > 1 && index < count {
+                let dragging = drag.is_some_and(|d| d.from == index);
+                if dragging && drag.is_some_and(|d| d.offset.is_none()) {
+                    self.fill(211., y - 27., 604., 54., 8., t.tint);
+                }
+                self.grip(item, i, y, dragging);
             }
             self.row(item, y, i, activity)
         }
@@ -1340,7 +1430,9 @@ impl Canvas {
         }
         let status = state.plugin_status.borrow();
         let feedback = state.feedback.borrow();
-        let hint = if loading == EditorLoad::Slow {
+        let hint = if drag.is_some() {
+            "松开鼠标调整顺序，按 Esc 取消"
+        } else if loading == EditorLoad::Slow {
             "正在读取插件设置…"
         } else if let Some(message) = feedback.as_ref() {
             message.as_str()
@@ -1496,6 +1588,79 @@ impl Canvas {
             true,
         );
         Ok(())
+    }
+
+    fn updates_prompt(&mut self, list: &[DownloadPrompt], page: usize) {
+        let t = self.theme;
+        let pages = list.len().div_ceil(UPDATES_PER_PAGE);
+        let height = 226. + list.len().min(UPDATES_PER_PAGE) as f32 * 35.;
+        let y = self.prompt_frame(
+            if list[0].profile.category == Category::Ocr {
+                "更新识别引擎"
+            } else {
+                "更新扩展"
+            },
+            height,
+        );
+        let size = list.iter().map(|p| p.size as u64).sum::<u64>();
+        let size = if size >= 1048576 {
+            format!("{:.1} MiB", size as f64 / 1048576.)
+        } else {
+            format!("{:.1} KiB", size as f64 / 1024.)
+        };
+        self.text(
+            &format!("共 {} 项，需下载 {size}", list.len()),
+            0,
+            214.,
+            y + 70.,
+            245.,
+            t.muted,
+        );
+        if pages > 1 {
+            if page > 0 {
+                self.link(PREVIOUS, "上一页", 464., y + 70., 56.);
+            }
+            self.text(
+                &format!("{}/{}", page + 1, pages),
+                4,
+                520.,
+                y + 70.,
+                58.,
+                t.text,
+            );
+            if page + 1 < pages {
+                self.link(NEXT, "下一页", 578., y + 70., 56.);
+            }
+        }
+        for (i, p) in list
+            .iter()
+            .skip(page * UPDATES_PER_PAGE)
+            .take(UPDATES_PER_PAGE)
+            .enumerate()
+        {
+            let cy = y + 107. + i as f32 * 35.;
+            self.text(&p.name, 1, 214., cy, 200., t.text);
+            let versions = format!("v{}  →  v{}", p.current.as_ref().unwrap(), p.version);
+            self.text(&versions, 0, 424., cy, 210., t.accent);
+        }
+        let bottom = y + height;
+        self.text(
+            "更新后保留启用状态和设置，失败的项目继续使用旧版。",
+            0,
+            214.,
+            bottom - 104.,
+            420.,
+            t.muted,
+        );
+        self.text(
+            "以普通用户权限运行，可访问文件和网络。",
+            0,
+            214.,
+            bottom - 82.,
+            420.,
+            t.muted,
+        );
+        self.prompt_buttons(bottom - 40., "全部更新", "确认全部更新", false);
     }
 
     fn download_prompt(&mut self, prompt: &DownloadPrompt) -> Result<()> {
@@ -1827,6 +1992,7 @@ impl Canvas {
             return Ok(());
         }
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
+        self.update_actions(state);
         if let Some(message) = state
             .feedback
             .borrow()
@@ -1834,7 +2000,7 @@ impl Canvas {
             .filter(|_| page != Page::Extensions && page != Page::About)
         {
             self.text(&format!("未保存 · {message}"), 0, 355., 44., 463., t.danger);
-        } else if !matches!(page, Page::About | Page::Extensions) {
+        } else if !matches!(page, Page::About | Page::Extensions | Page::Ocr) {
             self.text("\u{e73e}", 5, 704., 44., 24., t.tone(0x168865, 0x64d8b9));
             self.text("更改自动保存", 0, 734., 44., 89., t.muted);
         }
@@ -1964,6 +2130,7 @@ impl Canvas {
                 )?,
                 write,
                 hovered: None,
+                drag_list: None,
                 tips: Vec::new(),
                 target,
                 brush,
@@ -1972,6 +2139,149 @@ impl Canvas {
                 controls: Vec::new(),
             })
         }
+    }
+
+    fn drag_area(&self) -> RECT {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        RECT {
+            left: px(201.),
+            top: px(128.),
+            right: px(825.),
+            bottom: px(557.),
+        }
+    }
+
+    fn snapshot_list(&self) -> Result<ID2D1BitmapBrush> {
+        let r = self.drag_area();
+        let bounds = D2D_RECT_U {
+            left: r.left as u32,
+            top: r.top as u32,
+            right: r.right as u32,
+            bottom: r.bottom as u32,
+        };
+        let size = D2D_SIZE_U {
+            width: bounds.right - bounds.left,
+            height: bounds.bottom - bounds.top,
+        };
+        unsafe {
+            let bitmap = self.target.CreateBitmap(
+                size,
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: self.target.GetPixelFormat(),
+                    dpiX: 96. * self.scale,
+                    dpiY: 96. * self.scale,
+                },
+            )?;
+            bitmap.CopyFromRenderTarget(None, &self.target, Some(&bounds))?;
+            self.target.CreateBitmapBrush(
+                &bitmap,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    ..Default::default()
+                }),
+                None,
+            )
+        }
+    }
+
+    pub(super) fn has_drag_list(&self) -> bool {
+        self.drag_list.is_some()
+    }
+
+    pub(super) fn draw_drag(
+        &self,
+        dc: HDC,
+        drag: Drag,
+        now: std::time::Instant,
+    ) -> Result<Option<RECT>> {
+        let (Some(list), Some(_)) = (&self.drag_list, drag.offset) else {
+            return Ok(None);
+        };
+        let r = self.drag_area();
+        let t = self.theme;
+        let (shifts, lift) = drag.frame(self.scale, now);
+        let from = drag.from % PER_PAGE;
+        let origin = reorder::TOP + reorder::ROW * from as f32 + 2.;
+        let snap = |dip: f32| (dip * self.scale).round() / self.scale;
+        let top = (origin + snap(shifts[from])).clamp(140., 491.);
+        let card = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 211.,
+                top,
+                right: 815.,
+                bottom: top + 54.,
+            },
+            radiusX: 8.,
+            radiusY: 8.,
+        };
+        unsafe {
+            self.target.BindDC(dc, &r)?;
+            self.target.BeginDraw();
+            list.SetOpacity(1.);
+            list.SetTransform(&Matrix3x2::identity());
+            self.target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.,
+                    top: 0.,
+                    right: WIDTH as f32,
+                    bottom: HEIGHT as f32,
+                },
+                list,
+            );
+            let x = r.left as f32 / self.scale;
+            let y = r.top as f32 / self.scale;
+            self.target.SetTransform(&Matrix3x2::translation(-x, -y));
+            // Clear every moving row before compositing any of them so the
+            // original labels never show through their neighbours.
+            for (i, &shift) in shifts.iter().enumerate() {
+                if i == from || shift != 0. {
+                    let row = reorder::TOP + reorder::ROW * i as f32;
+                    self.fill(216., row + 3., 594., reorder::ROW - 6., 0., t.bg);
+                }
+            }
+            for (i, &shift) in shifts.iter().enumerate() {
+                if i == from || shift == 0. {
+                    continue;
+                }
+                let delta = snap(shift);
+                let row = reorder::TOP + reorder::ROW * i as f32 + delta;
+                list.SetTransform(&Matrix3x2::translation(x, y + delta));
+                self.target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 216.,
+                        top: row + 3.,
+                        right: 810.,
+                        bottom: row + reorder::ROW - 3.,
+                    },
+                    list,
+                );
+            }
+            for step in 0..7 {
+                let inset = step as f32;
+                self.brush
+                    .SetOpacity(lift * (7. - inset) * if t.light { 0.005 } else { 0.014 });
+                self.fill(
+                    211. - inset,
+                    top + 2. - inset,
+                    604. + inset * 2.,
+                    54. + inset * 2.,
+                    8. + inset,
+                    0x000000,
+                );
+            }
+            // Soften the text underneath the moving row to keep its label legible.
+            self.brush.SetOpacity(0.64);
+            self.fill(211., top, 604., 54., 8., t.bg);
+            self.brush.SetOpacity(1.);
+            list.SetOpacity(1. - 0.15 * lift);
+            list.SetTransform(&Matrix3x2::translation(x, y + top - origin));
+            self.target.FillRoundedRectangle(&card, list);
+            self.target.SetTransform(&Matrix3x2::identity());
+            self.target.EndDraw(None, None)?;
+        }
+        Ok(Some(r))
     }
 
     pub(super) fn render(
@@ -1991,6 +2301,16 @@ impl Canvas {
             let drawn = self.panel(state, rows, empty);
             self.target.EndDraw(None, None)?;
             drawn?;
+            if let Some(drag) = state.drag.get().filter(|d| d.offset.is_some()) {
+                // Saving may refresh the settings with the new order before
+                // the drop animation finishes. Keep its original row indices.
+                if !drag.released {
+                    self.drag_list = Some(self.snapshot_list()?);
+                }
+                self.draw_drag(dc, drag, std::time::Instant::now())?;
+            } else {
+                self.drag_list = None;
+            }
             let px = |v: f32| (v * self.scale).round() as i32;
             DrawIconEx(
                 dc,
@@ -2008,6 +2328,10 @@ impl Canvas {
                 self.tips.clear();
                 self.target.BeginDraw();
                 let drawn = match prompt {
+                    PluginPrompt::Updates(list, page) => {
+                        self.updates_prompt(list, *page);
+                        Ok(())
+                    }
                     PluginPrompt::Download(p) => self.download_prompt(p),
                     PluginPrompt::Remove(p) => self.remove_prompt(p, &state.settings.borrow()),
                 };

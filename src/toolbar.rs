@@ -102,19 +102,22 @@ pub struct Actions {
 
 impl Actions {
     pub fn new(prefs: crate::extensions::Preferences, canvas: Option<bool>) -> Self {
-        Self::with_plugins(prefs, canvas, vec![])
+        Self::with_plugins(prefs, canvas, vec![], &[])
     }
 
     pub fn with_plugins(
         prefs: crate::extensions::Preferences,
         canvas: Option<bool>,
         plugins: Vec<crate::plugins::Shortcut>,
+        order: &[String],
     ) -> Self {
+        use crate::extensions::{BUILTINS, rank};
         let mut actions = Self {
             visible: Vec::with_capacity(ACTIONS.len() + 4),
             more: Vec::new(),
             plugins,
         };
+        let mut tools = Vec::new();
         for action in ACTIONS {
             if canvas.is_some()
                 && matches!(
@@ -134,33 +137,38 @@ impl Actions {
                 continue;
             }
             let tool = match action {
-                Action::Recognize => Some(prefs.ocr),
-                Action::Translate => Some(crate::extensions::Tool {
-                    enabled: prefs.translation,
-                    pinned: prefs.translation_pinned,
-                }),
-                Action::LongCapture => Some(prefs.scroll),
-                Action::Record => Some(prefs.recording),
+                Action::Recognize => Some((BUILTINS[0], prefs.ocr)),
+                Action::Translate => Some((
+                    BUILTINS[3],
+                    crate::extensions::Tool {
+                        enabled: prefs.translation,
+                        pinned: prefs.translation_pinned,
+                    },
+                )),
+                Action::LongCapture => Some((BUILTINS[1], prefs.scroll)),
+                Action::Record => Some((BUILTINS[2], prefs.recording)),
                 _ => None,
             };
-            if let Some(tool) = tool {
-                if !tool.enabled {
-                    continue;
+            if let Some((id, tool)) = tool {
+                if tool.enabled {
+                    tools.push((rank(order, id), action, tool.pinned));
                 }
-                if !tool.pinned {
-                    actions.more.push(action);
-                    continue;
-                }
+                continue;
             }
             if action == Action::Undo {
                 if canvas.is_none() {
                     for (index, p) in actions.plugins.iter().enumerate() {
-                        // Keep the selection controls usable even with a large catalog.
-                        if p.pinned && actions.visible.len() < 15 {
-                            actions.visible.push(Action::Plugin(index))
-                        } else {
-                            actions.more.push(Action::Plugin(index))
-                        }
+                        tools.push((rank(order, &p.id), Action::Plugin(index), p.pinned));
+                    }
+                }
+                // Sort before splitting into toolbar and overflow. Plugin actions
+                // retain their original indices for dispatch and keyboard shortcuts.
+                tools.sort_by_key(|&(rank, _, _)| rank);
+                for (_, action, pinned) in tools.drain(..) {
+                    if pinned && actions.visible.len() < 15 {
+                        actions.visible.push(action);
+                    } else {
+                        actions.more.push(action);
                     }
                 }
                 if !actions.more.is_empty() {
@@ -872,6 +880,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn toolbar_and_more_share_extension_order_without_remapping_commands() {
+        let mut prefs = crate::extensions::Preferences {
+            translation: false,
+            ..Default::default()
+        };
+        prefs.scroll.enabled = false;
+        prefs.recording.enabled = false;
+        let mut plugins = ["st.qrcode", "st.textpick", "st.translate", "st.new"]
+            .map(|id| crate::plugins::Shortcut {
+                id: id.into(),
+                name: id.into(),
+                icon: crate::plugins::Profile::legacy(id).icon,
+                pinned: true,
+            })
+            .to_vec();
+        use Action::{More, Plugin, Recognize, Undo};
+        let default = Actions::with_plugins(prefs, None, plugins.clone(), &[]);
+        assert_eq!(
+            default.visible()[6..12],
+            [Plugin(1), Recognize, Plugin(2), Plugin(0), Plugin(3), Undo]
+        );
+        let order = ["st.translate", "st.qrcode", "ocr", "st.textpick"].map(String::from);
+        prefs.ocr.pinned = false;
+        plugins[2].pinned = false;
+        plugins[1].pinned = false;
+        let custom = Actions::with_plugins(prefs, None, plugins.clone(), &order);
+        assert_eq!(custom.visible()[6..10], [Plugin(0), Plugin(3), More, Undo]);
+        assert_eq!(custom.more, [Plugin(2), Recognize, Plugin(1)]);
+        assert!(custom.text_pick() && custom.translate_available());
+        assert_eq!(custom.plugin_id(2), Some("st.translate"));
+        prefs.ocr.enabled = false;
+        plugins.retain(|p| p.id != "st.textpick");
+        let reduced = Actions::with_plugins(prefs, None, plugins, &order);
+        assert_eq!(reduced.more, [Plugin(1)]);
+        assert!(!reduced.text_pick());
+    }
+
+    #[test]
     fn plugin_actions_keep_identity_across_pin_states() {
         let tools = vec![
             crate::plugins::Shortcut {
@@ -887,14 +933,14 @@ mod tests {
                 pinned: true,
             },
         ];
-        let actions = Actions::with_plugins(Default::default(), None, tools.clone());
+        let actions = Actions::with_plugins(Default::default(), None, tools.clone(), &[]);
         assert!(actions.visible().contains(&Action::Plugin(1)));
         assert!(actions.more.contains(&Action::Plugin(0)));
         assert_eq!(actions.label(Action::Plugin(0)), "插件 A");
         assert_eq!(actions.plugin_id(1), Some("st.translate"));
         assert_eq!(actions.icon(Action::Plugin(1)), Action::Translate);
         assert!(
-            !Actions::with_plugins(Default::default(), Some(true), tools)
+            !Actions::with_plugins(Default::default(), Some(true), tools, &[])
                 .available(Action::Plugin(1))
         );
     }

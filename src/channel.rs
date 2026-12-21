@@ -18,6 +18,7 @@ pub struct Identity {
     pub tooltip: &'static str,
     pub capture: &'static str,
     pub pin: &'static str,
+    pub history: &'static str,
     pub clipboard: &'static str,
     pub translation: &'static str,
 }
@@ -32,6 +33,7 @@ pub const ID: Identity = if DEV {
         tooltip: "ST Dev · 开发版",
         capture: "Ctrl+Shift+F1",
         pin: "Ctrl+Shift+F3",
+        history: "Ctrl+Shift+H",
         clipboard: "Shift+Alt+V",
         translation: "Shift+Alt+C",
     }
@@ -45,6 +47,7 @@ pub const ID: Identity = if DEV {
         tooltip: "ST 截图工具",
         capture: "F1",
         pin: "F3",
+        history: "Ctrl+Alt+H",
         clipboard: "Alt+V",
         translation: "Alt+C",
     }
@@ -58,6 +61,7 @@ pub const ID: Identity = if DEV {
         tooltip: "ST Beta · 测试版",
         capture: "Ctrl+F1",
         pin: "Ctrl+F3",
+        history: "Alt+Shift+H",
         clipboard: "Ctrl+Alt+V",
         translation: "Ctrl+Alt+C",
     }
