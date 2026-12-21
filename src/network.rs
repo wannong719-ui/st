@@ -42,6 +42,22 @@ pub fn get_with_progress(
     limit: usize,
     mut progress: impl FnMut(usize),
 ) -> Result<Response> {
+    request(host, path, limit, false, &mut progress)
+}
+
+// Version checks have two fallback origins. Bound a stalled metadata request
+// separately from executable downloads, without changing plugin timeouts.
+pub fn metadata(host: &str, path: &str, limit: usize) -> Result<Response> {
+    request(host, path, limit, true, &mut |_| {})
+}
+
+fn request(
+    host: &str,
+    path: &str,
+    limit: usize,
+    metadata: bool,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Response> {
     let host: Vec<_> = host.encode_utf16().chain(Some(0)).collect();
     let path: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
     let start = Instant::now();
@@ -53,7 +69,14 @@ pub fn get_with_progress(
             PCWSTR::null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 15000)?;
+        let timeout = if metadata { 3000 } else { 5000 };
+        WinHttpSetTimeouts(
+            session.0,
+            timeout,
+            timeout,
+            timeout,
+            if metadata { 5000 } else { 15000 },
+        )?;
         let conn = Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
         let req = Handle::new(WinHttpOpenRequest(
             conn.0,
@@ -89,7 +112,7 @@ pub fn get_with_progress(
             if output.len() + n as usize > limit {
                 return Err(Error::new(E_FAIL, "下载文件过大"));
             }
-            if start.elapsed() > Duration::from_secs(120) {
+            if start.elapsed() > Duration::from_secs(if metadata { 10 } else { 120 }) {
                 return Err(Error::new(E_FAIL, "下载超时"));
             }
             output.extend_from_slice(&chunk[..n as usize]);

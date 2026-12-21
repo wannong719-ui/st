@@ -1655,14 +1655,16 @@ impl Canvas {
             let color = match &*status {
                 updates::Status::Current => t.tone(0x168865, 0x64d8b9),
                 updates::Status::Available { .. } => t.accent,
-                updates::Status::Failed(_) => t.tone(0x995500, 0xf6c576),
+                updates::Status::Unavailable(_) | updates::Status::Failed(_) => {
+                    t.tone(0x995500, 0xf6c576)
+                }
                 _ => t.muted,
             };
             let message = if state.elevated
                 && matches!(
                     *status,
                     updates::Status::Available {
-                        signed_size: Some(_),
+                        package: Some(_),
                         ..
                     }
                 ) {
@@ -1695,7 +1697,17 @@ impl Canvas {
                 t.muted,
             );
         } else if let Some(label) = action {
-            self.link(CHECK_APP, "重新检查", 582., 218., 96.);
+            self.link(
+                CHECK_APP,
+                if matches!(*status, updates::Status::Unavailable(_)) {
+                    "重试"
+                } else {
+                    "重新检查"
+                },
+                582.,
+                218.,
+                96.,
+            );
             self.fill(688., 203., 105., 30., 7., PRIMARY);
             self.text(label, 4, 688., 218., 105., WHITE);
             self.button(DOWNLOAD_APP, label, 688., 203., 105., 30.);

@@ -101,7 +101,11 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 
 Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Artifacts → st-windows-x64** 中下载。Beta 不使用正式签名密钥。
 
-工作流将构建、签名和发布分成三个任务。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。签名通过后，发布任务再次检查版本并在本次合并的提交上创建标签。工作流先创建草稿，上传 `ST-Setup.exe`、`ST-Setup.exe.sha256`、`st.exe`、`SHA256SUMS.txt` 和 `st.exe.sig`，回读附件并比对哈希后再发布。补打尚无安装脚本的旧标签时只生成原来的三个附件。不会覆盖已有 Release 或草稿。创建标签前失败可重跑原任务。创建标签后失败请先检查草稿，若仅有标签可按下节补打。
+工作流分别执行构建、签名、发布和更新清单部署。只有签名步骤读取 Actions Secret `ST_RELEASE_SIGNING_KEY`，只有发布任务拥有仓库写入权限。签名通过后，发布任务再次检查版本并在本次合并的提交上创建标签。工作流先创建草稿，上传 `ST-Setup.exe`、`ST-Setup.exe.sha256`、`st.exe`、`SHA256SUMS.txt`、`st.exe.sig` 和 `latest.json`，回读附件并比对哈希后再发布。手动补打沿用原有附件集合，不更新 Pages。补打尚无安装脚本的旧标签时只生成原来的三个附件。不会覆盖已有 Release 或草稿。创建标签前失败可重跑原任务。创建标签后失败请先检查草稿，若仅有标签可按下节补打。
+
+自动发布正式版时，`New-UpdateManifest.ps1` 用公钥核对发布签名、标签和程序摘要，生成 `latest.json`。清单中的签名复用 `st.exe.sig`，覆盖版本标签、文件名和 SHA-256。文件大小只用于限定下载与显示进度，说明和链接仅供参考。客户端固定从官方 Releases 地址下载，再验证文件长度和摘要。
+
+仓库 Pages 使用 GitHub Actions 作为发布源，`github-pages` 环境只允许 `main` 部署。正式版公开后，`pages` 任务核对最新标签与清单哈希，只发布 [latest.json](https://wannong719-ui.github.io/st/latest.json)。若部署失败，请确认对应版本仍是最新正式版，再单独重跑失败的部署任务，避免重复创建版本。GitHub Pages 可能短时缓存上一版清单。
 
 安装包使用固定版本的 NSIS，构建脚本在解压编译器前验证其 SHA-256。已有正式版程序时，在仓库根目录运行 `./installer/Build-Setup.ps1 -Executable ./dist/package/st.exe -OutputDirectory ./dist/package`。运行 `./installer/Test-Setup.ps1 -Executable ./dist/package/st.exe` 可用独立的安装目录、注册表项、快捷方式和互斥量测试安装与卸载。安装包校验值单独发布，原有的 `SHA256SUMS.txt` 保持单行，以兼容旧客户端的验签逻辑。
 

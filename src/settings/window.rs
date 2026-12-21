@@ -771,7 +771,7 @@ impl Drop for Window {
 enum UpdateTask {
     Check,
     Resume,
-    Download(String, usize),
+    Download(String, updates::Package),
 }
 
 impl State {
@@ -1194,15 +1194,15 @@ impl State {
                 };
                 let result = match task {
                     UpdateTask::Check => updates::check(),
-                    UpdateTask::Download(tag, size) => updates::download(&tag, size, &notify),
+                    UpdateTask::Download(tag, package) => updates::download(&tag, package, &notify),
                     // A restarted process never trusts a download URL or tag from the command line.
                     UpdateTask::Resume => match updates::check() {
                         updates::Status::Available {
                             tag,
-                            signed_size: Some(size),
+                            package: Some(package),
                         } => {
                             notify(updates::Status::Downloading(0));
-                            updates::download(&tag, size, &notify)
+                            updates::download(&tag, package, &notify)
                         }
                         other => other,
                     },
@@ -1424,9 +1424,9 @@ impl State {
                     match &*status {
                         updates::Status::Available {
                             tag,
-                            signed_size: Some(size),
+                            package: Some(package),
                         } => {
-                            let task = UpdateTask::Download(tag.clone(), *size);
+                            let task = UpdateTask::Download(tag.clone(), package.clone());
                             drop(status);
                             return self.check_update(task);
                         }
@@ -2838,7 +2838,7 @@ mod tests {
                         "signed",
                         updates::Status::Available {
                             tag: "v1.0.0".into(),
-                            signed_size: Some(4567),
+                            package: Some(updates::Package::detached(4567)),
                         },
                         Some("立即更新"),
                     ),
@@ -2847,7 +2847,7 @@ mod tests {
                         "available",
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
-                            signed_size: None,
+                            package: None,
                         },
                         Some("查看版本"),
                     ),
@@ -2855,9 +2855,14 @@ mod tests {
                         "no-asset",
                         updates::Status::Available {
                             tag: "v0.2.0".into(),
-                            signed_size: None,
+                            package: None,
                         },
                         Some("查看版本"),
+                    ),
+                    (
+                        "restricted",
+                        updates::Status::Unavailable("更新请求被拒绝，请稍后重试"),
+                        Some("浏览器下载"),
                     ),
                     (
                         "failed",
@@ -2885,6 +2890,13 @@ mod tests {
                         assert_eq!(control_text(control(DOWNLOAD_APP)), label)
                     }
                     preview(name);
+                    if name == "restricted" {
+                        click(DOWNLOAD_APP);
+                        assert_eq!(
+                            OPENED_URL.take().as_deref(),
+                            Some("https://github.com/wannong719-ui/st/releases/latest")
+                        );
+                    }
                     if name == "ready" {
                         click(DOWNLOAD_APP);
                         assert_eq!(panel.next_request(), Some(Request::InstallUpdate));
@@ -2914,7 +2926,9 @@ mod tests {
                     println!("GitHub check: {}", panel.0.update.borrow().message());
                     assert!(!matches!(
                         *panel.0.update.borrow(),
-                        updates::Status::Failed(_) | updates::Status::Idle
+                        updates::Status::Failed(_)
+                            | updates::Status::Unavailable(_)
+                            | updates::Status::Idle
                     ));
                     preview("live");
                 }
@@ -3262,7 +3276,7 @@ mod tests {
                 reopened.show(Page::About)?;
                 reopened.0.update.replace(updates::Status::Available {
                     tag: "v1.0.0".into(),
-                    signed_size: Some(4567),
+                    package: Some(updates::Package::detached(4567)),
                 });
                 reopened.0.refresh()?;
                 assert_eq!(control_text(reopened.0.control(DOWNLOAD_APP)), "立即更新");
