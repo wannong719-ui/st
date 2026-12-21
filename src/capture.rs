@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HMODULE, POINT, RECT},
+        Foundation::{E_FAIL, E_NOINTERFACE, HMODULE, POINT, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -14,6 +14,8 @@ use windows::{
     },
     core::{Error, Interface, Result},
 };
+
+mod gdi;
 
 #[derive(Clone)]
 pub struct Frame {
@@ -36,17 +38,48 @@ pub struct Desktop {
 }
 
 pub fn capture_desktop(only_monitor_at: Option<POINT>) -> Result<Desktop> {
-    let result = capture_once(only_monitor_at);
+    capture_with(
+        || capture_once(only_monitor_at),
+        || gdi::capture(only_monitor_at),
+    )
+}
+
+fn capture_with(
+    mut dxgi: impl FnMut() -> Result<Desktop>,
+    compatibility: impl FnOnce() -> Result<Desktop>,
+) -> Result<Desktop> {
+    let mut result = dxgi();
     if matches!(&result, Err(error) if matches!(
         error.code(), DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
     )) {
-        return capture_once(only_monitor_at);
+        result = dxgi();
     }
-    result
+    // Limit fallback to missing capabilities, never permission or session errors.
+    match result {
+        Err(error) if matches!(error.code(), DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE) => {
+            compatibility().map_err(|failure| {
+                Error::new(
+                    failure.code(),
+                    format!(
+                        "当前显示环境不支持 DXGI 截图，兼容截图也未成功。{}",
+                        failure.message()
+                    ),
+                )
+            })
+        }
+        other => other,
+    }
 }
 
 fn capture_once(only_monitor_at: Option<POINT>) -> Result<Desktop> {
     let (monitors, captures) = desktop_outputs(only_monitor_at)?;
+    if captures.is_empty() {
+        // Some display drivers expose a Windows desktop but no DXGI output.
+        return Err(Error::new(
+            DXGI_ERROR_UNSUPPORTED,
+            "没有可用的 DXGI 显示输出",
+        ));
+    }
     // Sessions are opened together so every display can begin producing frames.
     let deadline = Instant::now() + Duration::from_millis(1500);
     let frames = captures
@@ -167,6 +200,12 @@ pub fn monitor_geometry(handle: HMONITOR, bounds: RECT) -> Monitor {
         } else {
             bounds
         };
+        geometry(handle, bounds, work)
+    }
+}
+
+fn geometry(handle: HMONITOR, bounds: RECT, work: RECT) -> Monitor {
+    unsafe {
         let mut dpi = 96;
         let mut vertical = 96;
         let _ = GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
@@ -398,6 +437,99 @@ fn compose_desktop(mut frames: Vec<Frame>) -> Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample() -> Result<Desktop> {
+        Ok(Desktop {
+            monitors: vec![],
+            frame: Frame {
+                bounds: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                },
+                width: 1,
+                height: 1,
+                pixels: vec![4, 5, 6, 255],
+            },
+        })
+    }
+
+    #[test]
+    fn fallback_only_handles_missing_dxgi_support() -> Result<()> {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        capture_with(sample, || panic!("healthy DXGI must not use GDI"))?;
+        for code in [DXGI_ERROR_UNSUPPORTED, E_NOINTERFACE] {
+            let mut attempts = 0;
+            let desktop = capture_with(
+                || {
+                    attempts += 1;
+                    Err(Error::new(code, "unsupported"))
+                },
+                sample,
+            )?;
+            assert_eq!(attempts, 1);
+            assert_eq!(desktop.frame.pixels, [4, 5, 6, 255]);
+        }
+        for code in [
+            E_ACCESSDENIED,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_WAIT_TIMEOUT,
+            E_FAIL,
+        ] {
+            let result = capture_with(
+                || Err(Error::new(code, "failed")),
+                || panic!("unexpected fallback"),
+            );
+            assert_eq!(result.err().unwrap().code(), code);
+        }
+        let error = capture_with(
+            || Err(Error::from_hresult(DXGI_ERROR_UNSUPPORTED)),
+            || Err(Error::from_hresult(E_ACCESSDENIED)),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code(), E_ACCESSDENIED);
+        assert!(error.message().contains("兼容截图"));
+        Ok(())
+    }
+
+    #[test]
+    fn retries_device_loss_once_before_selecting_a_backend() -> Result<()> {
+        for code in [
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+        ] {
+            let mut attempts = 0;
+            capture_with(
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(Error::from_hresult(code))
+                    } else {
+                        sample()
+                    }
+                },
+                || panic!("device recovered"),
+            )?;
+            assert_eq!(attempts, 2);
+        }
+        let mut attempts = 0;
+        capture_with(
+            || {
+                attempts += 1;
+                Err(Error::from_hresult(if attempts == 1 {
+                    DXGI_ERROR_DEVICE_RESET
+                } else {
+                    DXGI_ERROR_UNSUPPORTED
+                }))
+            },
+            sample,
+        )?;
+        assert_eq!(attempts, 2);
+        Ok(())
+    }
 
     #[test]
     fn composes_negative_and_offset_monitors_without_shifting_pixels() -> Result<()> {
