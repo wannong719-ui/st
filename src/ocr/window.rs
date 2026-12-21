@@ -26,6 +26,12 @@ use windows::{
 };
 
 mod image;
+mod layout;
+mod selection;
+mod translation;
+use layout::{Layout, Mode};
+pub(crate) use translation::TranslationRequest;
+use translation::{Status, Translation};
 #[cfg(test)]
 mod tests;
 use image::Zoom;
@@ -36,13 +42,21 @@ const COPY: usize = 11;
 const SAVE: usize = 12;
 const PIN: usize = 13;
 const TRANSLATE: usize = 14;
-pub const WM_TRANSLATE_OCR: u32 = WM_APP + 19;
+const BACK: usize = 21;
+const SOURCE: usize = 22;
+const SWAP: usize = 23;
+const TARGET: usize = 24;
+const OUTPUT: usize = 25;
+const CONFIGURE: usize = 26;
+const RETRY: usize = 27;
+const SETUP_MESSAGE: &str = "请先配置 AI 翻译\r\n\r\n点击「去配置」，填写 API 地址和模型，密钥按需填写。\r\n\r\n保存后点击「重新翻译」，无需再次截图。";
 
 const SMALLER: usize = 15;
 const ACTUAL: usize = 16;
 const LARGER: usize = 17;
 const FIT: usize = 18;
 const CLOSE: usize = 19;
+const LAYOUT: usize = 20;
 const CLOSE_SPACE: i32 = 40;
 const HEADER: i32 = 56;
 const FOOTER: i32 = 72;
@@ -51,6 +65,7 @@ const FEEDBACK: usize = 1;
 pub struct View {
     pub image: Option<Arc<Frame>>,
     pub translate: bool,
+    pub image_translation: bool,
     pub label: &'static str,
     light: bool,
 }
@@ -60,6 +75,7 @@ impl View {
         Self {
             image: None,
             translate: false,
+            image_translation: false,
             label: "识别结果",
             light,
         }
@@ -69,6 +85,7 @@ impl View {
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Pending,
+    Setup,
     Ready,
     Failed,
 }
@@ -77,20 +94,18 @@ struct State {
     view: View,
     style: RefCell<Style>,
     phase: Cell<Phase>,
+    translation: Translation,
+    selection: selection::Selection,
+    output_selection: selection::Selection,
     pinned: Cell<bool>,
     copied: Cell<bool>,
     hover: Cell<usize>,
     count: Cell<usize>,
     zoom: Zoom,
+    mode: Cell<Mode>,
+    ratio: Cell<Option<f32>>,
+    divider_drag: Cell<Option<i32>>,
     buffer: RefCell<Option<Surface>>,
-}
-
-#[derive(Clone, Copy)]
-struct Layout {
-    width: i32,
-    height: i32,
-    split: i32,
-    viewport: RECT,
 }
 
 impl State {
@@ -113,40 +128,64 @@ impl State {
         let dip = |v: i32| (v as f32 / style.scale).round() as i32;
         let width = dip(r.right);
         let height = dip(r.bottom);
-        let split = if self.view.image.is_some() {
-            (width * 55 / 100).min(width - 362).max(0)
-        } else {
-            0
-        };
-        Layout {
+        Layout::new(
             width,
             height,
-            split,
-            viewport: RECT {
-                left: 0,
-                top: style.px(HEADER),
-                right: style.px(split),
-                bottom: r.bottom,
+            style.scale,
+            self.view.image.as_deref(),
+            if self.translation.active() {
+                Mode::Text
+            } else {
+                self.mode.get()
             },
-        }
+            self.ratio.get(),
+        )
+    }
+
+    fn set_mode(&self, hwnd: HWND, mode: Mode) -> Result<()> {
+        self.mode.set(mode);
+        self.ratio.set(None);
+        self.divider_drag.set(None);
+        self.position(hwnd)
     }
 
     fn position(&self, hwnd: HWND) -> Result<()> {
-        self.buffer.take();
+        let layout = self.layout(hwnd);
         let Layout {
             width: w,
             height: h,
-            split: x,
+            x,
+            y,
             viewport,
-        } = self.layout(hwnd);
+        } = layout;
         let scale = self.style.borrow().scale;
         let px = |v: i32| (v as f32 * scale).round() as i32;
-        if let Some(img) = &self.view.image {
+        let comparing = self.translation.active();
+        let show_image = self.view.image.is_some() && self.mode.get() != Mode::Text && !comparing;
+        if show_image && let Some(img) = &self.view.image {
             self.zoom.constrain(img, viewport, px(20));
         }
         let place = |id: usize, l: i32, t: i32, width: i32, height: i32| -> Result<()> {
             unsafe {
                 if let Ok(child) = GetDlgItem(Some(hwnd), id as i32) {
+                    let show = match id {
+                        SMALLER..=FIT => show_image,
+                        LAYOUT => !comparing,
+                        BACK..=OUTPUT => comparing,
+                        TRANSLATE if self.view.image_translation => {
+                            self.phase.get() == Phase::Ready
+                        }
+                        CONFIGURE | RETRY => self.phase.get() == Phase::Setup,
+                        COPY | SAVE => self.phase.get() != Phase::Setup,
+                        _ => true,
+                    };
+                    let visible = GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+                    if visible != show {
+                        let _ = ShowWindow(child, if show { SW_SHOWNA } else { SW_HIDE });
+                    }
+                    if !show {
+                        return Ok(());
+                    }
                     MoveWindow(
                         child,
                         px(l),
@@ -160,22 +199,48 @@ impl State {
             }
             Ok(())
         };
+        let mid = w / 2;
+        let top = if comparing {
+            HEADER + 60
+        } else {
+            y + HEADER + 16
+        };
+        let bottom = h - FOOTER - 16;
         place(
             EDIT,
             x + 22,
-            HEADER + 19,
-            w - x - 39,
-            h - HEADER - FOOTER - 38,
+            top,
+            if comparing { mid - 40 } else { w - x - 39 },
+            bottom - top,
         )?;
+        place(OUTPUT, mid + 22, top, w - mid - 39, bottom - top)?;
+        place(BACK, 12, 11, 108, 34)?;
+        place(SOURCE, mid - 214, 11, 182, 34)?;
+        place(SWAP, mid - 18, 11, 36, 34)?;
+        place(TARGET, mid + 32, 11, 182, 34)?;
         place(PIN, self.header_end(w) - 49, 11, 34, 34)?;
         place(CLOSE, w - 49, 11, 34, 34)?;
         place(COPY, w - 134, h - 55, 114, 38)?;
         place(SAVE, w - 247, h - 55, 103, 38)?;
-        place(TRANSLATE, x + 15, h - 55, 88, 38)?;
-        place(SMALLER, x - 220, 11, 34, 34)?;
-        place(ACTUAL, x - 185, 11, 59, 34)?;
-        place(LARGER, x - 125, 11, 34, 34)?;
-        place(FIT, x - 80, 11, 64, 34)?;
+        place(CONFIGURE, w - 126, h - 55, 106, 38)?;
+        place(RETRY, w - 252, h - 55, 116, 38)?;
+        place(
+            TRANSLATE,
+            x + 15,
+            h - 55,
+            if comparing || self.translation.has_preview() {
+                116
+            } else {
+                88
+            },
+            38,
+        )?;
+        place(LAYOUT, w - 135, 11, 74, 34)?;
+        let end = layout.toolbar_end();
+        place(SMALLER, end - 220, 11, 34, 34)?;
+        place(ACTUAL, end - 185, 11, 59, 34)?;
+        place(LARGER, end - 125, 11, 34, 34)?;
+        place(FIT, end - 80, 11, 64, 34)?;
         self.scrollbar(hwnd);
         refresh(hwnd);
         Ok(())
@@ -184,15 +249,17 @@ impl State {
     // A multiline EDIT reserves its native scrollbar even when the text fits.
     fn scrollbar(&self, hwnd: HWND) {
         unsafe {
-            let Ok(edit) = GetDlgItem(Some(hwnd), EDIT as i32) else {
-                return;
-            };
-            popup::sync_scrollbar(edit, self.style.borrow().reading_font());
+            for id in [EDIT, OUTPUT] {
+                if (id == EDIT || self.translation.active())
+                    && let Ok(edit) = GetDlgItem(Some(hwnd), id as i32)
+                {
+                    popup::sync_scrollbar(edit, self.style.borrow().reading_font());
+                }
+            }
         }
     }
 
     fn sync_text(&self, hwnd: HWND) {
-        self.scrollbar(hwnd);
         let ready = self.phase.get() == Phase::Ready;
         let count = if ready {
             result_text(hwnd)
@@ -203,7 +270,27 @@ impl State {
         } else {
             0
         };
-        self.count.set(count);
+        let previous = self.count.replace(count);
+        if self.translation.active() {
+            if self.translation.edited() && (previous == 0) == (count == 0) {
+                self.scrollbar(hwnd);
+                refresh(hwnd);
+                return;
+            }
+            self.translation.invalidate();
+            self.translation.display(
+                hwnd,
+                Status::Edited,
+                if count == 0 {
+                    "请在左侧输入原文。"
+                } else {
+                    "原文已修改，点击「重新翻译」查看新译文。"
+                },
+            );
+            self.sync_translation_controls(hwnd);
+            return;
+        }
+        self.scrollbar(hwnd);
         self.copied.set(false);
         unsafe {
             for id in [COPY, SAVE, TRANSLATE] {
@@ -215,10 +302,10 @@ impl State {
             let layout = self.layout(hwnd);
             let style = self.style.borrow();
             let r = RECT {
-                left: layout.viewport.right,
-                top: 0,
+                left: style.px(layout.x),
+                top: style.px(layout.y),
                 right: style.px(layout.width),
-                bottom: style.px(HEADER),
+                bottom: style.px(layout.y + HEADER),
             };
             let _ = InvalidateRect(Some(hwnd), Some(&r), false);
         }
@@ -305,18 +392,37 @@ impl PluginWindow {
         }
     }
 
-    pub fn complete(mut self, text: &str, ready: bool) -> Result<()> {
+    pub fn complete(self, text: &str, ready: bool) -> Result<()> {
+        self.finish(text, if ready { Phase::Ready } else { Phase::Failed })
+    }
+
+    pub fn compare(mut self, source: &str) -> Result<()> {
+        if source.trim().is_empty() {
+            return self.complete("未识别到文字，请框选更清晰的区域。", false);
+        }
         unsafe {
             if !IsWindowVisible(self.0).as_bool() {
                 return Ok(());
             }
             let state = state(self.0).ok_or_else(Error::from_thread)?;
-            set_text(
-                self.0,
-                &state,
-                text,
-                if ready { Phase::Ready } else { Phase::Failed },
-            )?;
+            set_text(self.0, &state, source, Phase::Ready)?;
+            state.start_translation(self.0)?;
+            self.0 = HWND::default();
+        }
+        Ok(())
+    }
+
+    pub fn needs_setup(self, message: Option<&str>) -> Result<()> {
+        self.finish(message.unwrap_or(SETUP_MESSAGE), Phase::Setup)
+    }
+
+    fn finish(mut self, text: &str, phase: Phase) -> Result<()> {
+        unsafe {
+            if !IsWindowVisible(self.0).as_bool() {
+                return Ok(());
+            }
+            let state = state(self.0).ok_or_else(Error::from_thread)?;
+            set_text(self.0, &state, text, phase)?;
             self.0 = HWND::default();
         }
         Ok(())
@@ -346,15 +452,13 @@ unsafe fn state(hwnd: HWND) -> Option<Rc<State>> {
 }
 
 fn set_text(hwnd: HWND, state: &State, value: &str, phase: Phase) -> Result<()> {
-    let value: Vec<_> = value
-        .replace("\r\n", "\n")
-        .replace('\n', "\r\n")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let value = edit_value(value);
     unsafe {
         let edit = GetDlgItem(Some(hwnd), EDIT as i32)?;
-        state.phase.set(phase);
+        let previous = state.phase.replace(phase);
+        if previous != phase && state.view.image_translation {
+            state.position(hwnd)?;
+        }
         SendMessageW(
             edit,
             EM_SETREADONLY,
@@ -369,6 +473,15 @@ fn set_text(hwnd: HWND, state: &State, value: &str, phase: Phase) -> Result<()> 
     Ok(())
 }
 
+fn edit_value(value: &str) -> Vec<u16> {
+    value
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
 fn create(
     instance: HINSTANCE,
     owner: HWND,
@@ -381,8 +494,14 @@ fn create(
     let anchor = Anchor::cursor()?;
     let work = anchor.work;
     let style = Style::new(anchor.scale, view.light)?;
-    let (w, h) = if view.image.is_some() {
-        (1090, 680)
+    let (w, h) = if let Some(img) = &view.image {
+        let wide = img.width >= img.height.saturating_mul(2);
+        let width = if wide {
+            (img.width as f32 / style.scale).ceil() as i32 + 60
+        } else {
+            1090
+        };
+        (width.clamp(840, 1090), 680)
     } else {
         (620, 430)
     };
@@ -394,11 +513,17 @@ fn create(
         view,
         style: RefCell::new(style),
         phase: Cell::new(phase),
+        translation: Translation::default(),
+        selection: selection::Selection::default(),
+        output_selection: selection::Selection::default(),
         pinned: Cell::new(true),
         copied: Cell::new(false),
         hover: Cell::new(0),
         count: Cell::new(0),
         zoom: Zoom::default(),
+        mode: Cell::default(),
+        ratio: Cell::default(),
+        divider_drag: Cell::default(),
         buffer: RefCell::default(),
     });
     let title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
@@ -432,28 +557,48 @@ fn create(
         popup::frame(hwnd, popup::Theme::new(state.view.light));
         let setup = || -> Result<()> {
             for (id, label) in [
+                (
+                    BACK,
+                    if state.view.image_translation {
+                        "查看原图"
+                    } else {
+                        "返回识别"
+                    },
+                ),
+                (SOURCE, "源语言"),
+                (SWAP, "交换语言"),
+                (TARGET, "目标语言"),
                 (EDIT, ""),
+                (OUTPUT, ""),
                 (TRANSLATE, "翻译"),
                 (SAVE, "保存文本"),
                 (COPY, "复制全文"),
+                (CONFIGURE, "去配置"),
+                (RETRY, "重新翻译"),
                 (SMALLER, "缩小"),
                 (ACTUAL, "原始大小"),
                 (LARGER, "放大"),
                 (FIT, "适应窗口"),
+                (LAYOUT, "切换布局"),
                 (PIN, "取消置顶"),
                 (CLOSE, "关闭"),
             ] {
-                if (id == TRANSLATE && !state.view.translate)
-                    || ((SMALLER..=FIT).contains(&id) && state.view.image.is_none())
+                if ((BACK..=OUTPUT).contains(&id)
+                    && (!state.view.translate || state.view.image.is_none()))
+                    || (id == TRANSLATE && !state.view.translate)
+                    || (matches!(id, CONFIGURE | RETRY) && !state.view.image_translation)
+                    || (((SMALLER..=FIT).contains(&id) || id == LAYOUT)
+                        && state.view.image.is_none())
                     || (id == CLOSE && state.view.image.is_some())
                 {
                     continue;
                 }
                 let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
-                let (class, flags) = if id == EDIT {
+                let (class, flags) = if matches!(id, EDIT | OUTPUT) {
                     (
                         w!("EDIT"),
                         WS_VSCROLL.0
+                            | if id == OUTPUT { ES_READONLY as u32 } else { 0 }
                             | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
                     )
                 } else {
@@ -474,7 +619,8 @@ fn create(
                     None,
                 )?;
                 SetWindowSubclass(child, Some(child_proc), id, 0).ok()?;
-                if id == EDIT {
+                if matches!(id, EDIT | OUTPUT) {
+                    SetWindowSubclass(child, Some(selection::proc), id, 0).ok()?;
                     popup::control_theme(child, state.view.light);
                     SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(4 * 1024 * 1024)), None);
                     SendMessageW(
@@ -487,6 +633,11 @@ fn create(
             }
             state.position(hwnd)?;
             set_text(hwnd, &state, text, phase)?;
+            #[cfg(test)]
+            if preview && state.view.image.is_some() {
+                // Layout tests render the client into an offscreen bitmap.
+                return Ok(());
+            }
             if preview || cfg!(test) {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             } else {
@@ -506,12 +657,8 @@ fn create(
 
 impl State {
     fn paint(&self, hwnd: HWND, dc: HDC, clip: RECT) -> Result<()> {
-        let Layout {
-            width: w,
-            height: h,
-            split: x,
-            viewport,
-        } = self.layout(hwnd);
+        let layout = self.layout(hwnd);
+        let (w, h) = (layout.width, layout.height);
         let style = self.style.borrow();
         let t = style.theme;
         let mut size = RECT::default();
@@ -534,7 +681,29 @@ impl State {
             IntersectClipRect(c.dc, clip.left, clip.top, clip.right, clip.bottom);
         }
         c.fill([0, 0, w + 1, h + 1], 0, t.bg);
-        if let Some(image) = self.view.image.as_ref() {
+        if self.translation.active() {
+            self.paint_translation(&c, w, h, t);
+        } else {
+            self.paint_result(&c, layout, clip, t);
+        }
+        unsafe {
+            BitBlt(dc, 0, 0, size.right, size.bottom, Some(c.dc), 0, 0, SRCCOPY)?;
+        }
+        Ok(())
+    }
+
+    fn paint_result(&self, c: &popup::Canvas<'_>, layout: Layout, clip: RECT, t: popup::Theme) {
+        let Layout {
+            width: w,
+            height: h,
+            x,
+            y,
+            viewport,
+        } = layout;
+        if let Some(image) = self.view.image.as_ref()
+            && self.mode.get() != Mode::Text
+        {
+            let tools = layout.toolbar_end();
             c.text(
                 "\u{eb9f}",
                 Font::Icon,
@@ -543,22 +712,41 @@ impl State {
                 t.muted,
             );
             c.text("原图", Font::Title, [48, 0, 46, HEADER], DT_LEFT, t.text);
-            if x > 420 {
+            if tools > 420 {
                 c.text(
                     &format!("{} × {}", image.width, image.height),
                     Font::Small,
-                    [93, 1, x - 318, HEADER],
+                    [93, 1, tools - 318, HEADER],
                     DT_LEFT,
                     t.muted,
                 );
             }
-            if clip.bottom > viewport.top && clip.left < viewport.right {
-                self.zoom.draw(c.dc, image, viewport, style.px(20), t);
+            if clip.bottom > viewport.top
+                && clip.top < viewport.bottom
+                && clip.left < viewport.right
+            {
+                self.zoom
+                    .draw(c.dc, image, viewport, self.style.borrow().px(20), t);
             }
-            c.fill([x, 0, 1, h + 1], 0, t.line);
-            c.fill([x - 86, 18, 1, 20], 0, t.line);
+            let grip = if self.divider_drag.get().is_some() {
+                t.accent
+            } else {
+                t.tone(0xaab5c8, 0x657089)
+            };
+            if y > 0 {
+                c.fill([0, y, w + 1, 1], 0, t.line);
+                c.fill([w / 2 - 19, y - 2, 38, 5], 2, grip);
+                c.fill([w - 144, 18, 1, 20], 0, t.line);
+            } else {
+                c.fill([x, 0, 1, h + 1], 0, t.line);
+                c.fill([x - 2, h / 2 - 19, 5, 38], 2, grip);
+            }
+            c.fill([tools - 86, 18, 1, 20], 0, t.line);
         }
         c.fill([0, HEADER - 1, w + 1, 1], 0, t.line);
+        if y > 0 {
+            c.fill([0, y + HEADER - 1, w + 1, 1], 0, t.line);
+        }
         c.text(
             if self.view.label == "翻译结果" {
                 "\u{f2b7}"
@@ -566,14 +754,18 @@ impl State {
                 "\u{e8d2}"
             },
             Font::Icon,
-            [x + 15, 0, 28, HEADER],
+            [x + 15, y, 28, HEADER],
             DT_CENTER,
             t.accent,
         );
         c.text(
-            self.view.label,
+            if self.view.image_translation && self.phase.get() == Phase::Ready {
+                "识别原文"
+            } else {
+                self.view.label
+            },
             Font::Title,
-            [x + 48, 0, 140, HEADER],
+            [x + 48, y, 125, HEADER],
             DT_LEFT,
             t.text,
         );
@@ -581,21 +773,27 @@ impl State {
         let (status, ink) = match self.phase.get() {
             Phase::Ready => (format!("{} 字", self.count.get()), t.muted),
             Phase::Pending => ("处理中…".into(), t.accent),
+            Phase::Setup => ("待配置".into(), t.accent),
             Phase::Failed => ("未完成".into(), t.danger),
         };
-        c.text(
-            &status,
-            Font::Small,
-            [end - 164, 0, 100, HEADER],
-            DT_RIGHT,
-            ink,
-        );
+        let status_right = if y > 0 {
+            w - 22
+        } else if self.view.image.is_some() {
+            w - 148
+        } else {
+            end - 64
+        };
+        if !self.selection.paint(c, status_right, y, t) {
+            c.text(
+                &status,
+                Font::Small,
+                [status_right - 88, y, 88, HEADER],
+                DT_RIGHT,
+                ink,
+            );
+        }
         c.fill([end - 56, 18, 1, 20], 0, t.line);
         c.fill([x + 1, h - FOOTER, w - x, 1], 0, t.line);
-        unsafe {
-            BitBlt(dc, 0, 0, size.right, size.bottom, Some(c.dc), 0, 0, SRCCOPY)?;
-        }
-        Ok(())
     }
 
     fn button(&self, hwnd: HWND, item: &DRAWITEMSTRUCT) {
@@ -609,7 +807,7 @@ impl State {
         let hot = self.hover.get() == id;
         let enabled = item.itemState.0 & ODS_DISABLED.0 == 0;
         let active = id == PIN && self.pinned.get();
-        let primary = id == COPY && enabled;
+        let primary = matches!(id, COPY | CONFIGURE) && enabled;
         let bg = if id == CLOSE && down {
             t.tone(0xfacdd2, 0x69313c)
         } else if id == CLOSE && hot {
@@ -624,9 +822,9 @@ impl State {
             } else {
                 0x4057df
             }
-        } else if down || active {
+        } else if down || active || matches!(id, SOURCE | TARGET) {
             t.tint
-        } else if hot && enabled || id == SAVE || id == COPY {
+        } else if hot && enabled || matches!(id, SAVE | COPY | RETRY) {
             t.hover
         } else {
             t.bg
@@ -637,17 +835,27 @@ impl State {
             0xffffff
         } else if !enabled {
             t.tone(0x98a4b8, 0x777e8d)
-        } else if active || hot || id == TRANSLATE {
+        } else if active || hot || matches!(id, TRANSLATE | SOURCE | TARGET | BACK) {
             t.accent
         } else {
             t.text
         };
-        c.fill([0, 0, w + 1, h + 1], 0, t.bg);
-        c.fill([0, 0, w, h], 8, bg);
+        let focus =
+            item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+        c.button_face(item.rcItem, bg, focus, false);
         let (icon, label) = match id {
+            CONFIGURE => ("\u{e713}", "去配置"),
+            RETRY => ("\u{e8c1}", "重新翻译"),
             COPY if self.copied.get() => ("\u{e73e}", "已复制"),
+            COPY if self.translation.active() => ("\u{e8c8}", "复制译文"),
+            SAVE if self.translation.active() => ("\u{e74e}", "保存译文"),
+            TRANSLATE if self.translation.active() => ("\u{e8c1}", "重新翻译"),
+            BACK if self.view.image_translation => ("\u{e91b}", "查看原图"),
+            BACK => ("\u{e72b}", "返回识别"),
+            SWAP => ("\u{e8ab}", ""),
             COPY => ("\u{e8c8}", "复制全文"),
             SAVE => ("\u{e74e}", "保存文本"),
+            TRANSLATE if self.translation.has_preview() => ("\u{e8c1}", "返回翻译"),
             TRANSLATE => ("\u{e8c1}", "翻译"),
             CLOSE => ("\u{e711}", ""),
             PIN => (if active { "\u{e77a}" } else { "\u{e718}" }, ""),
@@ -656,7 +864,14 @@ impl State {
             LARGER => ("\u{e710}", ""),
             _ => ("", ""),
         };
-        if id == ACTUAL {
+        if matches!(id, SOURCE | TARGET) {
+            let language = self.translation.label(id);
+            c.text(&language, Font::Body, [6, 0, w - 32, h], DT_CENTER, ink);
+            c.text("\u{e70d}", Font::Icon, [w - 29, 0, 18, h], DT_CENTER, ink);
+        } else if id == LAYOUT {
+            c.text("布局", Font::Body, [9, 0, 36, h], DT_LEFT, ink);
+            c.text("\u{e70d}", Font::Icon, [46, 0, 20, h], DT_CENTER, ink);
+        } else if id == ACTUAL {
             if let Some(img) = &self.view.image {
                 let scale = self
                     .zoom
@@ -672,7 +887,13 @@ impl State {
         } else if label.is_empty() {
             c.text(icon, Font::Icon, [0, 0, w, h], DT_CENTER, ink);
         } else {
-            let width = if matches!(id, FIT | TRANSLATE) {
+            let width = if id == CONFIGURE {
+                44
+            } else if id == FIT
+                || (id == TRANSLATE
+                    && !self.translation.active()
+                    && !self.translation.has_preview())
+            {
                 30
             } else {
                 58
@@ -686,13 +907,6 @@ impl State {
                 DT_LEFT,
                 ink,
             );
-        }
-        if item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0 {
-            let mut r = item.rcItem;
-            unsafe {
-                let _ = InflateRect(&mut r, -3, -3);
-                let _ = DrawFocusRect(c.dc, &r);
-            }
         }
     }
 
@@ -709,8 +923,10 @@ impl State {
         }
     }
 
-    fn command(&self, hwnd: HWND, id: usize, code: u32) -> Result<()> {
+    fn command(self: &Rc<Self>, hwnd: HWND, id: usize, code: u32) -> Result<()> {
         if id == EDIT && code == EN_CHANGE {
+            self.translation.clear_preview(hwnd);
+            self.selection.changed();
             self.sync_text(hwnd);
         }
         if code != 0 {
@@ -744,25 +960,49 @@ impl State {
                     )?;
                     refresh(button);
                 }
+                BACK if self.translation.active() => self.back_to_ocr(hwnd)?,
+                SOURCE | TARGET | SWAP if self.translation.active() => {
+                    self.change_language(hwnd, id)?
+                }
+                COPY | SAVE if self.translation.active() && !self.translation.ready() => {}
+                LAYOUT if self.view.image.is_some() && !self.translation.active() => {
+                    if let Some(mode) = self.mode.get().choose(hwnd, self.view.light)? {
+                        self.set_mode(hwnd, mode)?;
+                    }
+                }
                 SMALLER | ACTUAL | LARGER | FIT => self.zoom(hwnd, id, None),
+                CONFIGURE if self.phase.get() == Phase::Setup => {
+                    crate::HOST_EVENTS
+                        .with_borrow_mut(|q| q.push_back(crate::HostEvent::ConfigureTranslation));
+                }
+                RETRY if self.phase.get() == Phase::Setup => {
+                    if let Some(image) = self.view.image.clone() {
+                        set_text(
+                            hwnd,
+                            self,
+                            "正在识别选区文字并翻译，请稍候…",
+                            Phase::Pending,
+                        )?;
+                        let _ = SetFocus(Some(GetDlgItem(Some(hwnd), EDIT as i32)?));
+                        crate::HOST_EVENTS.with_borrow_mut(|q| {
+                            q.push_back(crate::HostEvent::RetryTranslation(
+                                PluginWindow(hwnd),
+                                image,
+                            ))
+                        });
+                    }
+                }
                 _ if self.phase.get() != Phase::Ready || self.count.get() == 0 => {}
                 COPY => {
-                    crate::clipboard::copy_text(hwnd, &result_text(hwnd)?)?;
+                    crate::clipboard::copy_text(hwnd, &self.export_text(hwnd)?)?;
                     self.copied.set(true);
                     refresh(GetDlgItem(Some(hwnd), COPY as i32)?);
                     SetTimer(Some(hwnd), FEEDBACK, 1500, None);
                 }
                 SAVE => {
-                    crate::output::save_text(hwnd, &result_text(hwnd)?)?;
+                    crate::output::save_text(hwnd, &self.export_text(hwnd)?)?;
                 }
-                TRANSLATE if self.view.translate => {
-                    PostMessageW(
-                        Some(GetWindow(hwnd, GW_OWNER)?),
-                        WM_TRANSLATE_OCR,
-                        WPARAM(0),
-                        LPARAM(hwnd.0 as isize),
-                    )?;
-                }
+                TRANSLATE if self.view.translate => self.start_translation(hwnd)?,
                 _ => {}
             }
         }
@@ -788,7 +1028,7 @@ unsafe extern "system" fn child_proc(
     unsafe {
         if let Ok(parent) = GetParent(child) {
             match msg {
-                WM_MOUSEMOVE if id != EDIT => {
+                WM_MOUSEMOVE if !matches!(id, EDIT | OUTPUT) => {
                     if let Some(s) = state(parent)
                         && s.hover.replace(id) != id
                     {
@@ -801,7 +1041,7 @@ unsafe extern "system" fn child_proc(
                         refresh(child);
                     }
                 }
-                WM_MOUSELEAVE if id != EDIT => {
+                WM_MOUSELEAVE if !matches!(id, EDIT | OUTPUT) => {
                     if let Some(s) = state(parent)
                         && s.hover.get() == id
                     {
@@ -809,7 +1049,7 @@ unsafe extern "system" fn child_proc(
                     }
                     refresh(child);
                 }
-                WM_SETCURSOR if id != EDIT => {
+                WM_SETCURSOR if !matches!(id, EDIT | OUTPUT) => {
                     if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
                         SetCursor(Some(cursor));
                         return LRESULT(1);
@@ -829,7 +1069,11 @@ unsafe extern "system" fn child_proc(
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     match key {
                         VK_ESCAPE => {
-                            let _ = PostMessageW(Some(parent), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            if state(parent).is_some_and(|s| s.translation.active()) {
+                                SendMessageW(parent, WM_COMMAND, Some(WPARAM(BACK)), None);
+                            } else {
+                                let _ = PostMessageW(Some(parent), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
                         }
                         VK_TAB => {
                             let prev = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -837,20 +1081,23 @@ unsafe extern "system" fn child_proc(
                                 let _ = SetFocus(Some(next));
                             }
                         }
-                        VK_A if ctrl && id == EDIT => {
+                        VK_A if ctrl && matches!(id, EDIT | OUTPUT) => {
                             SendMessageW(child, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                         }
                         VK_S if ctrl => {
                             SendMessageW(parent, WM_COMMAND, Some(WPARAM(SAVE)), None);
                         }
-                        VK_RETURN if id != EDIT => {
+                        VK_RETURN if !matches!(id, EDIT | OUTPUT) => {
                             SendMessageW(parent, WM_COMMAND, Some(WPARAM(id)), None);
                         }
                         _ => return DefSubclassProc(child, msg, wp, lp),
                     }
                     return LRESULT(0);
                 }
-                WM_CHAR if matches!(wp.0, 1 | 9 | 19 | 27) || (wp.0 == 13 && id != EDIT) => {
+                WM_CHAR
+                    if matches!(wp.0, 1 | 9 | 19 | 27)
+                        || (wp.0 == 13 && !matches!(id, EDIT | OUTPUT)) =>
+                {
                     return LRESULT(0);
                 }
                 _ => {}
@@ -862,10 +1109,14 @@ unsafe extern "system" fn child_proc(
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if popup::menu::handle_message(msg, wp, lp) {
+            return LRESULT(1);
+        }
         if msg == WM_NCDESTROY {
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const State;
             if !ptr.is_null() {
-                drop(Rc::from_raw(ptr));
+                let closing = Rc::from_raw(ptr);
+                closing.translation.invalidate();
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
@@ -881,7 +1132,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let mut p = point(lp);
                     let layout = s.layout(hwnd);
                     if ScreenToClient(hwnd, &mut p).as_bool()
-                        && p.y < layout.viewport.top
+                        && p.y < s.style.borrow().px(HEADER)
                         && p.x < s.style.borrow().px(s.header_end(layout.width) - 56)
                     {
                         return LRESULT(HTCAPTION as isize);
@@ -894,7 +1145,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let style = s.style.borrow();
                 m.ptMinTrackSize = POINT {
                     x: style.px(if s.view.image.is_some() { 710 } else { 398 }),
-                    y: style.px(314),
+                    y: style.px(if s.view.image.is_some() { 420 } else { 314 }),
                 };
                 Ok(())
             }
@@ -902,18 +1153,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.buffer.take();
                 Ok(())
             }
-            WM_SIZE => s.position(hwnd),
+            WM_SIZE => {
+                s.buffer.take();
+                s.position(hwnd)
+            }
             WM_DPICHANGED => {
                 let rect = *(lp.0 as *const RECT);
                 Style::new((wp.0 & 0xffff) as f32 / 96., s.view.light).and_then(|style| {
                     let old = s.style.replace(style);
-                    let edit = GetDlgItem(Some(hwnd), EDIT as i32)?;
-                    SendMessageW(
-                        edit,
-                        WM_SETFONT,
-                        Some(WPARAM(s.style.borrow().reading_font().0 as usize)),
-                        Some(LPARAM(1)),
-                    );
+                    for id in [EDIT, OUTPUT] {
+                        if let Ok(edit) = GetDlgItem(Some(hwnd), id as i32) {
+                            SendMessageW(
+                                edit,
+                                WM_SETFONT,
+                                Some(WPARAM(s.style.borrow().reading_font().0 as usize)),
+                                Some(LPARAM(1)),
+                            );
+                        }
+                    }
                     drop(old);
                     SetWindowPos(
                         hwnd,
@@ -945,10 +1202,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let bg = popup::color(t.bg);
                 SetTextColor(
                     dc,
-                    popup::color(match s.phase.get() {
-                        Phase::Ready => t.text,
-                        Phase::Failed => t.danger,
-                        Phase::Pending => t.muted,
+                    popup::color(if GetDlgCtrlID(HWND(lp.0 as _)) == OUTPUT as i32 {
+                        s.translation.color(t)
+                    } else {
+                        match s.phase.get() {
+                            Phase::Ready | Phase::Setup => t.text,
+                            Phase::Failed => t.danger,
+                            Phase::Pending => t.muted,
+                        }
                     }),
                 );
                 SetBkColor(dc, bg);
@@ -986,15 +1247,58 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_SETCURSOR if wp.0 == hwnd.0 as usize && lp.0 as u32 & 0xffff == HTCLIENT => {
                 let mut p = POINT::default();
-                if GetCursorPos(&mut p).is_ok()
-                    && ScreenToClient(hwnd, &mut p).as_bool()
-                    && PtInRect(&s.layout(hwnd).viewport, p).as_bool()
-                    && let Ok(cursor) = LoadCursorW(None, IDC_HAND)
-                {
-                    SetCursor(Some(cursor));
-                    return LRESULT(1);
+                if GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool() {
+                    let layout = s.layout(hwnd);
+                    let cursor = if layout.divider(p, s.style.borrow().px(6)) {
+                        if layout.y > 0 { IDC_SIZENS } else { IDC_SIZEWE }
+                    } else if PtInRect(&layout.viewport, p).as_bool() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    if let Ok(cursor) = LoadCursorW(None, cursor) {
+                        SetCursor(Some(cursor));
+                        return LRESULT(1);
+                    }
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_LBUTTONDBLCLK | WM_LBUTTONDOWN
+                if s.layout(hwnd).divider(point(lp), s.style.borrow().px(6)) =>
+            {
+                if msg == WM_LBUTTONDBLCLK {
+                    s.ratio.set(None);
+                    s.position(hwnd)
+                } else {
+                    let layout = s.layout(hwnd);
+                    let p = point(lp);
+                    let offset = if layout.y > 0 {
+                        p.y - layout.viewport.bottom
+                    } else {
+                        p.x - layout.viewport.right
+                    };
+                    s.divider_drag.set(Some(offset));
+                    SetCapture(hwnd);
+                    refresh(hwnd);
+                    Ok(())
+                }
+            }
+            WM_MOUSEMOVE if let Some(offset) = s.divider_drag.get() => {
+                let layout = s.layout(hwnd);
+                let p = point(lp);
+                let (pos, size) = if layout.y > 0 {
+                    (p.y, layout.height)
+                } else {
+                    (p.x, layout.width)
+                };
+                let extent = s.style.borrow().px(size).max(1);
+                s.ratio
+                    .set(Some(((pos - offset) as f32 / extent as f32).clamp(0., 1.)));
+                s.position(hwnd)
+            }
+            WM_LBUTTONUP if s.divider_drag.take().is_some() => {
+                refresh(hwnd);
+                ReleaseCapture()
             }
             WM_LBUTTONDBLCLK | WM_LBUTTONDOWN
                 if PtInRect(&s.layout(hwnd).viewport, point(lp)).as_bool() =>
@@ -1021,6 +1325,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 ReleaseCapture()
             }
             WM_CAPTURECHANGED => {
+                if s.divider_drag.take().is_some() {
+                    refresh(hwnd);
+                }
                 s.zoom.end();
                 Ok(())
             }
@@ -1038,12 +1345,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-pub fn result_text(hwnd: HWND) -> Result<String> {
+fn result_text(hwnd: HWND) -> Result<String> {
+    edit_text(hwnd, EDIT)
+}
+
+fn edit_text(hwnd: HWND, id: usize) -> Result<String> {
+    let edit = unsafe { GetDlgItem(Some(hwnd), id as i32)? };
+    Ok(String::from_utf16_lossy(&read_edit(edit)))
+}
+
+fn read_edit(edit: HWND) -> Vec<u16> {
     unsafe {
-        let edit = GetDlgItem(Some(hwnd), EDIT as i32)?;
         let length = GetWindowTextLengthW(edit).max(0) as usize;
         let mut contents = vec![0u16; length + 1];
         let len = GetWindowTextW(edit, &mut contents).max(0) as usize;
-        Ok(String::from_utf16_lossy(&contents[..len]))
+        contents.truncate(len);
+        contents
     }
 }

@@ -48,7 +48,9 @@ try {
     Set-Content -LiteralPath "$dir\keep.txt" -Value 'user data'
     New-Item -ItemType Directory -Path "$dir\Data" | Out-Null
     Set-Content -LiteralPath "$dir\Data\.st-data-v1" -Value ST
-    Set-Content -LiteralPath "$dir\Data\settings.toml" -Value 'restore_pins = true'
+    $settings = @('restore_pins = true', 'toolbar_order = ["st.translate", "st.textpick", "ocr", "st.qrcode"]')
+    Set-Content -LiteralPath "$dir\Data\settings.toml" -Value $settings
+    $settingsHash = (Get-FileHash -LiteralPath "$dir\Data\settings.toml").Hash
     $lease = [Threading.Mutex]::new($false, "Local\ST.Test.$id")
     try {
         # Run in place so we can inspect the uninstaller's own exit status.
@@ -58,13 +60,16 @@ try {
         $lease.Dispose()
     }
     Invoke-TestInstaller $setup '/S'
+    if ((Get-FileHash -LiteralPath "$dir\Data\settings.toml").Hash -cne $settingsHash) {
+        throw 'Reinstall changed settings or the extension order.'
+    }
     if (@(Get-ChildItem $dir -Filter 'st*.exe').Count -ne 1) { throw 'Duplicate application after reinstall.' }
     Invoke-TestInstaller $remove '/S'
     foreach ($path in @($key, $desktop, $menu, "$dir\st.exe", $remove)) {
         if (Test-Path -LiteralPath $path) { throw "Unexpected leftover $path" }
     }
     if (!(Test-Path "$dir\keep.txt")) { throw 'Uninstaller removed unrelated files.' }
-    if ((Get-Content -LiteralPath "$dir\Data\settings.toml") -cne 'restore_pins = true') {
+    if ((Get-FileHash -LiteralPath "$dir\Data\settings.toml").Hash -cne $settingsHash) {
         throw 'Reinstall or uninstall changed local data.'
     }
     if ((Get-Item -LiteralPath $run).GetValue($app)) { throw 'Startup entry was not removed.' }

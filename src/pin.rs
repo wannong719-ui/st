@@ -27,6 +27,10 @@ use windows::{
     core::{BOOL, Error, PCWSTR, Result, w},
 };
 
+mod hint;
+use hint::ThroughHint;
+
+const THROUGH_TIMER: usize = 1;
 const CLASS: PCWSTR = w!("StPinnedImage");
 const COPY: usize = 1;
 const SAVE: usize = 2;
@@ -72,14 +76,18 @@ struct PinImage {
 }
 
 pub fn with_frame<T>(hwnd: HWND, action: impl FnOnce(&Frame) -> T) -> Option<T> {
+    let image = pin_image(hwnd)?;
+    Some(action(&image.frame.borrow()))
+}
+
+fn pin_image(hwnd: HWND) -> Option<Rc<PinImage>> {
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinImage;
     if pointer.is_null() {
         return None;
     }
     unsafe {
         Rc::increment_strong_count(pointer);
-        let image = Rc::from_raw(pointer);
-        Some(action(&image.frame.borrow()))
+        Some(Rc::from_raw(pointer))
     }
 }
 
@@ -181,11 +189,13 @@ fn create(
 }
 
 pub fn restore_interaction(owner: HWND) -> Result<()> {
+    // A failed repaint must not leave the remaining pins click-through.
+    let mut result = Ok(());
     for window in windows_owned(owner) {
-        set_click_through(window, false)?;
+        result = result.and(set_click_through(window, false));
     }
     notify_changed(owner);
-    Ok(())
+    result
 }
 
 pub fn has_open_pins(owner: HWND) -> bool {
@@ -265,7 +275,7 @@ fn set_click_through(hwnd: HWND, enabled: bool) -> Result<()> {
         {
             return Err(Error::from_thread());
         }
-        SetWindowPos(
+        let changed = SetWindowPos(
             hwnd,
             None,
             0,
@@ -273,7 +283,27 @@ fn set_click_through(hwnd: HWND, enabled: bool) -> Result<()> {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        )
+        );
+        let Some(image) = pin_image(hwnd) else {
+            return changed;
+        };
+        if !enabled {
+            let _ = KillTimer(Some(hwnd), THROUGH_TIMER);
+            image.set_hint(hwnd, ThroughHint::Off)?;
+            return changed;
+        }
+        let result = changed.and_then(|_| {
+            image.set_hint(hwnd, ThroughHint::Expanded)?;
+            if SetTimer(Some(hwnd), THROUGH_TIMER, 4000, None) == 0 {
+                image.set_hint(hwnd, ThroughHint::Compact)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            // Keep the pin interactive if we couldn't show how to recover it.
+            let _ = set_click_through(hwnd, false);
+        }
+        result
     }
 }
 
@@ -390,8 +420,19 @@ impl PinImage {
         Ok(inset_rect(window_bounds(hwnd)?, self.border.get() * 2))
     }
 
+    fn set_hint(&self, hwnd: HWND, hint: ThroughHint) -> Result<()> {
+        let renderer = self.renderer.borrow();
+        renderer.hint.set(hint);
+        renderer.present(
+            hwnd,
+            self.content_bounds(hwnd)?,
+            self.border.get(),
+            self.opacity.get(),
+        )
+    }
+
     fn update_border(&self, hwnd: HWND, width: i32) -> Result<()> {
-        if self.border.get() != width {
+        if self.border.get() != width || self.renderer.borrow().hint.get() != ThroughHint::Off {
             let rect = self.content_bounds(hwnd)?;
             self.renderer
                 .borrow()
@@ -705,8 +746,21 @@ unsafe extern "system" fn proc(
             WM_CONTEXTMENU => image.menu(hwnd, coordinates),
             // Moving or resizing a layered window can send this synchronously during rendering.
             WM_DPICHANGED => PostMessageW(Some(hwnd), WM_REFRESH_BORDER, WPARAM(0), LPARAM(0)),
-            WM_REFRESH_BORDER if image.border.get() > 0 => {
-                image.update_border(hwnd, border_width(GetDpiForWindow(hwnd)))
+            WM_REFRESH_BORDER => {
+                let width = if image.border.get() > 0 {
+                    border_width(GetDpiForWindow(hwnd))
+                } else {
+                    0
+                };
+                image.update_border(hwnd, width)
+            }
+            WM_TIMER if wparam.0 == THROUGH_TIMER => {
+                let _ = KillTimer(Some(hwnd), THROUGH_TIMER);
+                if image.renderer.borrow().hint.get() == ThroughHint::Expanded {
+                    image.set_hint(hwnd, ThroughHint::Compact)
+                } else {
+                    Ok(())
+                }
             }
             WM_LBUTTONDBLCLK => PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
@@ -929,12 +983,21 @@ fn restore_from(
     }
 }
 
+#[derive(PartialEq)]
+struct SurfaceStyle {
+    border: i32,
+    hint: ThroughHint,
+    dpi: u32,
+    opacity: u8,
+}
+
 struct Renderer {
     target: ID2D1DCRenderTarget,
     bitmap: ID2D1Bitmap,
     light_border: ID2D1SolidColorBrush,
     dark_border: ID2D1SolidColorBrush,
-    surface: RefCell<Option<(Surface, i32)>>,
+    hint: Cell<ThroughHint>,
+    surface: RefCell<Option<(Surface, SurfaceStyle)>>,
 }
 
 impl Renderer {
@@ -979,6 +1042,7 @@ impl Renderer {
                 bitmap,
                 light_border,
                 dark_border,
+                hint: Cell::new(ThroughHint::Off),
                 surface: RefCell::new(None),
             })
         }
@@ -993,11 +1057,26 @@ impl Renderer {
             cx: content_size.cx.saturating_add(4 * border),
             cy: content_size.cy.saturating_add(4 * border),
         };
+        // Apply transparency to the image alone while a readable hint is overlaid.
+        let hint = self.hint.get();
+        let (dpi, image_alpha, window_alpha) = match hint {
+            ThroughHint::Off => (0, 255, opacity),
+            _ => (unsafe { GetDpiForWindow(hwnd) }, opacity, 255),
+        };
+        let style = SurfaceStyle {
+            border,
+            hint,
+            dpi,
+            opacity: image_alpha,
+        };
         let mut current = self.surface.borrow_mut();
         unsafe {
-            if current.as_ref().is_none_or(|(surface, cached_border)| {
-                surface.size != size || *cached_border != border
-            }) {
+            if current
+                .as_ref()
+                .is_none_or(|(surface, cached)| surface.size != size || *cached != style)
+            {
+                let alpha = f32::from(style.opacity) / 255.0;
+                current.take();
                 let surface = Surface::padded(content_size, 2 * border)?;
                 let bounds = rect_at(POINT::default(), size);
                 self.target.BindDC(surface.dc, &bounds)?;
@@ -1006,6 +1085,7 @@ impl Renderer {
                 if border > 0 {
                     let thickness = border as f32;
                     for (offset, brush) in [(0.5, &self.dark_border), (1.5, &self.light_border)] {
+                        brush.SetOpacity(alpha);
                         let edge = thickness * offset;
                         self.target.DrawRectangle(
                             &D2D_RECT_F {
@@ -1023,12 +1103,14 @@ impl Renderer {
                 self.target.DrawBitmap(
                     &self.bitmap,
                     Some(&crate::toolbar::rect_f(inset_rect(bounds, 2 * border))),
-                    1.0,
+                    alpha,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                let result = hint.draw(&self.target, inset_rect(bounds, 2 * border), style.dpi);
                 self.target.EndDraw(None, None)?;
-                *current = Some((surface, border));
+                result?;
+                *current = Some((surface, style));
             }
             let (surface, _) = current.as_ref().unwrap();
             surface.present(
@@ -1037,7 +1119,7 @@ impl Renderer {
                     x: content.left - 2 * border,
                     y: content.top - 2 * border,
                 },
-                opacity,
+                window_alpha,
             )
         }
     }
@@ -1139,7 +1221,7 @@ impl Drop for Surface {
 }
 
 #[cfg(test)]
-pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
+pub(crate) fn surface_pixels(surface: &Surface) -> Vec<u8> {
     unsafe {
         let mut bitmap = DIBSECTION::default();
         let size = GetObjectW(
@@ -1152,24 +1234,29 @@ pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
         assert_eq!(bm.bmWidthBytes, bm.bmWidth * 4);
         assert!(!bm.bmBits.is_null());
         let _ = GdiFlush();
-        let mut bytes = std::slice::from_raw_parts(
+        std::slice::from_raw_parts(
             bm.bmBits.cast::<u8>(),
             bm.bmWidthBytes as usize * bm.bmHeight.unsigned_abs() as usize,
         )
-        .to_vec();
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        image::save_buffer(
-            path,
-            &bytes,
-            bm.bmWidth as u32,
-            bm.bmHeight.unsigned_abs(),
-            image::ColorType::Rgba8,
-        )
-        .unwrap();
+        .to_vec()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
+    let mut bytes = surface_pixels(surface);
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    image::save_buffer(
+        path,
+        &bytes,
+        surface.size.cx as u32,
+        surface.size.cy as u32,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -1266,6 +1353,69 @@ mod tests {
     }
 
     #[test]
+    fn click_through_hint_only_changes_the_displayed_pin() -> Result<()> {
+        let instance = pin_instance()?;
+        let frame = Frame {
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 240,
+            },
+            width: 640,
+            height: 240,
+            pixels: (0..240)
+                .flat_map(|y| {
+                    (0..640).flat_map(move |x| [240, (222 - y / 6) as u8, (170 + x / 9) as u8, 255])
+                })
+                .collect(),
+        };
+        let original = frame.pixels.clone();
+        let hwnd = create(
+            instance,
+            HWND::default(),
+            frame,
+            false,
+            Rc::new(RefCell::new(Settings::default())),
+        )?;
+        let image = pin_image(hwnd).unwrap();
+        let snapshot = |name: &str| {
+            let renderer = image.renderer.borrow();
+            let cached = renderer.surface.borrow();
+            let (surface, _) = cached.as_ref().unwrap();
+            if let Some(dir) = std::env::var_os("ST_PIN_PREVIEW") {
+                export_preview(surface, PathBuf::from(dir).join(name).into_os_string());
+            }
+            surface_pixels(surface)
+        };
+        let timeout = || unsafe {
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(THROUGH_TIMER)), None);
+        };
+        let clean = snapshot("original.png");
+        set_click_through(hwnd, true)?;
+        let full = snapshot("through.png");
+        assert!(full != clean);
+        timeout();
+        let compact = snapshot("compact.png");
+        assert!(compact != full && compact != clean);
+        assert_eq!(with_frame(hwnd, |f| f.pixels == original), Some(true));
+        set_click_through(hwnd, false)?;
+        timeout(); // A queued timer must not bring the badge back.
+        assert!(snapshot("restored.png") == clean);
+        image.update_border(hwnd, 0)?;
+        image.opacity.set(64);
+        set_click_through(hwnd, true)?;
+        let faded = snapshot("faded.png");
+        assert_eq!(faded.last(), Some(&64));
+        assert!(faded.as_chunks::<4>().0.iter().any(|px| px[3] > 225));
+        set_click_through(hwnd, false)?;
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_pins_have_independent_surfaces_and_restore_interaction() -> Result<()> {
         let instance = pin_instance()?;
         struct Window(HWND);
@@ -1348,21 +1498,10 @@ mod tests {
         assert!(!has_transparent(first.0));
         let renderer = first_image.renderer.borrow();
         let sample = renderer.surface.borrow();
-        let (surface, border) = sample.as_ref().unwrap();
+        let (surface, SurfaceStyle { border, .. }) = sample.as_ref().unwrap();
         let inset = (2 * border) as usize;
-        let mut bitmap = DIBSECTION::default();
-        let size = unsafe {
-            GetObjectW(
-                HGDIOBJ(surface.pixels.0),
-                size_of::<DIBSECTION>() as i32,
-                Some((&mut bitmap as *mut DIBSECTION).cast()),
-            )
-        };
-        assert_eq!(size, size_of::<DIBSECTION>() as i32);
-        let pixel = |x, y| {
-            let offset = y * bitmap.dsBm.bmWidthBytes as usize + x * 4;
-            unsafe { bitmap.dsBm.bmBits.cast::<[u8; 4]>().byte_add(offset).read() }
-        };
+        let bytes = surface_pixels(surface);
+        let pixel = |x, y| bytes.as_chunks::<4>().0[y * surface.size.cx as usize + x];
         assert_eq!(pixel(inset, inset + 4), [16, 32, 96, 128]);
         let light = pixel(*border as usize, inset + 4);
         let dark = pixel(0, inset + 4);
@@ -1394,6 +1533,7 @@ mod tests {
             with_frame(second.0, |frame| frame.pixels.clone()).unwrap(),
             frame().pixels
         );
+        set_click_through(second.0, true)?;
         let directory = std::env::temp_dir().join(format!("st-pins-test-{}", new_id()));
         backup_to(owner.0, true, &directory)?;
         assert_eq!(read_backup(&directory)?.pins.len(), 2);
@@ -1416,7 +1556,11 @@ mod tests {
         }));
         assert!(restored.iter().any(|&hwnd| {
             let image = unsafe { &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinImage) };
-            image.border.get() == 0 && window_bounds(hwnd).ok() == Some(second_content)
+            image.border.get() == 0
+                && window_bounds(hwnd).ok() == Some(second_content)
+                && has_transparent(hwnd)
+                && image.renderer.borrow().hint.get() == ThroughHint::Expanded
+                && image.frame.borrow().pixels == frame().pixels
         }));
         for hwnd in restored {
             unsafe {

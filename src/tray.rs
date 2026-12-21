@@ -20,7 +20,12 @@ pub(super) fn items(options: &settings::Settings) -> Vec<Item> {
     let mut items = vec![
         key(MENU_SNIP, "\u{e8c6}", "截图", &options.capture_hotkey),
         key(MENU_PIN, "\u{e718}", "贴图", &options.pin_hotkey),
-        Item::new(MENU_HISTORY, "\u{e81c}", "截图历史"),
+        key(
+            MENU_HISTORY,
+            "\u{e81c}",
+            "截图历史",
+            &options.history_hotkey,
+        ),
     ];
     if options.clipboard_history {
         items.push(key(
@@ -93,6 +98,7 @@ mod tests {
         let mut options = settings::Settings {
             capture_hotkey: "Ctrl+Shift+A".into(),
             pin_hotkey: String::new(),
+            history_hotkey: "Alt+F9".into(),
             ..Default::default()
         };
         options.extensions.ocr.enabled = false;
@@ -101,6 +107,7 @@ mod tests {
         let root = menu.handle();
         assert_eq!(menu.shortcut(0), "Ctrl+Shift+A");
         assert!(menu.shortcut(1).is_empty());
+        assert_eq!(menu.shortcut(2), "Alt+F9");
         unsafe {
             // Nine visible rows plus three separators.
             assert_eq!(GetMenuItemCount(Some(root)), 12);

@@ -137,6 +137,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
 
     let mut qr = after.installed[PADDLE].clone();
     qr.id = "st.qrcode".into();
+    old.toolbar_order = vec!["st.translate".into(), "ocr".into()];
     old.plugins.insert(
         qr.id.clone(),
         Tool {
@@ -146,6 +147,8 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     );
     updated.installed.insert(qr.id.clone(), qr);
     let enabled = updated.install_settings(&after, &old).unwrap();
+    assert_eq!(enabled.toolbar_order, ["st.translate", "ocr", "st.qrcode"]);
+    assert!(updated.install_settings(&updated, &enabled).is_none());
     assert!(enabled.plugins["st.qrcode"].enabled);
     assert!(!enabled.plugins["st.qrcode"].pinned);
     assert!(!enabled.plugins[PADDLE].enabled);
@@ -258,7 +261,9 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     assert_eq!(next.rows(&s)[0].name, "新名称");
     assert!(!next.rows(&s)[0].tool.enabled);
     assert!(next.installed.is_empty() && next.catalog.is_empty());
-    assert!(crate::active_keys(&s, &next)?[2].is_none());
+    let keys = crate::active_keys(&s, &next)?;
+    assert!(keys[crate::SELECTION_INDEX].is_none());
+    assert!(keys[crate::HISTORY_INDEX].is_some());
     fs::write(
         &config,
         entry
@@ -266,9 +271,11 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
             .replace("name =", "configurable = true\nname ="),
     )?;
     let translation = Manager::local(&config)?;
-    assert!(crate::active_keys(&s, &translation)?[2].is_some());
+    assert!(crate::active_keys(&s, &translation)?[crate::SELECTION_INDEX].is_some());
     s.plugins.entry("st.translate".into()).or_default().enabled = false;
-    assert!(crate::active_keys(&s, &translation)?[2].is_none());
+    let disabled = crate::active_keys(&s, &translation)?;
+    assert!(disabled[crate::SELECTION_INDEX].is_none());
+    assert_eq!(disabled[crate::HISTORY_INDEX], keys[crate::HISTORY_INDEX]);
     Ok(())
 }
 
@@ -276,72 +283,166 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
 #[test]
 #[ignore = "run st-plugins/Dev.ps1 -Test in a dedicated process"]
 fn local_picked_translation() -> Result<()> {
+    let Ok(path) = std::env::var("ST_DEV_TEST_CONFIG") else {
+        return Ok(());
+    };
+    configure(&["st".into(), "--dev-plugins".into(), path])?;
+    check_translation(
+        Manager::load()?,
+        std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE"),
+    )
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+#[ignore = "run alone with ST_TEST_SIGNED_TRANSLATE pointing to the signed translation package"]
+fn signed_ocr_translation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::data::preview_install(root.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    fs::copy(
+        std::env::var_os("ST_TEST_SIGNED_TRANSLATE").unwrap(),
+        dir.join("st.translate.stplugin"),
+    )?;
+    check_translation(Manager::load()?, None)
+}
+
+#[cfg(st_channel = "dev")]
+fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> Result<()> {
     use std::{
         io::{Read, Write},
         net::TcpListener,
         time::Duration,
     };
-    let Ok(path) = std::env::var("ST_DEV_TEST_CONFIG") else {
-        return Ok(());
-    };
-    configure(&["st".into(), "--dev-plugins".into(), path])?;
-    let manager = Manager::load()?;
     assert!(manager.translate_picked("test").is_err());
-    let mock_translation = |expected: String, status: &'static str| -> Result<_> {
-        let server = TcpListener::bind("127.0.0.1:0")?;
+    let frame = Frame {
+        width: 2,
+        height: 2,
+        pixels: vec![255; 16],
+        bounds: Default::default(),
+    };
+    // No OCR or remote request should run before setup. The bogus engine
+    // makes any accidental OCR attempt fail the test.
+    let capture = || {
+        manager.run(
+            "st.translate",
+            &frame,
+            Recognition::Plugin {
+                id: "missing-engine".into(),
+                fallback: false,
+            },
+        )
+    };
+    assert!(matches!(capture()?, Outcome::TranslationSetup));
+    assert!(configuration::load("st.translate")?.is_none());
+    for (key, value) in [("base_url", "http://127.0.0.1/v1"), ("model", "test")] {
         configuration::save(
             "st.translate",
-            configuration::Values::from([
-                (
-                    "base_url".into(),
-                    format!("http://{}/v1", server.local_addr()?),
-                ),
-                ("model".into(), "test".into()),
-                ("api_key".into(), String::new()),
-                ("target".into(), "简体中文".into()),
-                ("input_target".into(), "英语".into()),
-                ("show_original".into(), "true".into()),
-            ]),
+            configuration::Values::from([(key.into(), value.into())]),
         )?;
-        let mock = std::thread::spawn(move || {
-            let (mut conn, _) = server.accept().unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut data = vec![];
-            let mut chunk = [0; 4096];
-            loop {
-                let n = conn.read(&mut chunk).unwrap();
-                assert_ne!(n, 0);
-                data.extend_from_slice(&chunk[..n]);
-                if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n")
-                    && let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&data[i + 4..])
-                {
-                    assert_eq!(msg["messages"][1]["content"], expected);
-                    assert!(
-                        msg["messages"][0]["content"]
+        assert!(matches!(capture()?, Outcome::TranslationSetup));
+    }
+    let mock_translation =
+        |expected: String, status: &'static str, languages: &'static str| -> Result<_> {
+            let server = TcpListener::bind("127.0.0.1:0")?;
+            configuration::save(
+                "st.translate",
+                configuration::Values::from([
+                    (
+                        "base_url".into(),
+                        format!("http://{}/v1", server.local_addr()?),
+                    ),
+                    ("model".into(), "test".into()),
+                    ("api_key".into(), String::new()),
+                    ("target".into(), "简体中文".into()),
+                    ("input_target".into(), "英语".into()),
+                    ("show_original".into(), "true".into()),
+                ]),
+            )?;
+            let mock = std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut data = vec![];
+                let mut chunk = [0; 4096];
+                let detect = loop {
+                    let n = conn.read(&mut chunk).unwrap();
+                    assert_ne!(n, 0);
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&data[i + 4..])
+                    {
+                        assert_eq!(msg["messages"][1]["content"], expected);
+                        assert!(
+                            msg["messages"][0]["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains(languages)
+                        );
+                        break msg["messages"][0]["content"]
                             .as_str()
                             .unwrap()
-                            .contains("简体中文")
-                    );
-                    break;
-                }
-            }
-            let body = r#"{"choices":[{"message":{"content":"你好，世界"}}]}"#;
-            write!(
-                conn,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        });
-        Ok(mock)
-    };
-    let mock = mock_translation("Hello\r\nworld".into(), "200 OK")?;
+                            .contains("ST_SOURCE=");
+                    }
+                };
+                let body = if detect {
+                    r#"{"choices":[{"message":{"content":"ST_SOURCE=en\n你好，世界"}}]}"#
+                } else {
+                    r#"{"choices":[{"message":{"content":"你好，世界"}}]}"#
+                };
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            Ok(mock)
+        };
+    let mock = mock_translation("Hello\r\nworld".into(), "200 OK", "简体中文")?;
     let Outcome::Text(_, text) = manager.translate_picked("Hello\r\nworld")? else {
         panic!()
     };
     assert_eq!(text, "你好，世界");
     mock.join().unwrap();
-    if let Some(path) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
+    let mock = mock_translation("校对后的文字".into(), "200 OK", "from 简体中文 into 日语")?;
+    let before = configuration::load("st.translate")?.unwrap();
+    let Outcome::Editor(editor) = manager.open_editor("st.translate")? else {
+        panic!()
+    };
+    assert_eq!(editor.values["source"], "自动检测");
+    assert_eq!(editor.values["target"], "简体中文");
+    let Outcome::Translation {
+        text: translated,
+        detected_source,
+    } = manager.translate_ocr("校对后的文字", "简体中文".into(), "日语".into())?
+    else {
+        panic!()
+    };
+    mock.join().unwrap();
+    assert_eq!(translated, "你好，世界");
+    assert_eq!(detected_source, None);
+    assert_eq!(configuration::load("st.translate")?.unwrap(), before);
+    let mock = mock_translation(
+        "Hello world".into(),
+        "200 OK",
+        "automatically detected language",
+    )?;
+    let before = configuration::load("st.translate")?.unwrap();
+    let Outcome::Translation {
+        text,
+        detected_source,
+    } = manager.translate_ocr("Hello world", "自动检测".into(), "简体中文".into())?
+    else {
+        panic!()
+    };
+    mock.join().unwrap();
+    assert_eq!(text, "你好，世界");
+    if manager.local.is_some() {
+        assert_eq!(detected_source.as_deref(), Some("英语"));
+    }
+    assert_eq!(configuration::load("st.translate")?.unwrap(), before);
+    if let Some(path) = fixture {
         let frame = output::decode_image(&fs::read(path)?, image::ImageFormat::Png)?;
         let mut settings = Settings::default();
         // Disabling the F7 action must leave the engine available to both plugins.
@@ -363,21 +464,26 @@ fn local_picked_translation() -> Result<()> {
             panic!()
         };
         assert_eq!(text.replace("\r\n", "\n"), original.replace("\r\n", "\n"));
-        let original = text;
-        let mock = mock_translation(original.clone(), "200 OK")?;
-        let Outcome::Text(_, text) = manager.run("st.translate", &frame, engine.clone())? else {
+        let Outcome::TranslationSource(source) =
+            manager.run("st.translate", &frame, engine.clone())?
+        else {
+            panic!()
+        };
+        assert_eq!(source, text);
+        let mock = mock_translation(source.clone(), "200 OK", "简体中文")?;
+        let Outcome::Translation {
+            text,
+            detected_source,
+        } = manager.translate_ocr(&source, "自动检测".into(), "简体中文".into())?
+        else {
             panic!()
         };
         mock.join().unwrap();
-        assert_eq!(
-            text,
-            format!(
-                "译文\r\n你好，世界\r\n\r\n原文\r\n{}",
-                original.replace('\n', "\r\n")
-            )
-        );
-        let mock = mock_translation(original, "429 Too Many Requests")?;
-        let Err(err) = manager.run("st.translate", &frame, engine.clone()) else {
+        assert_eq!(text, "你好，世界");
+        assert_eq!(detected_source.as_deref(), Some("英语"));
+        let mock = mock_translation(source.clone(), "429 Too Many Requests", "简体中文")?;
+        let Err(err) = manager.translate_ocr(&source, "自动检测".into(), "简体中文".into())
+        else {
             panic!()
         };
         mock.join().unwrap();
@@ -708,5 +814,116 @@ fn offline_installed_plugins() -> Result<()> {
         assert_eq!(qr, "ST local plugin test");
         println!("corrupt={corrupt}: four installed, settings, OCR and QR passed");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run alone with two signed ST_TEST_QR_OLD and ST_TEST_QR_NEW packages"]
+fn signed_batch_upgrade_and_rollback_offline() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::data::preview_install(root.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("st.qrcode.stplugin");
+    let read = |name| fs::read(std::env::var_os(name).unwrap());
+    let old = read("ST_TEST_QR_OLD")?;
+    let new = read("ST_TEST_QR_NEW")?;
+    let original = package::inspect(&old, None)?.0;
+    let release = Release {
+        manifest: package::inspect(&new, None)?.0,
+        sha256: package::digest(&new)?,
+        size: new.len(),
+    };
+    assert_eq!(original.id, "st.qrcode");
+    assert!(original.version < release.manifest.version);
+    fs::write(&path, &old)?;
+    let load = || -> Result<Manager> {
+        let mut manager = Manager::at(&dir)?;
+        manager.catalog.insert(original.id.clone(), release.clone());
+        Ok(manager)
+    };
+    let manager = load()?;
+    let settings = Settings {
+        toolbar_order: vec!["st.qrcode".into(), "ocr".into(), "st.textpick".into()],
+        ..Default::default()
+    };
+    settings.write()?;
+    let check_order = |previous: &Manager, current: &Manager| -> Result<()> {
+        let saved = Settings::load()?;
+        if let Some(next) = current.install_settings(previous, &saved) {
+            next.write()?;
+        }
+        let saved = Settings::load()?;
+        assert_eq!(saved.toolbar_order, settings.toolbar_order);
+        let mut items = crate::extensions::entries(saved.extensions, saved.clipboard_history);
+        crate::extensions::add_plugins(&mut items, current.rows(&saved));
+        crate::extensions::sort_entries(&mut items, &saved.toolbar_order);
+        assert_eq!(items[0].toolbar_id(), Some("st.qrcode"));
+        Ok(())
+    };
+    let plan = manager.updates(Category::Extension, true);
+    assert_eq!(plan.len(), 1);
+    assert!(manager.updates(Category::Ocr, true).is_empty());
+    let mut corrupt = new.clone();
+    corrupt[0] ^= 1;
+    assert!(manager.clone().apply_update(&plan[0], corrupt).is_err());
+    assert_eq!(fs::read(&path)?, old);
+    let Outcome::Updated(updated, _) = manager.clone().apply_update(&plan[0], new.clone())? else {
+        panic!()
+    };
+    check_order(&manager, &updated)?;
+    assert_eq!(fs::read(&path)?, new);
+    assert_eq!(fs::read(path.with_extension("backup"))?, old);
+    assert!(updated.updates(Category::Extension, false).is_empty());
+    updated
+        .clone()
+        .execute(Command::Rollback(original.id.clone()))?;
+    assert_eq!(fs::read(&path)?, old);
+    let mut restored = load()?;
+    check_order(&updated, &restored)?;
+    assert!(restored.updates(Category::Extension, true).is_empty());
+    assert_eq!(restored.updates(Category::Extension, false), plan);
+    restored
+        .catalog
+        .get_mut(&original.id)
+        .unwrap()
+        .manifest
+        .version
+        .patch += 1;
+    assert_eq!(restored.updates(Category::Extension, true).len(), 1);
+    assert!(restored.apply_update(&plan[0], new).is_err());
+    assert_eq!(fs::read(path)?, old);
+    Ok(())
+}
+
+#[test]
+#[ignore = "run alone with ST_TEST_QR_OLD and network access to the signed catalog"]
+fn signed_batch_download_from_catalog() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::data::preview_install(root.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let id = "st.qrcode";
+    let path = dir.join(format!("{id}.stplugin"));
+    let old = fs::read(std::env::var_os("ST_TEST_QR_OLD").unwrap())?;
+    fs::write(&path, &old)?;
+    let mut manager = Manager::at(&dir)?;
+    manager.set_catalog(refresh_catalog()?);
+    let list = manager.updates(Category::Extension, true);
+    assert_eq!(list.len(), 1);
+    let prompt = &list[0];
+    assert_eq!(prompt.id, id);
+    let bytes = manager.fetch_update(prompt)?;
+    manager.apply_update(prompt, bytes)?;
+    assert_eq!(fs::read(path.with_extension("backup"))?, old);
+    let upgraded = Manager::at(&dir)?;
+    assert_eq!(upgraded.installed[id].version, prompt.version);
+    assert!(upgraded.updates(Category::Extension, true).is_empty());
+    println!(
+        "{} {} -> {}",
+        id,
+        prompt.current.as_ref().unwrap(),
+        prompt.version
+    );
     Ok(())
 }

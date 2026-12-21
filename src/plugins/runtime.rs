@@ -72,16 +72,22 @@ fn plugin_failure(buf: &[u8]) -> windows::core::Error {
     error("插件运行失败")
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct TextReply {
+    pub text: String,
+    pub detected_source: Option<String>,
+}
+
 pub(super) fn text(buf: &[u8]) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Reply {
-        text: String,
-    }
-    let reply: Reply = serde_json::from_slice(buf).map_err(|_| error("插件返回了无效数据"))?;
+    Ok(text_reply(buf)?.text)
+}
+
+pub(super) fn text_reply(buf: &[u8]) -> Result<TextReply> {
+    let reply: TextReply = serde_json::from_slice(buf).map_err(|_| error("插件返回了无效数据"))?;
     if reply.text.contains('\0') {
         return Err(error("插件输出包含无效字符"));
     }
-    Ok(reply.text)
+    Ok(reply)
 }
 
 pub(super) fn invoke(mut cmd: Command, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {

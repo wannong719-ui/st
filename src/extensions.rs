@@ -184,8 +184,60 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
     }
 }
 
-pub(crate) fn sort_entries(items: &mut [Entry], development: bool) {
-    // Stable within each group, including the original order of local plugins.
+// Built-in keys cannot collide with the st.* namespace of external plugins.
+pub(crate) const BUILTINS: [&str; 4] = ["ocr", "scroll", "record", "translate"];
+const DEFAULT_ORDER: [&str; 7] = [
+    "st.textpick",
+    "ocr",
+    "st.translate",
+    "st.qrcode",
+    "translate",
+    "scroll",
+    "record",
+];
+
+impl Entry {
+    pub(crate) fn toolbar_id(&self) -> Option<&str> {
+        if !self.installed || !self.pinnable {
+            return None;
+        }
+        Some(match &self.plugin {
+            Some(p) => &p.id,
+            None => BUILTINS[self.id],
+        })
+    }
+}
+
+pub(crate) fn rank(order: &[String], id: &str) -> usize {
+    if order.is_empty() {
+        DEFAULT_ORDER.iter().position(|&key| key == id)
+    } else {
+        order.iter().position(|key| key == id)
+    }
+    .unwrap_or(usize::MAX)
+}
+
+// Before the first manual edit reserve the standard positions (notably F6
+// before F7), then keep future plugins in installation order, not ID order.
+pub(crate) fn append_plugin<'a>(
+    order: &mut Vec<String>,
+    existing: impl Iterator<Item = &'a str>,
+    new: &'a str,
+) {
+    if order.is_empty() {
+        if DEFAULT_ORDER.contains(&new) {
+            return;
+        }
+        order.extend(DEFAULT_ORDER.map(String::from));
+    }
+    for id in existing.chain(std::iter::once(new)) {
+        if !order.iter().any(|key| key == id) {
+            order.push(id.to_owned());
+        }
+    }
+}
+
+pub(crate) fn sort_entries(items: &mut [Entry], order: &[String]) {
     items.sort_by_key(|item| {
         let group = if item.active {
             0
@@ -194,8 +246,48 @@ pub(crate) fn sort_entries(items: &mut [Entry], development: bool) {
         } else {
             2
         };
-        (group, development && item.plugin.is_none())
+        let id = item.toolbar_id();
+        (group, id.is_none(), id.map(|id| rank(order, id)))
     });
+}
+
+pub(crate) fn active_tools(items: &[Entry]) -> impl Iterator<Item = &str> {
+    items
+        .iter()
+        .filter(|e| e.active)
+        .filter_map(Entry::toolbar_id)
+}
+
+// Move only enabled tools. Preserve the slots of disabled or temporarily
+// unavailable extensions, even when moving across them.
+pub(crate) fn reorder(
+    items: &[Entry],
+    saved: &[String],
+    from: usize,
+    to: usize,
+) -> Option<Vec<String>> {
+    let mut active: Vec<_> = active_tools(items).collect();
+    if from == to || from >= active.len() || to >= active.len() {
+        return None;
+    }
+    let mut order = saved.to_vec();
+    let mut installed: Vec<_> = items.iter().filter_map(Entry::toolbar_id).collect();
+    installed.sort_by_key(|id| rank(saved, id));
+    for id in installed {
+        if !order.iter().any(|key| key == id) {
+            order.push(id.to_owned());
+        }
+    }
+    let mut slots = Vec::with_capacity(active.len());
+    for id in &active {
+        slots.push(order.iter().position(|key| key == id)?);
+    }
+    let moved = active.remove(from);
+    active.insert(to, moved);
+    for (index, id) in slots.into_iter().zip(active) {
+        order[index] = id.to_owned();
+    }
+    Some(order)
 }
 
 pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
@@ -233,6 +325,18 @@ pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn new_plugins_append_and_reinstallation_keeps_their_position() {
+        let mut order = Vec::new();
+        append_plugin(&mut order, std::iter::empty(), "st.qrcode");
+        assert!(order.is_empty());
+        append_plugin(&mut order, ["st.qrcode", "st.older"].into_iter(), "st.z");
+        append_plugin(&mut order, std::iter::empty(), "st.a");
+        append_plugin(&mut order, std::iter::empty(), "st.z");
+        assert!(rank(&order, "st.textpick") < rank(&order, "ocr"));
+        assert_eq!(order[DEFAULT_ORDER.len()..], ["st.older", "st.z", "st.a"]);
+    }
+
     #[cfg(not(feature = "legacy-tools"))]
     #[test]
     fn enabled_then_disabled_then_catalog_downloads() {
@@ -261,7 +365,7 @@ mod tests {
                 plugin("st.qrcode", true, true),
             ],
         );
-        sort_entries(&mut items, false);
+        sort_entries(&mut items, &[]);
         let names = |filter| {
             items
                 .iter()
@@ -273,16 +377,33 @@ mod tests {
             names(0),
             [
                 "文字识别",
-                "演示画布",
-                "st.demo",
                 "st.qrcode",
-                "剪贴板历史",
+                "st.demo",
+                "演示画布",
                 "st.textpick",
+                "剪贴板历史",
                 "st.translate",
             ]
         );
         assert_eq!(names(3), ["st.translate"]);
-        sort_entries(&mut items, true);
+        let saved = ["st.demo", "st.textpick", "st.offline", "ocr", "st.qrcode"].map(String::from);
+        sort_entries(&mut items, &saved);
+        let order = reorder(&items, &saved, 2, 0).unwrap();
+        assert_eq!(
+            order,
+            ["st.qrcode", "st.textpick", "st.offline", "st.demo", "ocr"]
+        );
+        let pick = items
+            .iter_mut()
+            .find(|e| e.toolbar_id() == Some("st.textpick"))
+            .unwrap();
+        pick.active = true;
+        sort_entries(&mut items, &order);
+        assert_eq!(
+            active_tools(&items).collect::<Vec<_>>(),
+            ["st.qrcode", "st.textpick", "st.demo", "ocr"]
+        );
+        sort_entries(&mut items, &["st.demo".into()]);
         assert_eq!(items[0].plugin.as_ref().unwrap().id, "st.demo");
         assert!(items[..4].iter().all(|item| item.active));
     }

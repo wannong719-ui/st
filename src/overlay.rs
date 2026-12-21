@@ -190,13 +190,19 @@ impl Overlay {
 
     pub fn set_extensions(
         &self,
-        prefs: crate::extensions::Preferences,
+        settings: &crate::settings::Settings,
         plugins: Vec<crate::plugins::Shortcut>,
     ) {
         let state = unsafe { self.state.as_ref() };
-        state
-            .actions
-            .replace(Actions::with_plugins(prefs, state.presentation, plugins).into());
+        state.actions.replace(
+            Actions::with_plugins(
+                settings.extensions,
+                state.presentation,
+                plugins,
+                &settings.toolbar_order,
+            )
+            .into(),
+        );
         state.repaint();
     }
 
@@ -3311,7 +3317,7 @@ mod tests {
         key(VK_F6);
         assert_eq!(request(), None);
         overlay.set_extensions(
-            Default::default(),
+            &Default::default(),
             vec![crate::plugins::Shortcut {
                 icon: crate::plugins::Profile::legacy("st.textpick").icon,
                 id: "st.textpick".into(),
@@ -3394,7 +3400,7 @@ mod tests {
         let manager = crate::plugins::Manager::load()?;
         let mut frame = output::decode_image(&std::fs::read(fixture)?, image::ImageFormat::Png)?;
         let overlay = test_overlay(frame.bounds, frame.bounds, frame.bounds)?;
-        overlay.set_extensions(Default::default(), manager.shortcuts(&Default::default()));
+        overlay.set_extensions(&Default::default(), manager.shortcuts(&Default::default()));
         let (id, _) = overlay.start_text_pick()?;
         overlay.text_pick_ready(
             id,
@@ -3432,8 +3438,8 @@ mod tests {
         };
         let overlay = test_overlay(screen, screen, screen)?;
         overlay.set_extensions(
-            Default::default(),
-            ["st.qrcode", "st.translate"]
+            &Default::default(),
+            ["st.qrcode", "st.translate", "st.textpick"]
                 .map(|id| crate::plugins::Shortcut {
                     icon: crate::plugins::Profile::legacy(id).icon,
                     id: id.into(),
@@ -3450,9 +3456,48 @@ mod tests {
             .layout(&state.selection.borrow(), &state.editor.borrow())
             .unwrap();
         let y = (layout.bar.top + layout.bar.bottom) / 2;
-        let x = (layout.bar.left..layout.bar.right)
-            .find(|&x| layout.button_at(POINT { x, y }) == Some(Action::Plugin(1)))
-            .unwrap();
+        let position = |action| {
+            (layout.bar.left..layout.bar.right)
+                .find(|&x| layout.button_at(POINT { x, y }) == Some(action))
+                .unwrap()
+        };
+        let x = position(Action::Plugin(1));
+        assert!(position(Action::Plugin(2)) < position(Action::Recognize));
+        assert!(position(Action::Recognize) < x && x < position(Action::Plugin(0)));
+        if let Some(path) = std::env::var_os("ST_EXTENSION_TOOLBAR_PREVIEW") {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+            let _apartment = crate::ComApartment;
+            let (surface, target) = output::surface_target(state.frame.width, state.frame.height)?;
+            let renderer = Renderer::from_target(target, &state.frame)?;
+            renderer.draw(
+                &state.frame,
+                &state.selection.borrow(),
+                &state.editor.borrow(),
+                &state.regions,
+                None,
+                state.actions.borrow().clone(),
+            )?;
+            let bar = layout.bar;
+            let mut preview = Frame {
+                bounds: bar,
+                width: (bar.right - bar.left) as u32,
+                height: (bar.bottom - bar.top) as u32,
+                pixels: Vec::new(),
+            };
+            preview
+                .pixels
+                .resize((preview.width * preview.height * 4) as usize, 0);
+            let area = windows::Win32::Graphics::Imaging::WICRect {
+                X: bar.left,
+                Y: bar.top,
+                Width: preview.width as i32,
+                Height: preview.height as i32,
+            };
+            unsafe {
+                surface.CopyPixels(&area, preview.width * 4, &mut preview.pixels)?;
+            }
+            std::fs::write(path, output::png_bytes(&preview)?)?;
+        }
         send_mouse(&overlay, WM_LBUTTONDOWN, x as u16, y as u16);
         send_mouse(&overlay, WM_LBUTTONUP, x as u16, y as u16);
         let mut msg = MSG::default();

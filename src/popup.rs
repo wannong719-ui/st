@@ -3,6 +3,7 @@ pub(crate) mod hint;
 #[cfg(feature = "legacy-tools")]
 pub(crate) mod legacy;
 pub(crate) mod menu;
+pub(crate) mod rounded;
 
 use windows::{
     Win32::{
@@ -225,15 +226,61 @@ impl Canvas<'_> {
     }
 
     pub fn fill(&self, area: [i32; 4], radius: i32, rgb: u32) {
-        let r = self.rect(area);
+        self.fill_pixels(self.rect(area), self.style.px(radius), rgb);
+    }
+
+    fn fill_pixels(&self, r: RECT, radius: i32, rgb: u32) {
+        if radius > 0 && rounded::paint(self.dc, r, radius, rgb, 0).is_ok() {
+            return;
+        }
         unsafe {
             SetDCBrushColor(self.dc, color(rgb));
             if radius == 0 {
                 FillRect(self.dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
             } else {
-                let d = self.style.px(2 * radius);
-                let _ = RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
+                let _ = RoundRect(
+                    self.dc,
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom,
+                    radius * 2,
+                    radius * 2,
+                );
             }
+        }
+    }
+
+    pub(crate) fn button_face(&self, bounds: RECT, bg: u32, focus: bool, border: bool) {
+        let theme = self.style.theme;
+        self.fill_pixels(bounds, 0, theme.bg);
+        if bg == theme.bg && !focus && !border {
+            return;
+        }
+        // Use the physical control bounds for every layer so fractional scaling
+        // doesn't leave one corner clipped or shift the keyboard focus ring.
+        let layer = |inset, color| {
+            let pad = self.style.px(inset);
+            self.fill_pixels(
+                RECT {
+                    left: bounds.left + pad,
+                    top: bounds.top + pad,
+                    right: bounds.right - pad,
+                    bottom: bounds.bottom - pad,
+                },
+                self.style.px(8) - pad,
+                color,
+            );
+        };
+        if focus {
+            layer(0, theme.accent);
+            layer(2, theme.bg);
+            layer(3, bg);
+        } else if border {
+            layer(0, theme.line);
+            layer(1, bg);
+        } else {
+            layer(0, bg);
         }
     }
 
@@ -427,7 +474,6 @@ impl Style {
         let width = ((r.right - r.left) as f32 / self.scale).round() as i32;
         let height = ((r.bottom - r.top) as f32 / self.scale).round() as i32;
         let c = self.draw(item.hDC);
-        c.fill([0, 0, width + 1, height + 1], 0, t.bg);
         let (bg, fg) = if disabled {
             (t.hover, t.tone(0x929aaa, 0x818693))
         } else {
@@ -447,21 +493,12 @@ impl Style {
         };
         let focus =
             item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
-        if focus || matches!(kind, Button::Normal | Button::Delete) {
-            c.fill(
-                [0, 0, width, height],
-                8,
-                if focus { t.accent } else { t.line },
-            );
-            let pad = if focus { 2 } else { 1 };
-            c.fill([pad, pad, width - 2 * pad, height - 2 * pad], 8 - pad, bg);
-            if focus && matches!(kind, Button::Primary | Button::Danger) {
-                c.fill([2, 2, width - 4, height - 4], 6, t.bg);
-                c.fill([3, 3, width - 6, height - 6], 5, bg);
-            }
-        } else {
-            c.fill([0, 0, width, height], 8, bg);
-        }
+        c.button_face(
+            r,
+            bg,
+            focus,
+            matches!(kind, Button::Normal | Button::Delete),
+        );
         let title = String::from_utf16_lossy(&label[..len]);
         let (text, font) = if matches!(kind, Button::Close) {
             ("\u{e711}", Font::Icon)
