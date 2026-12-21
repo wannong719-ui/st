@@ -360,8 +360,17 @@ mod tests {
                 assert_eq!(s.selection.count.get(), 0);
                 let edge = LPARAM(pos(edit, 24).0 - 2);
                 assert_eq!(hit(edit, edge), Some(23));
-                let selected = click(edit, 22, WM_LBUTTONDBLCLK);
-                assert_eq!(selected, (22, 24));
+                // Windows can split “文字” into individual characters depending
+                // on the installed language resources. Check the actual OS token
+                // and require exactly one character when no tokenizer is available.
+                let expected = WordsSegmenter::CreateWithLanguage(&HSTRING::from("zh-Hans"))
+                    .and_then(|s| s.GetTokenAt(&HSTRING::from(row), 4))
+                    .and_then(|w| w.Text())
+                    .map_or_else(|_| "文".to_owned(), |w| w.to_string_lossy());
+                assert!(matches!(expected.as_str(), "文" | "文字"), "{expected:?}");
+                let len = expected.encode_utf16().count();
+                assert_eq!(click(edit, 22, WM_LBUTTONDBLCLK), (22, 22 + len));
+                assert_eq!(s.selection.count.get(), len);
                 assert_eq!(
                     click(edit, 22, WM_LBUTTONDOWN),
                     (18, 18 + row.encode_utf16().count())
