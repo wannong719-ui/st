@@ -1,6 +1,6 @@
 [package]
 name = "st"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -31,6 +31,7 @@ toml = "1"
 rqrr = { version = "0.11", optional = true }
 windows-numerics = "0.3.1"
 windows = { version = "0.62.2", features = [
+    "Data_Text",
     "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
