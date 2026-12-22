@@ -35,7 +35,7 @@ pub(super) fn write(path: &Path, tag: &str, signature: &[u8], bytes: &[u8]) -> R
     Ok(())
 }
 
-fn verify(data: &[u8], current: &Version) -> Result<Option<Vec<u8>>> {
+fn verify(mut data: Vec<u8>, current: &Version) -> Result<Option<Vec<u8>>> {
     let invalid = || Error::new(E_FAIL, "保存的更新不完整或签名无效，请重新检查更新");
     let end = data
         .iter()
@@ -55,7 +55,8 @@ fn verify(data: &[u8], current: &Version) -> Result<Option<Vec<u8>>> {
     }
     let line = format!("{}  st.exe", digest(bytes)?);
     signed_hash(tag, line.as_bytes(), sig).ok_or_else(invalid)?;
-    Ok(Some(bytes.to_vec()))
+    data.drain(..end + 1 + SIGNATURE_BYTES);
+    Ok(Some(data))
 }
 
 pub(super) fn take(path: &Path, current: &Version) -> Result<Option<Vec<u8>>> {
@@ -64,12 +65,12 @@ pub(super) fn take(path: &Path, current: &Version) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let mut data = Vec::new();
-    file.take((MAX_EXE + SIGNATURE_BYTES + 50) as u64)
-        .read_to_end(&mut data)?;
+    let limit = (MAX_EXE + SIGNATURE_BYTES + 50) as u64;
+    let mut data = Vec::with_capacity(file.metadata()?.len().min(limit) as usize + 1);
+    file.take(limit).read_to_end(&mut data)?;
     // Consume before launching so a failed start or rollback never loops.
     fs::remove_file(path)?;
-    verify(&data, current)
+    verify(data, current)
 }
 
 pub fn resume() -> Result<Option<Installed>> {

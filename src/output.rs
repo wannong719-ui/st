@@ -497,41 +497,78 @@ pub fn png_bytes(frame: &Frame) -> Result<Vec<u8>> {
     encode(frame, Format::Png)
 }
 
+fn write_png(
+    frame: &Frame,
+    output: impl Write,
+    compression: png::Compression,
+) -> std::result::Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(output, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(compression);
+    if matches!(compression, png::Compression::Fast) {
+        encoder.set_filter(png::Filter::Adaptive);
+    }
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer_with_size(64 * 1024)?;
+    let mut row = vec![0; frame.width as usize * 4];
+    for source in frame.pixels.chunks_exact(row.len()) {
+        row.copy_from_slice(source);
+        for pixel in row.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        stream.write_all(&row)?;
+    }
+    stream.finish()?;
+    writer.finish()
+}
+
 fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>> {
-    let mut pixels = frame.pixels.clone();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    if frame.width == 0
+        || frame.height == 0
+        || (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            != Some(frame.pixels.len())
+    {
+        return Err(Error::new(E_FAIL, "图片尺寸无效"));
     }
     let mut encoded = Vec::new();
-    use image::ImageEncoder;
     match format {
-        Format::Png => image::codecs::png::PngEncoder::new(&mut encoded).write_image(
-            &pixels,
-            frame.width,
-            frame.height,
-            image::ExtendedColorType::Rgba8,
-        ),
+        Format::Png => {
+            let png_error = |error: png::EncodingError| Error::new(E_FAIL, error.to_string());
+            write_png(frame, &mut encoded, png::Compression::Fast).map_err(png_error)?;
+            // The streaming encoder lacks the whole-image encoder's fallback for noisy images.
+            let raw = frame.pixels.len() + frame.height as usize;
+            if encoded.len() > raw + raw / 1024 + 128 {
+                encoded.clear();
+                write_png(frame, &mut encoded, png::Compression::NoCompression)
+                    .map_err(png_error)?;
+            }
+        }
         Format::Jpeg => {
-            let rgb: Vec<u8> = pixels
+            let rgb: Vec<u8> = frame
+                .pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .flat_map(|pixel| {
                     let alpha = u16::from(pixel[3]);
-                    [pixel[0], pixel[1], pixel[2]].map(|channel| {
+                    [pixel[2], pixel[1], pixel[0]].map(|channel| {
                         ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
                     })
                 })
                 .collect();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92).encode(
-                &rgb,
-                frame.width,
-                frame.height,
-                image::ExtendedColorType::Rgb8,
-            )
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92)
+                .encode(
+                    &rgb,
+                    frame.width,
+                    frame.height,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
         }
     }
-    .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     Ok(encoded)
 }
 
@@ -539,6 +576,51 @@ fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::annotation::{Style, Tool};
+
+    #[test]
+    fn noisy_png_stays_close_to_raw_size_and_roundtrips() -> Result<()> {
+        let mut frame = from_image(image::DynamicImage::new_rgba8(256, 256))?;
+        let mut seed = 23_u32;
+        for byte in &mut frame.pixels {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+        let png = png_bytes(&frame)?;
+        assert!(png.len() < frame.pixels.len() + 1024);
+        assert_eq!(
+            decode_image(&png, image::ImageFormat::Png)?.pixels,
+            frame.pixels
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_preserves_channels_and_flattens_jpeg_on_white() -> Result<()> {
+        let mut frame = Frame {
+            bounds: RECT::default(),
+            width: 3,
+            height: 2,
+            pixels: [9, 22, 200, 255, 255, 0, 11, 0, 0, 255, 51, 128].repeat(2),
+        };
+        let png = png_bytes(&frame)?;
+        assert_eq!(
+            decode_image(&png, image::ImageFormat::Png)?.pixels,
+            frame.pixels
+        );
+        let mut expected = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, 92)
+            .encode(
+                &[200, 22, 9, 255, 255, 255, 153, 255, 127].repeat(2),
+                3,
+                2,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        assert_eq!(encode(&frame, Format::Jpeg)?, expected);
+        frame.pixels.pop();
+        assert!(png_bytes(&frame).is_err());
+        Ok(())
+    }
 
     #[test]
     fn transparent_canvas_exports_straight_alpha_without_chrome() -> Result<()> {

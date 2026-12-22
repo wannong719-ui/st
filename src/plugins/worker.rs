@@ -205,8 +205,8 @@ pub(super) fn request(
     token: HANDLE,
     expected: &Manifest,
     arg: Option<&str>,
-    package: &[u8],
-    data: &[u8],
+    package: Vec<u8>,
+    data: Vec<u8>,
 ) -> Result<Vec<u8>> {
     if data.len() > MAX_INPUT {
         return Err(error("图片过大，请缩小截图范围"));
@@ -226,8 +226,10 @@ pub(super) fn request(
     })?;
     let header = serde_json::to_vec(&(expected, arg)).map_err(error)?;
     pipe.send(&header)?;
-    pipe.send(package)?;
-    pipe.send(data)?;
+    pipe.send(&package)?;
+    drop(package);
+    pipe.send(&data)?;
+    drop(data);
     pipe.deadline = Instant::now() + runtime::TIMEOUT + TRANSFER;
     match pipe.receive(1)?.as_slice() {
         [0] => pipe.receive(runtime::output_limit(arg)),
@@ -261,7 +263,7 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     let bytes = pipe.receive(package::MAX_PACKAGE)?;
     let data = pipe.receive(MAX_INPUT)?;
-    let result = runtime::run_signed(&bytes, &expected, arg.as_deref(), data);
+    let result = runtime::run_signed(bytes, &expected, arg.as_deref(), data);
     pipe.deadline = Instant::now() + TRANSFER;
     match result {
         Ok(reply) => {

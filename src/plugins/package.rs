@@ -11,16 +11,28 @@ pub(super) use crate::signature::{SIGNATURE_BYTES, digest};
 const PUBLIC_KEY: &[u8] = include_bytes!("../../plugin-kit/publisher.blob");
 
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    bounded(std::fs::File::open(path)?, limit)
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    bounded(file, size, limit)
 }
 
-fn bounded(input: impl Read, limit: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    input.take(limit as u64 + 1).read_to_end(&mut buf)?;
-    if buf.len() > limit {
+fn bounded(input: impl Read, size: u64, limit: usize) -> Result<Vec<u8>> {
+    if size > limit as u64 {
         return Err(error("文件超过大小限制"));
     }
+    // Leave room to probe EOF (including the ZIP CRC check) without growing the buffer.
+    let mut buf = Vec::with_capacity(size as usize + 1);
+    input.take(size + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 != size {
+        return Err(error("文件大小与声明不符"));
+    }
     Ok(buf)
+}
+
+fn entry(zip: &mut zip::ZipArchive<impl Read + Seek>, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let file = zip.by_name(name).map_err(error)?;
+    let size = file.size();
+    bounded(file, size, limit)
 }
 
 pub fn verify(data: &[u8], signature: &[u8]) -> Result<()> {
@@ -82,11 +94,8 @@ fn manifest(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Manifest> {
     if zip.len() != 3 {
         return Err(error("插件包文件数量错误"));
     }
-    let raw = bounded(zip.by_name("manifest.json").map_err(error)?, 8192)?;
-    let sig = bounded(
-        zip.by_name("signature.sig").map_err(error)?,
-        SIGNATURE_BYTES,
-    )?;
+    let raw = entry(zip, "manifest.json", 8192)?;
+    let sig = entry(zip, "signature.sig", SIGNATURE_BYTES)?;
     verify(&raw, &sig)?;
     let entry: Manifest = serde_json::from_slice(&raw).map_err(error)?;
     validate(&entry)?;
@@ -108,7 +117,7 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
     if expected.is_some_and(|r| r.manifest != manifest) {
         return Err(error("插件元数据不匹配"));
     }
-    let exe = bounded(zip.by_name("plugin.exe").map_err(error)?, MAX_PACKAGE)?;
+    let exe = entry(&mut zip, "plugin.exe", MAX_PACKAGE)?;
     if digest(&exe)? != manifest.executable_sha256 {
         return Err(error("插件程序校验失败"));
     }
@@ -124,4 +133,17 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
         return Err(error("需要 Windows x64 可执行文件"));
     }
     Ok((manifest, exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_complete_entries_within_limit() {
+        assert_eq!(bounded(&b"abc"[..], 3, 3).unwrap(), b"abc");
+        assert!(bounded(&b"ab"[..], 3, 3).is_err());
+        assert!(bounded(&b"abcd"[..], 3, 3).is_err());
+        assert!(bounded(std::io::empty(), u64::MAX, 3).is_err());
+    }
 }

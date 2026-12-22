@@ -211,6 +211,10 @@ pinned = false
 cargo test --release --locked -- --include-ignored --test-threads=1
 ```
 
+## Star 历史
+
+[![ST 的 GitHub Star 数量随时间的变化](https://api.star-history.com/svg?repos=wannong719-ui/st&type=date&legend=top-left)](https://www.star-history.com/?repos=wannong719-ui%2Fst&type=date&legend=top-left)
+
 ## 许可证
 
 本项目采用 [Apache License 2.0](LICENSE)。
