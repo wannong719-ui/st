@@ -134,6 +134,7 @@ enum CaptureMode {
 enum HostEvent {
     StartCapture,
     PastePin,
+    PinHotkey,
     TranslateSelection,
     CaptureMode(CaptureMode),
     ShowSettings,
@@ -159,7 +160,9 @@ enum HostEvent {
     #[cfg(feature = "legacy-tools")]
     TranslateClipboard,
     TranslateOcr(ocr::TranslationRequest),
-    ConfigureTranslation,
+    ConfigurePlugin(String),
+    ExtractWatermark(Arc<Frame>),
+    RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
     RetryTranslation(ocr::PluginWindow, Arc<Frame>),
     #[cfg(feature = "legacy-tools")]
     TranslationCommand {
@@ -429,6 +432,7 @@ struct App {
     plugin_updates: plugin_updates::Updates,
     catalog_status: String,
     pending_plugin: Option<PluginJob>,
+    auto_output: Option<(usize, Arc<Frame>)>,
     translation_queue: VecDeque<ocr::TranslationRequest>,
     plugin_window: Option<ocr::PluginWindow>,
     selection_progress: Option<selection::Progress>,
@@ -640,6 +644,7 @@ impl App {
                 plugin_updates: Default::default(),
                 catalog_status: String::new(),
                 pending_plugin: None,
+                auto_output: None,
                 translation_queue: VecDeque::new(),
                 plugin_window: None,
                 selection_progress: None,
@@ -725,6 +730,17 @@ impl App {
                     match event {
                         HostEvent::StartCapture => self.start_capture(),
                         HostEvent::PastePin => self.pin_from_clipboard(),
+                        HostEvent::PinHotkey => {
+                            if let Some(overlay) = &self.overlay
+                                && !overlay.is_canvas()
+                            {
+                                if self.auto_output.is_none() {
+                                    overlay.pin_selection();
+                                }
+                            } else if self.pending.is_none() {
+                                self.pin_from_clipboard();
+                            }
+                        }
                         HostEvent::TranslateSelection => self.translate_selection(),
                         HostEvent::CaptureMode(mode) => self.start_capture_with(mode),
                         HostEvent::ShowSettings => self.show_settings(settings::Page::General),
@@ -757,12 +773,16 @@ impl App {
                         }
                         #[cfg(feature = "legacy-tools")]
                         HostEvent::TranslateClipboard => self.translate_clipboard(),
-                        HostEvent::ConfigureTranslation => {
+                        HostEvent::ExtractWatermark(frame) => self.extract_watermark(frame),
+                        HostEvent::ConfigurePlugin(id) => {
                             self.plugin_task(
                                 PluginActivity::Background,
-                                "正在读取 AI 翻译设置…",
-                                |m| m.open_editor("st.translate"),
+                                "正在读取插件设置…",
+                                move |m| m.open_editor(&id),
                             );
+                        }
+                        HostEvent::RetryImage(window, id, source, index) => {
+                            self.retry_image(window, id, source, index);
                         }
                         HostEvent::RetryTranslation(window, frame) => {
                             if let Err(error) = self.retry_translation(window, frame) {
@@ -967,6 +987,13 @@ impl App {
         if overlay.hwnd().0 as isize != window {
             return;
         }
+        if let Some((pending, _)) = &mut self.auto_output {
+            if action == 0 {
+                *pending = 0;
+                self.overlay = None;
+            }
+            return;
+        }
         if action == 0 {
             self.overlay = None;
             return;
@@ -1088,9 +1115,35 @@ impl App {
             let Some(image) = image else {
                 return Ok(false);
             };
+            if matches!(action, COPY_SELECTION | SAVE_SELECTION | PIN_SELECTION)
+                && let Some(values) = self.plugins.auto_watermark(&self.options.borrow())?
+            {
+                if self.pending_plugin.is_some() {
+                    return Err(Error::new(E_FAIL, "正在处理其他插件任务，请稍后再试"));
+                }
+                let original = Arc::new(image);
+                let source = original.clone();
+                let task = self
+                    .spawn_plugin_task(move |manager| {
+                        let output = manager.apply_watermark(&source, &values)?;
+                        Ok(plugins::Outcome::Image(String::new(), output, None))
+                    })
+                    .ok_or_else(|| Error::new(E_FAIL, "无法启动自动水印，已取消输出"))?;
+                self.pending_plugin = Some(PluginJob {
+                    task,
+                    activity: PluginActivity::Row(plugins::WATERMARK.into(), "正在添加水印…"),
+                    editor_owner: None,
+                    comparison: None,
+                });
+                self.auto_output = Some((action, original));
+                unsafe {
+                    let _ = EnableWindow(overlay.hwnd(), false);
+                }
+                return Ok(false);
+            }
             match action {
                 COPY_SELECTION => {
-                    self.copy_image(&image)?;
+                    clipboard::copy_image(self.hwnd, &image)?;
                     self.record_history(&image, "复制");
                     Ok(true)
                 }
@@ -1137,17 +1190,55 @@ impl App {
         }
     }
 
-    fn copy_image(&self, image: &Frame) -> Result<()> {
-        clipboard::copy_selection(
-            self.hwnd,
-            image,
-            RECT {
-                left: 0,
-                top: 0,
-                right: image.width as i32,
-                bottom: image.height as i32,
-            },
-        )
+    fn finish_auto_output(
+        &mut self,
+        action: usize,
+        original: &Frame,
+        outcome: Result<plugins::Outcome>,
+    ) {
+        if action == 0 {
+            return;
+        }
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        let owner = overlay.hwnd();
+        unsafe {
+            let _ = EnableWindow(owner, true);
+        }
+        let result = (|| -> Result<bool> {
+            let plugins::Outcome::Image(_, image, _) = outcome? else {
+                return Err(Error::new(E_FAIL, "未收到水印图片"));
+            };
+            let source = match action {
+                COPY_SELECTION => {
+                    clipboard::copy_image(self.hwnd, &image)?;
+                    "复制"
+                }
+                SAVE_SELECTION => {
+                    let options = self.options.borrow().clone();
+                    if !output::save_image(owner, &image, options.format, &options.save_directory)?
+                    {
+                        return Ok(false);
+                    }
+                    "保存"
+                }
+                PIN_SELECTION => {
+                    pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
+                    "贴图"
+                }
+                _ => return Ok(false),
+            };
+            self.record_history(original, source);
+            Ok(true)
+        })();
+        if !matches!(result, Ok(true)) {
+            let _ = overlay.focus();
+            if let Err(e) = result {
+                report_error(Some(owner), "自动水印未完成，未输出截图", &e);
+            }
+            self.overlay = Some(overlay);
+        }
     }
 
     fn capture_busy(&self) -> bool {
@@ -1232,7 +1323,7 @@ impl App {
         }
         let image = scroll.image().clone();
         let result = match action {
-            scroll_capture::COPY => self.copy_image(&image).map(|()| true),
+            scroll_capture::COPY => clipboard::copy_image(self.hwnd, &image).map(|()| true),
             scroll_capture::SAVE => {
                 let options = self.options.borrow().clone();
                 output::save_image(
@@ -1410,7 +1501,7 @@ impl App {
         }
         let image = history.load(index)?;
         match action {
-            Action::Copy => self.copy_image(&image),
+            Action::Copy => clipboard::copy_image(self.hwnd, &image),
             Action::Pin => {
                 self.pin_image(image);
                 Ok(())
@@ -1531,10 +1622,10 @@ impl App {
     }
 
     fn pin_from_clipboard(&self) {
-        match clipboard::read_image(self.hwnd) {
-            Ok(Some(frame)) => self.pin_image(frame),
-            Ok(None) => self.notify("剪贴板中没有可贴出的图片"),
-            Err(error) => report_error(Some(self.hwnd), "无法读取剪贴板图片", &error),
+        match pin::paste(self.instance, self.hwnd, self.options.clone()) {
+            Ok(true) => self.raise_overlay(),
+            Ok(false) => self.notify("剪贴板中没有可贴出的图片"),
+            Err(error) => report_error(Some(self.hwnd), "贴图失败", &error),
         }
     }
 
@@ -1550,18 +1641,19 @@ impl App {
             self.notify("正在识别文字");
             return;
         }
-        let (sender, receiver) = channel();
-        let owner = self.hwnd.0 as usize;
         let manager = self.plugins.clone();
         let engine = manager.recognition(&self.options.borrow());
         let frame = Arc::new(frame);
         let window = if translate {
             None
         } else {
-            let mut view = ocr::View::plain(self.options.borrow().appearance.light());
-            view.image = Some(frame.clone());
-            view.translate = manager.can_translate(&self.options.borrow())
-                || (cfg!(feature = "legacy-tools") && self.options.borrow().extensions.translation);
+            let view = ocr::View::recognition(
+                self.options.borrow().appearance.light(),
+                frame.clone(),
+                manager.can_translate(&self.options.borrow())
+                    || (cfg!(feature = "legacy-tools")
+                        && self.options.borrow().extensions.translation),
+            );
             match ocr::PluginWindow::open(
                 self.instance,
                 self.hwnd,
@@ -1576,27 +1668,12 @@ impl App {
                 }
             }
         };
-        match std::thread::Builder::new()
-            .name("offline-ocr".to_owned())
-            .spawn(move || {
-                let result = ocr::recognize_content(&frame, |frame| engine.text(&manager, frame));
-                if sender.send(result).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(owner as *mut _)),
-                            WM_OCR_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            }) {
-            Ok(worker) => {
-                self.pending_ocr = Some(OcrJob {
-                    task: Pending { receiver, worker },
-                    window,
-                })
-            }
+        match self.background_task(
+            "offline-ocr",
+            WM_OCR_READY,
+            Box::new(move || ocr::recognize_content(&frame, |frame| engine.text(&manager, frame))),
+        ) {
+            Ok(task) => self.pending_ocr = Some(OcrJob { task, window }),
             Err(error) => report_error(
                 Some(self.hwnd),
                 "无法启动文字识别",
@@ -1712,10 +1789,7 @@ impl App {
         let _ = task.worker.join();
         if let Some(window) = window {
             let display = match result {
-                Ok(text) if text.trim().is_empty() => {
-                    window.complete("未识别到文字，请框选更清晰的区域。", false)
-                }
-                Ok(text) => window.complete(&text, true),
+                Ok(text) => window.text_result(&text),
                 Err(err) => window.complete(&user_message(&err), false),
             };
             if let Err(err) = display {
@@ -1738,7 +1812,13 @@ impl App {
     fn pin_image(&self, frame: Frame) {
         if let Err(error) = pin::show(self.instance, self.hwnd, frame, true, self.options.clone()) {
             report_error(Some(self.hwnd), "贴图失败", &error);
-        } else if let Some(overlay) = &self.overlay {
+        } else {
+            self.raise_overlay();
+        }
+    }
+
+    fn raise_overlay(&self) {
+        if let Some(overlay) = &self.overlay {
             unsafe {
                 let _ = SetWindowPos(
                     overlay.hwnd(),
@@ -1865,7 +1945,52 @@ impl App {
         }
     }
 
+    fn extract_watermark(&mut self, frame: Arc<Frame>) {
+        if !self
+            .plugins
+            .enabled(plugins::WATERMARK, &self.options.borrow())
+            || self.pending_plugin.is_some()
+        {
+            self.notify("请启用水印插件并等待当前插件任务完成");
+            return;
+        }
+        let view = ocr::View::plain(self.options.borrow().appearance.light());
+        match ocr::PluginWindow::open(
+            self.instance,
+            self.hwnd,
+            "提取隐藏水印",
+            "正在读取原图中的隐藏水印…",
+            view,
+        ) {
+            Ok(window) => {
+                self.plugin_task(
+                    PluginActivity::Row(plugins::WATERMARK.into(), "提取中…"),
+                    "正在提取隐藏水印…",
+                    move |manager| manager.extract_watermark(&frame),
+                );
+                if self.pending_plugin.is_some() {
+                    self.plugin_window = Some(window);
+                }
+            }
+            Err(e) => report_error(Some(self.hwnd), "提取隐藏水印失败", &e),
+        }
+    }
+
     fn run_plugin(&mut self, id: String, frame: Frame) -> Result<()> {
+        if self.plugins.outputs_image(&id)
+            && self.plugins.configurable(&id)
+            && self.plugins.enabled(&id, &self.options.borrow())
+            && let Some(editor) = self.plugins.preview_editor(&id)?
+        {
+            return ocr::edit_image(
+                self.instance,
+                self.hwnd,
+                self.plugins.clone(),
+                editor,
+                frame,
+                self.options.clone(),
+            );
+        }
         let progress = if id == "st.translate" {
             "正在识别选区文字并翻译，请稍候…"
         } else {
@@ -1874,12 +1999,40 @@ impl App {
         let plugin_id = id.clone();
         let engine = self.plugins.recognition(&self.options.borrow());
         let frame = Arc::new(frame);
-        let image = (matches!(id.as_str(), "st.textpick" | "st.translate")
-            || self.plugins.is_engine(&id))
-        .then(|| frame.clone());
-        self.run_plugin_window(&plugin_id, progress, image, move |manager| {
+        self.run_plugin_window(&plugin_id, progress, Some(frame.clone()), move |manager| {
             manager.run(&id, &frame, engine)
         })
+    }
+
+    fn retry_image(
+        &mut self,
+        window: ocr::PluginWindow,
+        id: String,
+        source: Arc<Frame>,
+        index: u32,
+    ) {
+        let message = if self.pending_plugin.is_some() {
+            "已有插件任务正在运行，请稍后重试。"
+        } else if !self.plugins.outputs_image(&id)
+            || !self.plugins.enabled(&id, &self.options.borrow())
+        {
+            "图片插件不可用，请检查扩展管理。"
+        } else {
+            let engine = self.plugins.recognition(&self.options.borrow());
+            self.plugin_task(
+                PluginActivity::Row(id.clone(), "处理中…"),
+                "正在重新生成图片…",
+                move |manager| manager.run_variant(&id, &source, engine, index),
+            );
+            if self.pending_plugin.is_some() {
+                self.plugin_window = Some(window);
+                return;
+            }
+            "无法启动图片插件，请稍后重试。"
+        };
+        if let Err(e) = window.complete(message, false) {
+            report_error(Some(self.hwnd), "无法重新生成图片", &e);
+        }
     }
 
     fn retry_translation(&mut self, window: ocr::PluginWindow, frame: Arc<Frame>) -> Result<()> {
@@ -1920,15 +2073,7 @@ impl App {
             return Err(Error::new(E_FAIL, "插件已停用，请在扩展管理中启用"));
         }
         let name = self.plugins.plugin_name(id)?;
-        let mut view = ocr::View::plain(self.options.borrow().appearance.light());
-        view.image = image;
-        view.translate = (id == "st.textpick" || self.plugins.is_engine(id))
-            && self.plugins.can_translate(&self.options.borrow());
-        if id == "st.translate" {
-            view.label = "翻译结果";
-            view.image_translation = view.image.is_some() && self.plugins.configurable(id);
-            view.translate = view.image_translation;
-        }
+        let view = ocr::View::plugin(&self.plugins, &self.options.borrow(), id, image);
         let window = ocr::PluginWindow::open(self.instance, self.hwnd, &name, progress, view)?;
         self.plugin_task(PluginActivity::Row(id.into(), "运行中…"), progress, job);
         if self.pending_plugin.is_some() {
@@ -1991,21 +2136,27 @@ impl App {
         &self,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> std::io::Result<Pending<T>> {
+        self.background_task("st-plugin", WM_PLUGIN_READY, Box::new(job))
+    }
+
+    // Share thread setup and panic handling across different job closures.
+    #[inline(never)]
+    fn background_task<T: Send + 'static>(
+        &self,
+        name: &str,
+        message: u32,
+        job: Box<dyn FnOnce() -> Result<T> + Send>,
+    ) -> std::io::Result<Pending<T>> {
         let (sender, receiver) = channel();
         let host = self.hwnd.0 as usize;
         let worker = std::thread::Builder::new()
-            .name("st-plugin".into())
+            .name(name.into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    .unwrap_or_else(|_| Err(Error::new(E_FAIL, "插件任务意外中止")));
+                    .unwrap_or_else(|_| Err(Error::new(E_FAIL, "后台任务意外中止")));
                 if sender.send(result).is_ok() {
                     unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(host as _)),
-                            WM_PLUGIN_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        let _ = PostMessageW(Some(HWND(host as _)), message, WPARAM(0), LPARAM(0));
                     }
                 }
             })?;
@@ -2065,6 +2216,11 @@ impl App {
             return;
         };
         let pending = self.pending_plugin.take().unwrap();
+        if let Some((action, original)) = self.auto_output.take() {
+            self.finish_auto_output(action, &original, outcome);
+            self.sync_settings();
+            return;
+        }
         if let Some(request) = pending.comparison {
             self.plugin_status.clear();
             request.complete(outcome);
@@ -2114,13 +2270,6 @@ impl App {
                 }
                 self.update_plugins(manager);
             }
-            Ok(plugins::Outcome::TranslationSource(source)) => {
-                if let Some(w) = window
-                    && let Err(e) = w.compare(&source)
-                {
-                    report_error(Some(owner), "无法显示对照翻译", &e);
-                }
-            }
             Ok(plugins::Outcome::Translation { .. }) => {
                 // Comparison jobs are consumed by their originating window above.
                 log_error("翻译窗口已关闭", &Error::new(E_FAIL, "缺少翻译请求"));
@@ -2134,8 +2283,8 @@ impl App {
             }
             Ok(plugins::Outcome::Editor(editor)) => {
                 drop(window);
-                let from_capture =
-                    editor.id == "st.translate" && (!selection || self.overlay.is_some());
+                let from_capture = self.plugins.outputs_image(&editor.id)
+                    || (editor.id == "st.translate" && (!selection || self.overlay.is_some()));
                 if from_capture
                     && let Some(panel) = &self.settings_window
                     && panel.editing_plugin()
@@ -2197,19 +2346,27 @@ impl App {
                     self.notify(&message);
                 }
             }
+            Ok(plugins::Outcome::Image(name, image, variation)) => {
+                if let Some(w) = window
+                    && let Err(e) = w.show_image(
+                        self.instance,
+                        self.hwnd,
+                        &name,
+                        image,
+                        self.options.clone(),
+                        variation,
+                    )
+                {
+                    report_error(Some(owner), "无法预览图片", &e);
+                }
+            }
             Ok(plugins::Outcome::Text(name, text)) => {
-                let ready = !text.trim().is_empty();
-                let message = if ready {
-                    &text
-                } else {
-                    "未识别到内容。请框选清晰的文字或图案后重试。"
-                };
                 let result = match window {
-                    Some(w) => w.complete(message, ready),
+                    Some(w) => w.text_result(&text),
                     None => ocr::show_result(
                         self.instance,
                         self.hwnd,
-                        message,
+                        &text,
                         self.options.borrow().appearance.light(),
                         &name,
                     ),
@@ -2469,8 +2626,22 @@ impl App {
                 }
                 return;
             }
+            Request::ExtractWatermark => {
+                if self
+                    .plugins
+                    .enabled(plugins::WATERMARK, &self.options.borrow())
+                {
+                    match output::open_image(hwnd) {
+                        Ok(Some(frame)) => self.extract_watermark(Arc::new(frame)),
+                        Ok(None) => {}
+                        Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
+                    }
+                }
+                return;
+            }
             Request::PluginImage(id) => {
                 if id != "st.textpick"
+                    && !self.plugins.outputs_image(&id)
                     && self.plugins.configurable(&id)
                     && !matches!(plugins::configuration::load(&id), Ok(Some(_)))
                 {
@@ -2902,7 +3073,7 @@ unsafe extern "system" fn host_proc(
                 }
                 HostEvent::StartCapture
             }
-            WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PastePin,
+            WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PinHotkey,
             WM_HOTKEY if wparam.0 == HOTKEY_HISTORY as usize => HostEvent::ShowHistory,
             WM_HOTKEY if wparam.0 == HOTKEY_SELECTION as usize => HostEvent::TranslateSelection,
             WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,

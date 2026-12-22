@@ -535,7 +535,7 @@ fn capture_translation_setup_keeps_image_and_retries_in_place() -> Result<()> {
             click(CONFIGURE);
             assert!(matches!(
                 next(),
-                Some(crate::HostEvent::ConfigureTranslation)
+                Some(crate::HostEvent::ConfigurePlugin(id)) if id == "st.translate"
             ));
             assert!(next().is_none());
             for ready in [false, true] {
@@ -548,7 +548,7 @@ fn capture_translation_setup_keeps_image_and_retries_in_place() -> Result<()> {
                 assert!(next().is_none());
                 assert!(!visible(RETRY));
                 if ready {
-                    window.compare("Hello world")?;
+                    window.text_result("Hello world")?;
                 } else {
                     window.needs_setup(None)?;
                     assert!(visible(RETRY));
@@ -609,6 +609,91 @@ fn capture_translation_setup_keeps_image_and_retries_in_place() -> Result<()> {
             }));
             assert_eq!(s.translation.label(SOURCE), "自动检测");
             DestroyWindow(hwnd)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn image_result_actions_keep_original_for_retry() -> Result<()> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+    register(instance)?;
+    let original = Arc::new(crate::output::from_image(
+        ::image::DynamicImage::new_rgba8(640, 360),
+    )?);
+    let result = if let Some(fixture) = std::env::var_os("ST_WATERMARK_FIXTURE") {
+        crate::output::decode_image(&std::fs::read(fixture)?, ::image::ImageFormat::Png)?
+    } else {
+        (*original).clone()
+    };
+    for light in [true, false] {
+        let mut view = View::plain(light);
+        view.image_source = Some(("st.watermark".into(), original.clone()));
+        let variation = if light { None } else { Some(4) };
+        view.set_output(result.clone(), Default::default(), variation);
+        assert_eq!(view.actions.as_ref().unwrap().output.pixels, result.pixels);
+        assert!(
+            view.image
+                .as_ref()
+                .unwrap()
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+        let hwnd = create(
+            instance,
+            HWND::default(),
+            "添加水印",
+            "",
+            view,
+            Phase::Ready,
+            true,
+        )?;
+        unsafe {
+            let s = state(hwnd).unwrap();
+            let child = |id| GetDlgItem(Some(hwnd), id as i32);
+            assert!(child(EDIT).is_err() && child(LAYOUT).is_err());
+            assert_eq!(child(SHUFFLE).is_ok(), variation.is_some());
+            let mut prev = i32::MIN;
+            for id in [IMAGE_SETTINGS, REGENERATE, SHUFFLE, PIN_IMAGE, SAVE, COPY] {
+                if id == SHUFFLE && variation.is_none() {
+                    continue;
+                }
+                let mut rect = RECT::default();
+                GetWindowRect(child(id)?, &mut rect)?;
+                assert!(rect.left > prev && rect.right > rect.left);
+                prev = rect.right;
+            }
+            export_result(hwnd, "watermark", light, "")?;
+            let click = |id| SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(id)), None);
+            click(LARGER);
+            assert!(!s.zoom.fitted());
+            click(FIT);
+            assert!(s.zoom.fitted());
+            click(IMAGE_SETTINGS);
+            let next = || crate::HOST_EVENTS.with_borrow_mut(|q| q.pop_front());
+            assert!(
+                matches!(next(),Some(crate::HostEvent::ConfigurePlugin(id)) if id=="st.watermark")
+            );
+            click(if variation.is_some() {
+                SHUFFLE
+            } else {
+                REGENERATE
+            });
+            click(REGENERATE);
+            let Some(crate::HostEvent::RetryImage(pending, id, source, index)) = next() else {
+                panic!()
+            };
+            assert_eq!(id, "st.watermark");
+            assert_eq!(index, if variation.is_some() { 5 } else { 0 });
+            assert!(Arc::ptr_eq(&source, &original));
+            assert!(next().is_none() && !IsWindowEnabled(child(REGENERATE)?).as_bool());
+            SendMessageW(hwnd, WM_CLOSE, None, None);
+            drop(pending);
+            assert!(!IsWindow(Some(hwnd)).as_bool());
         }
     }
     Ok(())

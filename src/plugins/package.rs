@@ -69,6 +69,16 @@ pub(super) fn compatible(m: &Manifest) -> bool {
     m.min_st_version <= semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
 
+pub(super) fn valid_output(id: &str, category: super::Category, output: &str) -> bool {
+    output == "text"
+        || (output == "image"
+            && category == super::Category::Extension
+            && !matches!(
+                id,
+                "st.translate" | "st.textpick" | "st.qrcode" | super::PADDLE
+            ))
+}
+
 pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     validate_info(
         &manifest.id,
@@ -88,7 +98,7 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         || manifest.platform != "windows-x86_64"
         || manifest.api_version != 3
         || manifest.mode != "once"
-        || manifest.output != "text"
+        || !valid_output(&manifest.id, manifest.profile().category, &manifest.output)
         || manifest.input != if translation { "text" } else { "image" }
         || manifest.entrypoints
             != if translation {
@@ -103,7 +113,10 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         return Err(error("插件与当前 ST 版本、系统架构或插件协议不兼容"));
     }
     if let Some(value) = &manifest.settings {
-        super::configuration::Schema::parse(&serde_json::to_vec(value).map_err(error)?)?;
+        super::configuration::Schema::parse(
+            &serde_json::to_vec(value).map_err(error)?,
+            manifest.output == "image",
+        )?;
     }
     Ok(())
 }

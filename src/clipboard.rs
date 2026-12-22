@@ -6,7 +6,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
 use std::io::Cursor;
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL, HWND, RECT},
+        Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL, HWND},
         Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER},
         System::{
             DataExchange::*,
@@ -278,26 +278,24 @@ fn decode_dib(bytes: &[u8]) -> Result<Frame> {
         .and_then(from_image)
 }
 
-pub fn copy_selection(owner: HWND, frame: &Frame, region: RECT) -> Result<()> {
-    let width = region.right - region.left;
-    let height = region.bottom - region.top;
-    if width <= 0
-        || height <= 0
-        || region.left < 0
-        || region.top < 0
-        || region.right > frame.width as i32
-        || region.bottom > frame.height as i32
-    {
-        return Err(Error::new(E_FAIL, "Selection is outside the screenshot"));
-    }
+// A composed frame already contains the crop. Its bounds locate it on the
+// desktop (possibly at negative coordinates), never inside the pixel buffer.
+fn image_dib(frame: &Frame) -> Result<HGLOBAL> {
+    let size = frame
+        .width
+        .checked_mul(frame.height)
+        .and_then(|n| n.checked_mul(4));
+    let Some(size) = size.filter(|&n| n != 0 && n as usize == frame.pixels.len()) else {
+        return Err(Error::new(E_FAIL, "图片尺寸与像素数据不匹配"));
+    };
     let header = BITMAPV5HEADER {
         bV5Size: size_of::<BITMAPV5HEADER>() as u32,
-        bV5Width: width,
-        bV5Height: -height,
+        bV5Width: frame.width as i32,
+        bV5Height: -(frame.height as i32),
         bV5Planes: 1,
         bV5BitCount: 32,
         bV5Compression: BI_BITFIELDS,
-        bV5SizeImage: (width as u32) * (height as u32) * 4,
+        bV5SizeImage: size,
         bV5RedMask: 0x00ff0000,
         bV5GreenMask: 0x0000ff00,
         bV5BlueMask: 0x000000ff,
@@ -318,17 +316,17 @@ pub fn copy_selection(owner: HWND, frame: &Frame, region: RECT) -> Result<()> {
             return Err(error);
         }
         destination.cast::<BITMAPV5HEADER>().write(header);
-        let row_bytes = width as usize * 4;
-        let destination = destination.add(size_of::<BITMAPV5HEADER>());
-        for row in 0..height as usize {
-            let offset =
-                ((region.top as usize + row) * frame.width as usize + region.left as usize) * 4;
-            frame.pixels[offset..offset + row_bytes]
-                .as_ptr()
-                .copy_to_nonoverlapping(destination.add(row * row_bytes), row_bytes);
-        }
+        destination
+            .add(size_of::<BITMAPV5HEADER>())
+            .copy_from_nonoverlapping(frame.pixels.as_ptr(), frame.pixels.len());
         let _ = GlobalUnlock(memory);
+        Ok(memory)
+    }
+}
 
+pub fn copy_image(owner: HWND, frame: &Frame) -> Result<()> {
+    let memory = image_dib(frame)?;
+    unsafe {
         let result = open_clipboard(owner).and_then(|_| {
             let written = EmptyClipboard()
                 .and_then(|_| SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(memory.0))));
@@ -366,34 +364,47 @@ mod tests {
     }
 
     #[test]
-    fn decodes_our_top_down_dibv5_header_and_alpha() -> Result<()> {
-        let header = BITMAPV5HEADER {
-            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
-            bV5Width: 1,
-            bV5Height: -2,
-            bV5Planes: 1,
-            bV5BitCount: 32,
-            bV5Compression: BI_BITFIELDS,
-            bV5SizeImage: 8,
-            bV5RedMask: 0x00ff0000,
-            bV5GreenMask: 0x0000ff00,
-            bV5BlueMask: 0x000000ff,
-            bV5AlphaMask: 0xff000000,
-            bV5CSType: LCS_sRGB.0 as u32,
-            ..Default::default()
-        };
-        let mut dib = unsafe {
-            std::slice::from_raw_parts(
-                (&header as *const BITMAPV5HEADER).cast::<u8>(),
-                size_of::<BITMAPV5HEADER>(),
-            )
+    fn copied_dib_preserves_pixels_and_alpha_at_any_desktop_origin() -> Result<()> {
+        use windows::Win32::Foundation::RECT;
+        for (left, top) in [(0, 0), (720, 384), (-1920, -120)] {
+            let frame = Frame {
+                bounds: RECT {
+                    left,
+                    top,
+                    right: left + 1,
+                    bottom: top + 2,
+                },
+                width: 1,
+                height: 2,
+                pixels: vec![0, 0, 255, 255, 255, 0, 0, 80],
+            };
+            // Exercise the real clipboard payload without replacing the user's clipboard.
+            let memory = image_dib(&frame)?;
+            let decoded = unsafe {
+                let data = GlobalLock(memory).cast::<u8>();
+                assert!(!data.is_null());
+                let len = size_of::<BITMAPV5HEADER>() + frame.pixels.len();
+                let result = decode_dib(std::slice::from_raw_parts(data, len));
+                let _ = GlobalUnlock(memory);
+                let _ = GlobalFree(Some(memory));
+                result?
+            };
+            assert_eq!((decoded.width, decoded.height), (1, 2));
+            assert_eq!(decoded.pixels, frame.pixels);
         }
-        .to_vec();
-        let pixels = [0, 0, 255, 255, 255, 0, 0, 80];
-        dib.extend_from_slice(&pixels);
-        let frame = decode_dib(&dib)?;
-        assert_eq!((frame.width, frame.height), (1, 2));
-        assert_eq!(frame.pixels, pixels);
         Ok(())
+    }
+
+    #[test]
+    fn invalid_image_sizes_are_rejected_before_copy() {
+        for (width, height) in [(0, 0), (1, 2), (u32::MAX, 2), (1 << 30, 1)] {
+            let frame = Frame {
+                bounds: Default::default(),
+                width,
+                height,
+                pixels: vec![0; 4],
+            };
+            assert!(image_dib(&frame).is_err());
+        }
     }
 }

@@ -1,7 +1,10 @@
 pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
+mod layers;
 mod package;
+mod reusable;
+pub(crate) use layers::WATERMARK;
 mod protocol;
 use protocol::{Request, Translation};
 mod recognition;
@@ -232,6 +235,7 @@ fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
 
 #[derive(Clone, Default)]
 pub struct Manager {
+    layers: std::sync::Arc<layers::Cache>,
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
@@ -291,7 +295,7 @@ fn fetch_catalog(
     let fetch = |name: &str, limit| {
         get(
             "raw.githubusercontent.com",
-            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3/{name}"),
+            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/{name}"),
             limit,
         )
     };
@@ -312,10 +316,10 @@ pub enum Command {
 pub enum Outcome {
     Updated(Manager, String),
     Text(String, String),
+    Image(String, Frame, Option<u32>),
     Selection(Option<String>),
     Layout(usize, Result<LayoutReply>),
     TranslationSetup,
-    TranslationSource(String),
     Translation {
         text: String,
         detected_source: Option<String>,
@@ -368,6 +372,7 @@ impl Manager {
         if self.access_error.is_none() {
             updated.catalog = std::mem::take(&mut self.catalog);
         }
+        updated.layers = Default::default();
         *self = updated;
     }
 
@@ -421,6 +426,14 @@ impl Manager {
             return local.plugins.get(id).map(development::Plugin::profile);
         }
         self.installed.get(id).map(Manifest::profile)
+    }
+
+    pub fn outputs_image(&self, id: &str) -> bool {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.plugins.get(id).and_then(|p| p.output.as_deref()) == Some("image");
+        }
+        self.installed.get(id).is_some_and(|m| m.output == "image")
     }
 
     pub fn is_engine(&self, id: &str) -> bool {
@@ -737,11 +750,23 @@ impl Manager {
     }
 
     pub fn run(&self, id: &str, frame: &Frame, engine: Recognition) -> Result<Outcome> {
+        self.run_variant(id, frame, engine, 0)
+    }
+
+    pub fn run_variant(
+        &self,
+        id: &str,
+        frame: &Frame,
+        engine: Recognition,
+        index: u32,
+    ) -> Result<Outcome> {
         let name = self.plugin_name(id)?;
+        let image = self.outputs_image(id);
+        let mut variation = None;
         let values = if self.configurable(id) {
             let values = match configuration::load(id)? {
                 Some(values) => values,
-                None if matches!(id, "st.textpick" | "st.translate") => {
+                None if image || matches!(id, "st.textpick" | "st.translate") => {
                     configuration::Values::new()
                 }
                 None => return self.open_editor(id),
@@ -762,19 +787,57 @@ impl Manager {
                     Some(text) => text,
                     None => crate::ocr::recognize(frame)?,
                 };
-                return Ok(Outcome::TranslationSource(source));
+                return Ok(Outcome::Text(name, source));
             }
             if id == "st.textpick"
                 && let Some(original) = engine.text(self, frame)?
             {
                 return Ok(Outcome::Text(name, original));
             }
-            self.schema(id)?.prepare(&values)?
+            let schema = self.schema(id)?;
+            let mut prepared = schema.prepare(&values)?;
+            variation = schema.apply_variation(&mut prepared, index);
+            prepared
         } else {
             configuration::Values::new()
         };
-        let data = Request::Image(output::png_bytes(frame)?).encode(&values)?;
-        Ok(Outcome::Text(name, runtime::text(&self.invoke(id, data)?)?))
+        if image {
+            return Ok(Outcome::Image(
+                name,
+                self.render_image(id, frame, &values)?,
+                variation,
+            ));
+        }
+        let raw = self.invoke_image(id, frame, &values)?;
+        Ok(Outcome::Text(name, runtime::text(&raw)?))
+    }
+
+    fn invoke_image(
+        &self,
+        id: &str,
+        frame: &Frame,
+        values: &configuration::Values,
+    ) -> Result<Vec<u8>> {
+        self.invoke(
+            id,
+            Request::Image(output::png_bytes(frame)?).encode(values)?,
+        )
+    }
+
+    pub(crate) fn render_image(
+        &self,
+        id: &str,
+        frame: &Frame,
+        values: &configuration::Values,
+    ) -> Result<Frame> {
+        if id == WATERMARK {
+            return self.apply_watermark(frame, values);
+        }
+        let raw = self.invoke_image(id, frame, values)?;
+        let protocol::Reply::Image(bytes, format) = protocol::parse(&raw)? else {
+            return Err(error("插件未返回图片"));
+        };
+        output::decode_image(bytes, format).map_err(|_| error("插件返回的图片无效或尺寸过大"))
     }
 
     pub fn execute(self, cmd: Command) -> Result<Outcome> {

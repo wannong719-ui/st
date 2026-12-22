@@ -51,7 +51,11 @@ try {
     }
     [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
         [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
-    foreach ($test in 'signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+    # Test a signed image-producing plugin independently of the text-only v0.6.0 catalog.
+    $sample = Get-PluginRelease 'watermark-v0.1.0'
+    $sample.File = 'st.watermark.stplugin'
+    $null = New-PluginPackage $sample "$plugins/plugins/watermark/target/debug/st-watermark.exe" $store $rsa
+    foreach ($test in 'signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
     }
 } finally {

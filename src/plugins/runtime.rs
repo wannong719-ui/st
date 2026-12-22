@@ -29,6 +29,14 @@ pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<
 }
 
 pub(super) fn run_signed(bytes: Vec<u8>, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
+    let (command, _dir) = signed_command(bytes, expected)?;
+    invoke(command, data, expected.output == "image")
+}
+
+pub(super) fn signed_command(
+    bytes: Vec<u8>,
+    expected: &Manifest,
+) -> Result<(Command, tempfile::TempDir)> {
     if crate::admin::elevated() {
         return Err(error("无法以普通用户身份运行插件"));
     }
@@ -46,7 +54,7 @@ pub(super) fn run_signed(bytes: Vec<u8>, expected: &Manifest, data: Vec<u8>) -> 
         .current_dir(dir.path())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW.0);
-    invoke(command, data)
+    Ok((command, dir))
 }
 
 fn plugin_failure(buf: &[u8]) -> windows::core::Error {
@@ -67,9 +75,9 @@ pub(super) fn text_reply(buf: &[u8]) -> Result<protocol::TextReply> {
     }
 }
 
-pub(super) fn invoke(mut cmd: Command, data: Vec<u8>) -> Result<Vec<u8>> {
+pub(super) fn invoke(mut cmd: Command, data: Vec<u8>, image: bool) -> Result<Vec<u8>> {
     cmd.arg("--st-v3");
-    communicate(cmd, data, TIMEOUT, protocol::MAX_OUTPUT)
+    communicate(cmd, data, TIMEOUT, protocol::max_output(image))
 }
 
 fn terminate(process: HANDLE) {
@@ -112,7 +120,11 @@ fn exchange(
         thread::Builder::new()
             .name("plugin-input".into())
             .spawn(move || {
-                let _ = input.write_all(&data);
+                for part in data.chunks(64 * 1024) {
+                    if input.write_all(part).is_err() {
+                        break;
+                    }
+                }
             })?;
         thread::Builder::new()
             .name("plugin-output".into())
@@ -140,6 +152,8 @@ fn exchange(
             }
         }
         if code != 0 {
+            #[cfg(test)]
+            eprintln!("Plugin exit {code:#x}, output bytes {}", buf.len());
             return Err(plugin_failure(&buf));
         }
         Ok(buf)

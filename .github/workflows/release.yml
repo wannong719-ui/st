@@ -80,6 +80,7 @@ jobs:
         id: source
         with:
           ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Install Rust
         shell: pwsh
@@ -103,6 +104,9 @@ jobs:
           $metadata = cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $actual = ($metadata.packages | Where-Object name -eq 'st').version
           if ($actual -cne $version) { throw "Expected ST $version, found $actual" }
+          if (Test-Path src/changelog.txt) {
+            ./.github/scripts/Update-Changelog.ps1 -Tag $env:RELEASE_TAG
+          }
           Write-Host "Building ST $actual from $env:RELEASE_TAG"
       - name: Check Windows builds
         shell: pwsh

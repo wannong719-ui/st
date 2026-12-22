@@ -137,7 +137,7 @@ impl Tips {
         if state.prompt.borrow().is_some() {
             matches!(id, PROMPT_CANCEL | PROMPT_ACCEPT | PROMPT_CLOSE)
         } else {
-            self.items.iter().any(|t| t.rect.is_none() && t.id == id)
+            is_choice(id) || self.items.iter().any(|t| t.rect.is_none() && t.id == id)
         }
     }
 }
@@ -155,6 +155,7 @@ impl State {
         let Some(id) = self
             .controls
             .iter()
+            .chain(self.choice_controls.borrow().iter())
             .find_map(|&(id, hwnd)| (hwnd == msg.hwnd).then_some(id))
         else {
             return;

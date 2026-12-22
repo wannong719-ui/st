@@ -23,6 +23,7 @@ const BODY: usize = 12;
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Info,
+    Changelog,
     Error,
     Confirm,
     Destructive,
@@ -46,6 +47,14 @@ pub(crate) fn confirm(
             Kind::Confirm
         },
     )
+}
+
+pub(crate) fn changelog(owner: HWND) {
+    let notes = include_str!("../changelog.txt")
+        .lines()
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    show(Some(owner), "更新日志", &notes, "关闭", Kind::Changelog);
 }
 
 pub(crate) fn clear_history(owner: HWND) -> bool {
@@ -151,11 +160,16 @@ impl<'a> Prompt<'a> {
             .min((work.right - work.left) as f32 / 368.)
             .min((work.bottom - work.top) as f32 / 220.);
         let style = Style::new(scale, super::light())?;
-        let width = 468.min(((work.right - work.left) as f32 / scale) as i32);
+        let (max_width, max_body) = if kind == Kind::Changelog {
+            (560, 400)
+        } else {
+            (468, 320)
+        };
+        let width = max_width.min(((work.right - work.left) as f32 / scale) as i32);
         let scratch = crate::pin::Surface::new(SIZE { cx: 1, cy: 1 })?;
         let text_height =
             style.paragraph(scratch.dc, message, [0, 0, width - 52, 2000], 0, true) + 6;
-        let max_height = 320.min(((work.bottom - work.top) as f32 / scale) as i32 - 156);
+        let max_height = max_body.min(((work.bottom - work.top) as f32 / scale) as i32 - 156);
         let height = 148 + text_height.clamp(42, max_height);
         let (w, h) = (style.px(width), style.px(height));
         let left = (origin.x - w / 2).clamp(work.left, (work.right - w).max(work.left));
@@ -250,7 +264,7 @@ impl<'a> Prompt<'a> {
             };
             let accept = child(ACCEPT, self.action, self.width - 128, y, 104, 36)?;
             child(CLOSE, "关闭", self.width - 48, 16, 32, 32)?;
-            child(
+            let body = child(
                 BODY,
                 self.message,
                 24,
@@ -258,7 +272,11 @@ impl<'a> Prompt<'a> {
                 self.width - 48,
                 self.height - 148,
             )?;
-            let _ = SetFocus(Some(cancel.unwrap_or(accept)));
+            let _ = SetFocus(Some(if self.kind == Kind::Changelog {
+                body
+            } else {
+                cancel.unwrap_or(accept)
+            }));
         }
         Ok(())
     }
@@ -279,7 +297,13 @@ impl<'a> Prompt<'a> {
             },
         );
         c.text(
-            if warn { "\u{e7ba}" } else { "\u{e946}" },
+            if warn {
+                "\u{e7ba}"
+            } else if self.kind == Kind::Changelog {
+                "\u{e81c}"
+            } else {
+                "\u{e946}"
+            },
             Font::Icon,
             [22, 18, 32, 32],
             DT_CENTER,
@@ -476,6 +500,12 @@ mod tests {
                 }
             );
         }
+        INPUT.set(Some(VK_ESCAPE.0));
+        changelog(HWND::default());
+        let (id, image) = OUTPUT.take().expect("changelog initialized");
+        popup::preview(&image, "changelog.png");
+        assert_eq!(id as usize, BODY);
+        assert!(SCROLL.get());
         let long = format!(
             "文件已存在，替换后原来的内容将丢失。\r\n\r\nD:\\{}截图.png",
             "FolderName\\".repeat(120)

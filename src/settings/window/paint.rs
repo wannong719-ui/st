@@ -1169,6 +1169,138 @@ impl Canvas {
         }
     }
 
+    fn choice_buttons(&mut self, e: &Editor, index: usize, left: f32, y: f32, row: f32) {
+        let t = self.theme;
+        let field = &e.schema.fields[index];
+        let selected = &e.values[&field.key];
+        let dots = matches!(field.display, ChoiceDisplay::Dots(_));
+        let width = 796. - left;
+        let columns = field.choices.len().div_ceil(field.rows());
+        let gap = if dots { 6. } else { 2. };
+        let inset = if dots { 0. } else { 3. };
+        let cell = (width - inset * 2. + gap) / columns as f32;
+        let height = if dots { 34. } else { 28. };
+        if !dots {
+            self.fill(left, y - 17., width, 34., 8., t.tone(0xf0f3f9, 0x181b21));
+        }
+        for (j, label) in field.choices.iter().enumerate() {
+            let id = choice_id(index, j);
+            let active = label == selected;
+            let hovered = self.hovered == Some(id);
+            let tail = field.choices.len() - columns;
+            let cell = if j >= columns && tail < columns {
+                (width + gap) / tail as f32
+            } else {
+                cell
+            };
+            let w = cell - gap;
+            let x = left + inset + (j % columns) as f32 * cell;
+            let y = y + (j / columns) as f32 * row;
+            let top = y - height / 2.;
+            let ink = if active || hovered { t.accent } else { t.text };
+            if dots {
+                self.fill(
+                    x,
+                    top,
+                    w,
+                    height,
+                    7.,
+                    if active || hovered { t.accent } else { t.line },
+                );
+                self.fill(
+                    x + 1.,
+                    top + 1.,
+                    w - 2.,
+                    height - 2.,
+                    6.,
+                    if active {
+                        t.tint
+                    } else if hovered {
+                        t.hover
+                    } else {
+                        t.bg
+                    },
+                );
+            } else if active || hovered {
+                self.fill(
+                    x,
+                    top,
+                    w,
+                    height,
+                    6.,
+                    if active { t.tone(WHITE, t.tint) } else { t.bg },
+                );
+            }
+            match &field.display {
+                ChoiceDisplay::Dots(icons) => {
+                    let icon_x = x + (w - 28. - self.width(label, 4)) * 0.5;
+                    let color = if active || hovered { t.accent } else { t.muted };
+                    self.fill(
+                        icon_x,
+                        y - 8.,
+                        21.,
+                        16.,
+                        3.,
+                        if active {
+                            t.accent
+                        } else {
+                            t.tone(0xc0c9db, 0x596477)
+                        },
+                    );
+                    self.fill(
+                        icon_x + 1.,
+                        y - 7.,
+                        19.,
+                        14.,
+                        2.,
+                        if active { t.tint } else { t.bg },
+                    );
+                    for dot in &icons[j] {
+                        self.fill(
+                            icon_x + 2.5 + f32::from(dot % 5) * 3.4,
+                            y - 5.25 + f32::from(dot / 5) * 4.,
+                            2.5,
+                            2.5,
+                            1.25,
+                            color,
+                        );
+                    }
+                    self.text(label, 0, icon_x + 28., y, w - (icon_x - x) - 28., ink);
+                }
+                ChoiceDisplay::Colors(colors) => {
+                    let center = x + (w - 20. - self.width(label, 4)) * 0.5 + 6.;
+                    self.fill(
+                        center - 7.,
+                        y - 7.,
+                        14.,
+                        14.,
+                        7.,
+                        t.tone(0xc6cfdd, 0x697586),
+                    );
+                    self.fill(
+                        center - 6.,
+                        y - 6.,
+                        12.,
+                        12.,
+                        6.,
+                        u32::from_str_radix(&colors[j], 16).unwrap(),
+                    );
+                    self.text(label, 0, center + 13., y, w - (center - x) - 13., ink);
+                }
+                _ => self.text(label, if active { 3 } else { 4 }, x, y, w, ink),
+            }
+            let status = if active { "，已选中" } else { "" };
+            self.button(
+                id,
+                &format!("{}，{label}{status}", field.label),
+                x,
+                top,
+                w,
+                height,
+            );
+        }
+    }
+
     fn plugin_editor(&mut self, state: &State, e: &Editor) {
         let t = self.theme;
         self.text("\u{e72b}", 5, 204., 44., 32., t.accent);
@@ -1176,75 +1308,168 @@ impl Canvas {
         self.text(&format!("{}设置", e.name), 2, 249., 44., 400., t.text);
         self.text("\u{e72e}", 5, 678., 44., 24., t.muted);
         self.text("本机加密保存", 0, 707., 44., 110., t.muted);
-        let mut top = 74.;
-        let fields = &e.schema.fields;
-        let compact = fields.len() > 7;
-        let row = if compact { 38. } else { 44. };
-        if compact {
-            top = 65.;
+        self.standard_fields(state, e);
+        self.editor_actions(state, e);
+    }
+
+    fn editor_input(&mut self, state: &State, e: &Editor, i: usize, x: f32, y: f32) {
+        let f = &e.schema.fields[i];
+        let t = self.theme;
+        let w = if f.fetch || f.kind == Kind::Secret {
+            689. - x
+        } else {
+            796. - x
+        };
+        let editable = !f.choices.is_empty();
+        let text_width = w - if editable { 58. } else { 24. };
+        self.fill(x, y - 17., w, 34., 7., t.line);
+        self.fill(x + 1., y - 16., w - 2., 32., 6., t.bg);
+        // The capture of the backing surface does not include native edits.
+        let sample = if cfg!(test) && f.kind == Kind::Text {
+            control_text(state.control(INPUT + i))
+        } else {
+            String::new()
+        };
+        if sample.is_empty() {
+            self.text(&f.hint, 0, x + 12., y, text_width, t.muted);
+        } else {
+            self.text(&sample, 0, x + 12., y, text_width, t.text);
         }
-        for (i, f) in fields.iter().enumerate() {
-            if i == 0 || !f.section.is_empty() {
+        self.button(INPUT + i, &f.label, x + 12., y - 10., text_width, 21.);
+        if editable {
+            self.text("\u{e70d}", 5, 760., y, 28., t.muted);
+            self.button(
+                FIELD + i,
+                &format!("选择{}", f.label),
+                754.,
+                y - 17.,
+                42.,
+                34.,
+            );
+        }
+    }
+
+    fn standard_fields(&mut self, state: &State, e: &Editor) {
+        let t = self.theme;
+        let fields: Vec<_> = e
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                e.schema.visible(*i, &e.values)
+                    && !(matches!(f.display, ChoiceDisplay::Inline)
+                        && *i > 0
+                        && matches!(e.schema.fields[*i - 1].display, ChoiceDisplay::Inline))
+            })
+            .collect();
+        let all = &e.schema.fields;
+        let headings = all.iter().filter(|f| !f.section.is_empty()).count();
+        let split = all.iter().skip(1).any(|f| !f.section.is_empty());
+        // Even the densest form needs at least 34 px per native edit.
+        let (mut top, section, gap) = if e.schema.rows() == 10 && split {
+            (64., 22., 6.)
+        } else {
+            (72., 26., 10.)
+        };
+        let overhead = headings as f32 * section + if split { 24. + gap } else { 12. };
+        let row = ((492. - top - overhead) / e.schema.rows() as f32)
+            .min(44.)
+            .floor();
+        let left = if all
+            .iter()
+            .any(|f| !matches!(f.display, ChoiceDisplay::Menu))
+            && all
+                .iter()
+                .all(|f| matches!(f.display, ChoiceDisplay::Inline) || f.label.chars().count() <= 7)
+        {
+            326.
+        } else {
+            361.
+        };
+        for (pos, &(i, f)) in fields.iter().enumerate() {
+            if pos == 0 || !f.section.is_empty() {
+                if pos != 0 {
+                    top += 6. + gap;
+                }
                 if !f.section.is_empty() {
                     self.text(&f.section, 1, 210., top + 10., 580., t.muted);
-                    top += if compact { 24. } else { 30. };
+                    top += section;
                 }
-                let count = 1 + fields[i + 1..]
-                    .iter()
-                    .take_while(|f| f.section.is_empty())
-                    .count();
+                let count = f.rows()
+                    + fields[pos + 1..]
+                        .iter()
+                        .take_while(|(_, f)| f.section.is_empty())
+                        .map(|(_, f)| f.rows())
+                        .sum::<usize>();
                 self.card(top, count as f32 * row + 12.);
                 top += 6.;
             }
             let y = top + row / 2.;
-            self.text(&f.label, 6, 230., y, 129., t.text);
-            if f.kind == Kind::Toggle {
-                self.switch(FIELD + i, &f.label, y, e.values[&f.key] == "true");
-            } else {
-                let width = if f.fetch || f.kind == Kind::Secret {
-                    328.
-                } else {
-                    435.
-                };
-                self.fill(361., y - 17., width, 34., 7., t.line);
-                self.fill(362., y - 16., width - 2., 32., 6., t.bg);
-                if f.kind == Kind::Choice {
-                    let value = &e.values[&f.key];
-                    self.text(value, 0, 374., y, width - 50., t.text);
-                    self.text("\u{e70d}", 5, 760., y, 28., t.muted);
-                    self.button(
-                        FIELD + i,
-                        &format!("{} {}", f.label, value),
-                        361.,
-                        y - 17.,
-                        width,
-                        34.,
+            if matches!(f.display, ChoiceDisplay::Inline) {
+                let group = all[i..]
+                    .iter()
+                    .take_while(|field| matches!(field.display, ChoiceDisplay::Inline))
+                    .count();
+                let width = 582. / group as f32;
+                for (j, field) in all[i..i + group].iter().enumerate() {
+                    let x = 230. + width * j as f32;
+                    self.text(&field.label, 6, x, y, width - 55., t.text);
+                    self.switch_at(
+                        FIELD + i + j,
+                        &field.label,
+                        x + width - if j + 1 == group { 56. } else { 80. },
+                        y,
+                        e.values[&field.key] == "true",
                     );
-                } else {
-                    self.text(&f.hint, 0, 374., y, width - 24., t.muted);
-                    self.button(INPUT + i, &f.label, 373., y - 10., width - 24., 21.);
-                    if f.kind == Kind::Secret {
-                        self.link(
-                            FIELD + i,
-                            if e.revealed == Some(i) {
-                                "隐藏"
-                            } else {
-                                "显示"
-                            },
-                            700.,
-                            y,
-                            96.,
-                        );
-                    } else if f.fetch {
-                        self.link(FIELD + i, &format!("获取{}", f.label), 700., y, 96.);
-                    }
+                }
+                top += row;
+                continue;
+            }
+            self.text(&f.label, 6, 230., y, left - 232., t.text);
+            if !matches!(f.display, ChoiceDisplay::Menu) {
+                self.choice_buttons(e, i, left, y, row);
+            } else if f.kind == Kind::Toggle {
+                self.switch(FIELD + i, &f.label, y, e.values[&f.key] == "true");
+            } else if f.kind == Kind::Choice {
+                let width = 796. - left;
+                self.fill(left, y - 17., width, 34., 7., t.line);
+                self.fill(left + 1., y - 16., width - 2., 32., 6., t.bg);
+                let value = &e.values[&f.key];
+                self.text(value, 0, left + 13., y, width - 50., t.text);
+                self.text("\u{e70d}", 5, 760., y, 28., t.muted);
+                self.button(
+                    FIELD + i,
+                    &format!("{} {}", f.label, value),
+                    left,
+                    y - 17.,
+                    width,
+                    34.,
+                );
+            } else {
+                self.editor_input(state, e, i, left, y);
+                if f.kind == Kind::Secret {
+                    self.link(
+                        FIELD + i,
+                        if e.revealed == Some(i) {
+                            "隐藏"
+                        } else {
+                            "显示"
+                        },
+                        700.,
+                        y,
+                        96.,
+                    );
+                } else if f.fetch {
+                    self.link(FIELD + i, &format!("获取{}", f.label), 700., y, 96.);
                 }
             }
-            top += row;
-            if i + 1 < fields.len() && !fields[i + 1].section.is_empty() {
-                top += if compact { 6. } else { 22. };
-            }
+            top += row * f.rows() as f32;
         }
+    }
+
+    fn editor_actions(&mut self, state: &State, e: &Editor) {
+        let t = self.theme;
         let busy = state.plugin_busy();
         let status = state.plugin_status.borrow();
         let (msg, color) = if busy {
@@ -1765,6 +1990,26 @@ impl Canvas {
             530.,
             t.text,
         );
+        let x = GITHUB_X - 50.;
+        let hover = self.hovered == Some(CHANGELOG);
+        self.fill(
+            x,
+            GITHUB_Y,
+            40.,
+            40.,
+            10.,
+            if hover { t.tint } else { t.hover },
+        );
+        self.text(
+            "\u{e81c}",
+            5,
+            x,
+            GITHUB_Y + 20.,
+            40.,
+            if hover { t.accent } else { t.text },
+        );
+        self.button(CHANGELOG, "更新日志", x, GITHUB_Y, 40., 40.);
+        self.tips.push(Tip::button(CHANGELOG, "更新日志"));
         self.fill(GITHUB_X, GITHUB_Y, 40., 40., 10., t.hover);
         self.vector(
             &self.github,

@@ -160,6 +160,132 @@ impl Zoom {
     }
 }
 
+impl View {
+    pub(super) fn display_pixels(output: &Arc<Frame>) -> Arc<Frame> {
+        // StretchDIBits ignores alpha. Keep the original pixels for every export.
+        let mut display = output.clone();
+        if output.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+            let pixels = &mut Arc::make_mut(&mut display).pixels;
+            for (idx, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = idx % output.width as usize;
+                let y = idx / output.width as usize;
+                let bg = if ((x / 12) ^ (y / 12)) & 1 == 0 {
+                    246u16
+                } else {
+                    219
+                };
+                let a = u16::from(p[3]);
+                for ch in &mut p[..3] {
+                    *ch = ((u16::from(*ch) * a + bg * (255 - a) + 127) / 255) as u8;
+                }
+                p[3] = 255;
+            }
+        }
+        display
+    }
+
+    pub(super) fn set_output(
+        &mut self,
+        frame: Frame,
+        options: Rc<RefCell<crate::settings::Settings>>,
+        variation: Option<u32>,
+    ) {
+        let output = Arc::new(frame);
+        let display = Self::display_pixels(&output);
+        self.image = Some(display);
+        self.actions = Some(ImageActions {
+            output,
+            options,
+            variation,
+        });
+    }
+}
+
+impl State {
+    pub(super) fn image_busy(&self, hwnd: HWND, busy: bool) {
+        self.phase
+            .set(if busy { Phase::Pending } else { Phase::Ready });
+        unsafe {
+            for id in [IMAGE_SETTINGS, REGENERATE, SHUFFLE, PIN_IMAGE, COPY, SAVE] {
+                if let Ok(child) = GetDlgItem(Some(hwnd), id as i32) {
+                    let _ = EnableWindow(child, !busy);
+                    refresh(child);
+                }
+            }
+        }
+    }
+
+    pub(super) fn image_action(&self, hwnd: HWND, id: usize) -> Result<()> {
+        let Some(actions) = &self.view.actions else {
+            return Ok(());
+        };
+        if self.phase.get() != Phase::Ready {
+            return Ok(());
+        }
+        let output = if let Some(editor) = &self.view.editor {
+            let Some(frame) = editor.output() else {
+                return Ok(());
+            };
+            frame
+        } else {
+            actions.output.clone()
+        };
+        let image = &output;
+        match id {
+            COPY => {
+                crate::clipboard::copy_image(hwnd, image)?;
+                self.copied.set(true);
+                unsafe {
+                    refresh(GetDlgItem(Some(hwnd), COPY as i32)?);
+                    SetTimer(Some(hwnd), FEEDBACK, 1500, None);
+                }
+            }
+            SAVE => {
+                let options = actions.options.borrow().clone();
+                crate::output::save_image(hwnd, image, options.format, &options.save_directory)?;
+            }
+            PIN_IMAGE => unsafe {
+                let owner = GetWindow(hwnd, GW_OWNER)?;
+                let instance = HINSTANCE(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as _);
+                crate::pin::show(
+                    instance,
+                    owner,
+                    (**image).clone(),
+                    true,
+                    actions.options.clone(),
+                )?;
+                DestroyWindow(hwnd)?;
+            },
+            IMAGE_SETTINGS | REGENERATE | SHUFFLE => {
+                if let Some((plugin, original)) = &self.view.image_source {
+                    let event = if id == IMAGE_SETTINGS {
+                        crate::HostEvent::ConfigurePlugin(plugin.clone())
+                    } else {
+                        let index = if id == SHUFFLE {
+                            let Some(index) = actions.variation else {
+                                return Ok(());
+                            };
+                            index.wrapping_add(1)
+                        } else {
+                            actions.variation.unwrap_or_default()
+                        };
+                        self.image_busy(hwnd, true);
+                        crate::HostEvent::RetryImage(
+                            PluginWindow(hwnd),
+                            plugin.clone(),
+                            original.clone(),
+                            index,
+                        )
+                    };
+                    crate::HOST_EVENTS.with_borrow_mut(|q| q.push_back(event));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

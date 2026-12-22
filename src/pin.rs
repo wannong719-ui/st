@@ -36,6 +36,7 @@ const CLASS: PCWSTR = w!("StPinnedImage");
 const COPY: usize = 1;
 const SAVE: usize = 2;
 const ORIGINAL: usize = 3;
+const DUPLICATE: usize = 4;
 const OPACITY_FIRST: usize = 5;
 const THROUGH: usize = 9;
 const CLOSE: usize = 10;
@@ -64,6 +65,7 @@ const DARK_BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
 };
 
 struct PinImage {
+    clipboard_sequence: Cell<u32>,
     frame: RefCell<Frame>,
     owner: HWND,
     group: Cell<u8>,
@@ -108,6 +110,49 @@ pub fn register(instance: HINSTANCE) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Only a paste originating from this clipboard revision participates in
+// reuse. Manual duplicates, history items and captures remain independent.
+fn reveal_paste(owner: HWND, sequence: u32) -> Result<bool> {
+    if sequence != 0 {
+        for hwnd in windows_owned(owner) {
+            if pin_image(hwnd).is_some_and(|pin| pin.clipboard_sequence.get() == sequence) {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )?;
+                }
+                notify_changed(owner);
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn paste(instance: HINSTANCE, owner: HWND, options: Rc<RefCell<Settings>>) -> Result<bool> {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if reveal_paste(owner, sequence)? {
+        return Ok(true);
+    }
+    let Some(frame) = clipboard::read_image(owner)? else {
+        return Ok(false);
+    };
+    let hwnd = show(instance, owner, frame, true, options)?;
+    if sequence == unsafe { GetClipboardSequenceNumber() }
+        && let Some(image) = pin_image(hwnd)
+    {
+        image.clipboard_sequence.set(sequence);
+    }
+    Ok(true)
 }
 
 pub fn show(
@@ -161,6 +206,7 @@ fn create(
             None,
         )?;
         let image = Rc::new(PinImage {
+            clipboard_sequence: Cell::new(0),
             frame: RefCell::new(frame),
             owner,
             group: Cell::new(0),
@@ -499,6 +545,33 @@ impl PinImage {
         Ok(())
     }
 
+    fn duplicate(&self, hwnd: HWND) -> Result<HWND> {
+        let instance = HINSTANCE(unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) } as _);
+        let mut frame = self.frame.borrow().clone();
+        let bounds = self.content_bounds(hwnd)?;
+        let monitor = target_monitor(bounds, false);
+        let area = work_area(monitor);
+        let offset = 24 * monitor_border(monitor);
+        let dx = if bounds.right + offset <= area.right {
+            offset
+        } else {
+            -offset
+        };
+        let dy = if bounds.bottom + offset <= area.bottom {
+            offset
+        } else {
+            -offset
+        };
+        frame.bounds = rect_at(
+            POINT {
+                x: bounds.left + dx,
+                y: bounds.top + dy,
+            },
+            scaled_size(frame.width, frame.height, 1.0),
+        );
+        show(instance, self.owner, frame, false, self.options.clone())
+    }
+
     fn menu(&self, hwnd: HWND, mut point: POINT) -> Result<()> {
         unsafe {
             if point.x == -1 && point.y == -1 {
@@ -521,6 +594,7 @@ impl PinImage {
                 .collect();
             let mut items = vec![
                 Item::new(COPY, "\u{e8c8}", "复制图片"),
+                Item::new(DUPLICATE, "\u{e8a7}", "复制为新贴图"),
                 Item::new(SAVE, "\u{e74e}", "保存图片…"),
                 Item::new(ORIGINAL, "\u{e799}", "恢复原始大小"),
                 Item::group("\u{e790}", "透明度", alpha),
@@ -552,19 +626,8 @@ impl PinImage {
             )?;
             let _ = SetForegroundWindow(hwnd);
             match menu.track(hwnd, point) {
-                COPY => {
-                    let frame = self.frame.borrow();
-                    clipboard::copy_selection(
-                        hwnd,
-                        &frame,
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: frame.width as i32,
-                            bottom: frame.height as i32,
-                        },
-                    )
-                }
+                COPY => clipboard::copy_image(hwnd, &self.frame.borrow()),
+                DUPLICATE => self.duplicate(hwnd).map(|_| ()),
                 SAVE => {
                     let options = self.options.borrow().clone();
                     output::save_image(
@@ -1480,6 +1543,19 @@ mod tests {
             unsafe { &*(GetWindowLongPtrW(first.0, GWLP_USERDATA) as *const PinImage) };
         let second_image =
             unsafe { &*(GetWindowLongPtrW(second.0, GWLP_USERDATA) as *const PinImage) };
+        assert!(!reveal_paste(owner.0, 0)?);
+        first_image.clipboard_sequence.set(123);
+        assert!(!reveal_paste(owner.0, 124)?);
+        assert!(reveal_paste(owner.0, 123)?);
+        assert!(unsafe { IsWindowVisible(first.0) }.as_bool());
+        assert_eq!(windows_owned(owner.0).len(), 2);
+        let duplicate = Window(first_image.duplicate(first.0)?);
+        assert_eq!(pin_image(duplicate.0).unwrap().clipboard_sequence.get(), 0);
+        assert_eq!(windows_owned(owner.0).len(), 3);
+        drop(duplicate);
+        unsafe {
+            let _ = ShowWindow(first.0, SW_HIDE);
+        }
         let initial = first_image.content_bounds(first.0)?;
         let other_initial = window_bounds(second.0)?;
         let cursor = POINT {
