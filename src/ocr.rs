@@ -1,7 +1,7 @@
 use crate::capture::Frame;
 mod window;
-pub(crate) use window::TranslationRequest;
 pub use window::{PluginWindow, View, preview, register, show_result};
+pub(crate) use window::{TranslationRequest, has_results};
 use windows::{
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,

@@ -1803,14 +1803,11 @@ impl Canvas {
         let status = state.update.borrow();
         let checking = state.update_pending.borrow().is_some();
         let downloading = matches!(*status, updates::Status::Downloading(_));
-        let action = if checking {
+        let ready = matches!(*status, updates::Status::Ready(_));
+        let action = if checking || ready {
             None
         } else if status.in_app_update() {
-            Some(if matches!(*status, updates::Status::Ready(_)) {
-                "重启更新"
-            } else {
-                "立即更新"
-            })
+            Some("立即更新")
         } else {
             status.action().map(|a| a.0)
         };
@@ -1825,15 +1822,13 @@ impl Canvas {
                 }
                 _ => t.muted,
             };
-            let message = if state.elevated
-                && matches!(
-                    *status,
-                    updates::Status::Available {
-                        package: Some(_),
-                        ..
-                    }
-                ) {
-                format!("{}，更新时将切回普通权限", status.message())
+            let message = if status.in_app_update() {
+                let hint = if state.elevated {
+                    "切回普通权限更新并重启"
+                } else {
+                    "更新后自动重启"
+                };
+                format!("{}，{hint}", status.message())
             } else {
                 status.message()
             };
@@ -1847,10 +1842,14 @@ impl Canvas {
             if action.is_some() { 330. } else { 444. },
             color,
         );
-        if checking {
+        if checking || ready {
             self.fill(688., 203., 105., 30., 7., t.hover);
             self.text(
-                if downloading {
+                if ready {
+                    "等待重启"
+                } else if matches!(*status, updates::Status::Downloading(100)) {
+                    "校验中…"
+                } else if downloading {
                     "下载中…"
                 } else {
                     "检查中…"
