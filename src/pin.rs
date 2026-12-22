@@ -552,19 +552,7 @@ impl PinImage {
             )?;
             let _ = SetForegroundWindow(hwnd);
             match menu.track(hwnd, point) {
-                COPY => {
-                    let frame = self.frame.borrow();
-                    clipboard::copy_selection(
-                        hwnd,
-                        &frame,
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: frame.width as i32,
-                            bottom: frame.height as i32,
-                        },
-                    )
-                }
+                COPY => clipboard::copy_image(hwnd, &self.frame.borrow()),
                 SAVE => {
                     let options = self.options.borrow().clone();
                     output::save_image(

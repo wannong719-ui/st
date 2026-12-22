@@ -18,6 +18,16 @@ pub(super) const TEST: usize = 270;
 pub(super) const SAVE: usize = 271;
 pub(super) const CANCEL: usize = 272;
 pub(super) const BACK: usize = 273;
+const CHOICE: usize = 300;
+const STRIDE: usize = 10;
+
+pub(super) fn choice_id(field: usize, index: usize) -> usize {
+    CHOICE + field * STRIDE + index
+}
+
+pub(super) fn is_choice(id: usize) -> bool {
+    (CHOICE..CHOICE + MAX_FIELDS * STRIDE).contains(&id)
+}
 
 pub(super) fn is_input(id: usize) -> bool {
     (INPUT..INPUT + MAX_FIELDS).contains(&id)
@@ -91,15 +101,25 @@ impl Window {
                 unsafe {
                     SendMessageW(control, EM_SETMODIFY, None, None);
                 }
-                if focus.is_none() {
+                if focus.is_none() && editor.schema.visible(i, &editor.values) {
                     focus = Some(control);
                 }
             }
         }
         state.editor.replace(Some(editor));
-        state.refresh()?;
+        if let Err(err) = state.create_choices().and_then(|()| state.refresh()) {
+            state.discard_editor()?;
+            return Err(err);
+        }
         unsafe {
-            let _ = SetFocus(Some(focus.unwrap_or_else(|| state.control(FIELD))));
+            let _ = SetFocus(Some(focus.unwrap_or_else(|| {
+                let first = state.control(choice_id(0, 0));
+                if first.is_invalid() {
+                    state.control(FIELD)
+                } else {
+                    first
+                }
+            })));
         }
         Ok(())
     }
@@ -178,9 +198,115 @@ impl State {
         Ok(())
     }
 
+    // Create native tab stops only while this editor is open. Control IDs follow
+    // the original schema indices even when a conditional row is hidden.
+    fn create_choices(&self) -> Result<()> {
+        let editor = self.editor.borrow();
+        let Some(e) = editor.as_ref() else {
+            return Ok(());
+        };
+        for (i, field) in e.schema.fields.iter().enumerate() {
+            if matches!(field.display, ChoiceDisplay::Menu | ChoiceDisplay::Inline) {
+                continue;
+            }
+            let mut previous = self.control(FIELD + i);
+            for j in 0..field.choices.len() {
+                let id = choice_id(i, j);
+                unsafe {
+                    let button = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("BUTTON"),
+                        w!(""),
+                        WS_CHILD
+                            | WINDOW_STYLE(BS_OWNERDRAW as u32)
+                            | if e.values[&field.key] == field.choices[j] {
+                                WS_TABSTOP
+                            } else {
+                                WINDOW_STYLE::default()
+                            },
+                        0,
+                        0,
+                        1,
+                        1,
+                        Some(self.hwnd),
+                        Some(HMENU(id as _)),
+                        Some(self.instance),
+                        None,
+                    )?;
+                    self.choice_controls.borrow_mut().push((id, button));
+                    SetWindowPos(
+                        button,
+                        Some(previous),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )?;
+                    previous = button;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Tab visits a group once. Arrow keys select within that group.
+    pub(super) fn choice_key(&self, hwnd: HWND, key: VIRTUAL_KEY) -> Result<bool> {
+        let id = unsafe { GetDlgCtrlID(hwnd) } as usize;
+        if !is_choice(id) || self.plugin_busy() {
+            return Ok(false);
+        }
+        let i = (id - CHOICE) / STRIDE;
+        let j = (id - CHOICE) % STRIDE;
+        let next = {
+            let editor = self.editor.borrow();
+            let Some(e) = editor.as_ref() else {
+                return Ok(false);
+            };
+            let Some(field) = e.schema.fields.get(i) else {
+                return Ok(false);
+            };
+            let n = field.choices.len();
+            if j >= n {
+                return Ok(false);
+            }
+            let rows = field.rows();
+            let cols = n.div_ceil(rows);
+            let start = (j / cols) * cols;
+            let width = cols.min(n - start);
+            match key {
+                VK_LEFT => start + (j % cols + width - 1) % width,
+                VK_RIGHT => start + (j % cols + 1) % width,
+                VK_UP if rows == 1 => (j + n - 1) % n,
+                VK_DOWN if rows == 1 => (j + 1) % n,
+                VK_UP | VK_DOWN => {
+                    let step = if key == VK_UP { rows - 1 } else { 1 };
+                    let row = (j / cols + step) % rows;
+                    (row * cols + j % cols).min(n - 1)
+                }
+                _ => return Ok(false),
+            }
+        };
+        let target = choice_id(i, next);
+        let control = self.control(target);
+        if !control.is_invalid() {
+            self.command(target, 0)?;
+            unsafe {
+                let _ = SetFocus(Some(control));
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn discard_editor(&self) -> Result<()> {
         self.restore_capture_order()?;
         if self.editor.take().is_some() {
+            self.hovered.set(None);
+            for (_, hwnd) in self.choice_controls.take() {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
             for i in 0..MAX_FIELDS {
                 let control = self.control(INPUT + i);
                 set_text(control, "")?;
@@ -255,18 +381,13 @@ impl State {
             };
             e.values[&e.schema.fields[i].key].clone()
         };
-        let items = options
-            .iter()
-            .enumerate()
-            .map(|(index, value)| Item::new(index + 1, "", value).checked(*value == current))
-            .collect();
-        let choice = menu::below(
+        if let Some(value) = menu::choose(
             self.hwnd,
             self.control(FIELD + i),
             self.theme.get().light,
-            items,
-        )?;
-        if let Some(value) = options.get(choice.wrapping_sub(1)) {
+            options,
+            &current,
+        )? {
             if edit {
                 set_text(self.control(INPUT + i), value)?;
             } else if let Some(e) = self.editor.borrow_mut().as_mut() {
@@ -314,6 +435,34 @@ impl State {
             }
         } else if id == TEST {
             return self.send(Request::CheckPlugin(ConfigAction::Test));
+        } else if is_choice(id) {
+            let index = (id - CHOICE) / STRIDE;
+            let choice = (id - CHOICE) % STRIDE;
+            let mut editor = self.editor.borrow_mut();
+            let Some(e) = editor.as_mut() else {
+                return Ok(());
+            };
+            let Some(field) = e.schema.fields.get(index) else {
+                return Ok(());
+            };
+            if !e.schema.visible(index, &e.values)
+                || matches!(field.display, ChoiceDisplay::Menu | ChoiceDisplay::Inline)
+            {
+                return Ok(());
+            }
+            if let Some(value) = field.choices.get(choice) {
+                for j in 0..field.choices.len() {
+                    unsafe {
+                        let control = self.control(choice_id(index, j));
+                        let style = GetWindowLongW(control, GWL_STYLE) as u32;
+                        if (style & WS_TABSTOP.0 != 0) != (choice == j) {
+                            SetWindowLongW(control, GWL_STYLE, (style ^ WS_TABSTOP.0) as i32);
+                        }
+                    }
+                }
+                e.values.insert(field.key.clone(), value.clone());
+                e.notice.clear();
+            }
         } else if (FIELD..FIELD + MAX_FIELDS).contains(&id) {
             let i = id - FIELD;
             let mut editor = self.editor.borrow_mut();
@@ -323,6 +472,11 @@ impl State {
             let Some(field) = e.schema.fields.get(i) else {
                 return Ok(());
             };
+            if !e.schema.visible(i, &e.values)
+                || !matches!(field.display, ChoiceDisplay::Menu | ChoiceDisplay::Inline)
+            {
+                return Ok(());
+            }
             e.notice.clear();
             match field.kind {
                 Kind::Secret => {
@@ -343,6 +497,11 @@ impl State {
                 Kind::Toggle => {
                     let value = e.values.get_mut(&field.key).unwrap();
                     *value = (*value != "true").to_string();
+                }
+                Kind::Text if !field.choices.is_empty() => {
+                    let choices = field.choices.clone();
+                    drop(editor);
+                    self.select_option(i, &choices, true)?;
                 }
                 Kind::Text if field.fetch => {
                     return self.send(Request::CheckPlugin(ConfigAction::Fetch(i)));

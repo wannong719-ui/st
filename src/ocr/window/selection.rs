@@ -180,7 +180,7 @@ impl Selection {
         if let Some(text) = self.text.borrow().as_ref() {
             return text.clone();
         }
-        let text = Rc::new(read_edit(edit));
+        let text = Rc::new(popup::read_edit(edit));
         self.text.replace(Some(text.clone()));
         text
     }

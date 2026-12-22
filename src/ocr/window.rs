@@ -25,7 +25,10 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
+mod editor;
 mod image;
+use editor::ImageEditor;
+pub use editor::edit_image;
 mod layout;
 mod selection;
 mod translation;
@@ -57,6 +60,10 @@ const TARGET: usize = 24;
 const OUTPUT: usize = 25;
 const CONFIGURE: usize = 26;
 const RETRY: usize = 27;
+const PIN_IMAGE: usize = 28;
+const IMAGE_SETTINGS: usize = 29;
+const REGENERATE: usize = 30;
+const SHUFFLE: usize = 31;
 const SETUP_MESSAGE: &str = "请先配置 AI 翻译\r\n\r\n点击「去配置」，填写 API 地址和模型，密钥按需填写。\r\n\r\n保存后点击「重新翻译」，无需再次截图。";
 
 const SMALLER: usize = 15;
@@ -70,18 +77,71 @@ const HEADER: i32 = 56;
 const FOOTER: i32 = 72;
 const FEEDBACK: usize = 1;
 
+struct ImageActions {
+    variation: Option<u32>,
+    output: Arc<Frame>,
+    options: Rc<RefCell<crate::settings::Settings>>,
+}
+
 pub struct View {
+    editor: Option<Box<ImageEditor>>,
+    actions: Option<ImageActions>,
+    pub image_source: Option<(String, Arc<Frame>)>,
     pub image: Option<Arc<Frame>>,
-    pub translate: bool,
-    pub image_translation: bool,
-    pub label: &'static str,
+    translate: bool,
+    image_translation: bool,
+    label: &'static str,
     light: bool,
 }
 
 impl View {
+    fn displayed(&self) -> Option<Arc<Frame>> {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.display())
+            .or_else(|| self.image.clone())
+    }
+
+    pub fn recognition(light: bool, image: Arc<Frame>, translate: bool) -> Self {
+        Self {
+            image: Some(image),
+            translate,
+            ..Self::plain(light)
+        }
+    }
+
+    pub fn plugin(
+        manager: &crate::plugins::Manager,
+        settings: &crate::settings::Settings,
+        id: &str,
+        image: Option<Arc<Frame>>,
+    ) -> Self {
+        let light = settings.appearance.light();
+        let mut view = Self::plain(light);
+        if manager.outputs_image(id) {
+            view.label = "图片处理";
+            view.image_source = image
+                .filter(|_| manager.configurable(id))
+                .map(|src| (id.to_owned(), src));
+        } else if id == "st.translate" {
+            view.label = "翻译结果";
+            view.image_translation = image.is_some() && manager.configurable(id);
+            view.translate = view.image_translation;
+            view.image = image;
+        } else if let Some(frame) = image
+            && (id == "st.textpick" || manager.is_engine(id))
+        {
+            return Self::recognition(light, frame, manager.can_translate(settings));
+        }
+        view
+    }
+
     pub fn plain(light: bool) -> Self {
         Self {
             image: None,
+            actions: None,
+            editor: None,
+            image_source: None,
             translate: false,
             image_translation: false,
             label: "识别结果",
@@ -136,6 +196,25 @@ impl State {
         let dip = |v: i32| (v as f32 / style.scale).round() as i32;
         let width = dip(r.right);
         let height = dip(r.bottom);
+        if self.view.actions.is_some() {
+            return Layout {
+                width,
+                height,
+                x: 0,
+                y: 0,
+                viewport: RECT {
+                    left: 0,
+                    top: style.px(HEADER),
+                    right: r.right
+                        - style.px(if self.view.editor.is_some() {
+                            editor::WIDTH
+                        } else {
+                            0
+                        }),
+                    bottom: r.bottom - style.px(FOOTER),
+                },
+            };
+        }
         Layout::new(
             width,
             height,
@@ -170,23 +249,24 @@ impl State {
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let comparing = self.translation.active();
         let show_image = self.view.image.is_some() && self.mode.get() != Mode::Text && !comparing;
-        if show_image && let Some(img) = &self.view.image {
+        if show_image && let Some(img) = &self.view.displayed() {
             self.zoom.constrain(img, viewport, px(20));
         }
         let place = |id: usize, l: i32, t: i32, width: i32, height: i32| -> Result<()> {
             unsafe {
                 if let Ok(child) = GetDlgItem(Some(hwnd), id as i32) {
-                    let show = match id {
-                        SMALLER..=FIT => show_image,
-                        LAYOUT => !comparing,
-                        BACK..=OUTPUT => comparing,
-                        TRANSLATE if self.view.image_translation => {
-                            self.phase.get() == Phase::Ready
-                        }
-                        CONFIGURE | RETRY => self.phase.get() == Phase::Setup,
-                        COPY | SAVE => self.phase.get() != Phase::Setup,
-                        _ => true,
-                    };
+                    let show = height > 0
+                        && match id {
+                            SMALLER..=FIT => show_image,
+                            LAYOUT => !comparing,
+                            BACK..=OUTPUT => comparing,
+                            TRANSLATE if self.view.image_translation => {
+                                self.phase.get() == Phase::Ready
+                            }
+                            CONFIGURE | RETRY => self.phase.get() == Phase::Setup,
+                            COPY | SAVE => self.phase.get() != Phase::Setup,
+                            _ => true,
+                        };
                     let visible = GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
                     if visible != show {
                         let _ = ShowWindow(child, if show { SW_SHOWNA } else { SW_HIDE });
@@ -230,6 +310,12 @@ impl State {
         place(CLOSE, w - 49, 11, 34, 34)?;
         place(COPY, w - 134, h - 55, 114, 38)?;
         place(SAVE, w - 247, h - 55, 103, 38)?;
+        if self.view.actions.is_some() {
+            place(PIN_IMAGE, w - 343, h - 55, 86, 38)?;
+            place(IMAGE_SETTINGS, 16, h - 55, 106, 38)?;
+            place(REGENERATE, 130, h - 55, 106, 38)?;
+            place(SHUFFLE, 244, h - 55, 92, 38)?;
+        }
         place(CONFIGURE, w - 126, h - 55, 106, 38)?;
         place(RETRY, w - 252, h - 55, 116, 38)?;
         place(
@@ -244,11 +330,18 @@ impl State {
             38,
         )?;
         place(LAYOUT, w - 135, 11, 74, 34)?;
-        let end = layout.toolbar_end();
+        let end = if self.view.actions.is_some() {
+            w - 60
+        } else {
+            layout.toolbar_end()
+        };
         place(SMALLER, end - 220, 11, 34, 34)?;
         place(ACTUAL, end - 185, 11, 59, 34)?;
         place(LARGER, end - 125, 11, 34, 34)?;
         place(FIT, end - 80, 11, 64, 34)?;
+        if let Some(editor) = &self.view.editor {
+            editor.position(w, h, place)?;
+        }
         self.scrollbar(hwnd);
         refresh(hwnd);
         Ok(())
@@ -270,11 +363,7 @@ impl State {
     fn sync_text(&self, hwnd: HWND) {
         let ready = self.phase.get() == Phase::Ready;
         let count = if ready {
-            result_text(hwnd)
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .count()
+            text_count(&result_text(hwnd).unwrap_or_default())
         } else {
             0
         };
@@ -347,6 +436,17 @@ pub fn register(instance: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
+fn text_phase(text: &str) -> (&str, Phase) {
+    if text.trim().is_empty() {
+        (
+            "未识别到内容。请框选清晰的文字或图案后重试。",
+            Phase::Failed,
+        )
+    } else {
+        (text, Phase::Ready)
+    }
+}
+
 pub fn show_result(
     instance: HINSTANCE,
     owner: HWND,
@@ -354,13 +454,14 @@ pub fn show_result(
     light: bool,
     title: &str,
 ) -> Result<()> {
+    let (text, phase) = text_phase(text);
     create(
         instance,
         owner,
         title,
         text,
         View::plain(light),
-        Phase::Ready,
+        phase,
         false,
     )
     .map(|_| ())
@@ -400,24 +501,31 @@ impl PluginWindow {
         }
     }
 
+    pub fn show_image(
+        self,
+        instance: HINSTANCE,
+        owner: HWND,
+        name: &str,
+        image: Frame,
+        options: Rc<RefCell<crate::settings::Settings>>,
+        variation: Option<u32>,
+    ) -> Result<()> {
+        if !unsafe { IsWindowVisible(self.0) }.as_bool() {
+            return Ok(());
+        }
+        let mut view = View::plain(options.borrow().appearance.light());
+        view.image_source = unsafe { state(self.0) }.and_then(|s| s.view.image_source.clone());
+        view.set_output(image, options, variation);
+        create(instance, owner, name, "", view, Phase::Ready, false).map(|_| ())
+    }
+
     pub fn complete(self, text: &str, ready: bool) -> Result<()> {
         self.finish(text, if ready { Phase::Ready } else { Phase::Failed })
     }
 
-    pub fn compare(mut self, source: &str) -> Result<()> {
-        if source.trim().is_empty() {
-            return self.complete("未识别到文字，请框选更清晰的区域。", false);
-        }
-        unsafe {
-            if !IsWindowVisible(self.0).as_bool() {
-                return Ok(());
-            }
-            let state = state(self.0).ok_or_else(Error::from_thread)?;
-            set_text(self.0, &state, source, Phase::Ready)?;
-            state.start_translation(self.0)?;
-            self.0 = HWND::default();
-        }
-        Ok(())
+    pub fn text_result(self, text: &str) -> Result<()> {
+        let (text, phase) = text_phase(text);
+        self.finish(text, phase)
     }
 
     pub fn needs_setup(self, message: Option<&str>) -> Result<()> {
@@ -430,7 +538,20 @@ impl PluginWindow {
                 return Ok(());
             }
             let state = state(self.0).ok_or_else(Error::from_thread)?;
-            set_text(self.0, &state, text, phase)?;
+            if state.view.actions.is_some() {
+                // A failed retry must not discard the previous result or its source.
+                state.image_busy(self.0, false);
+                crate::report_error(
+                    Some(self.0),
+                    "无法重新生成图片",
+                    &Error::new(windows::Win32::Foundation::E_FAIL, text),
+                );
+            } else {
+                set_text(self.0, &state, text, phase)?;
+                if phase == Phase::Ready && state.view.image_translation {
+                    state.start_translation(self.0)?;
+                }
+            }
             self.0 = HWND::default();
         }
         Ok(())
@@ -481,13 +602,21 @@ fn set_text(hwnd: HWND, state: &State, value: &str, phase: Phase) -> Result<()> 
     Ok(())
 }
 
+fn text_count(value: &str) -> usize {
+    value.chars().filter(|c| !c.is_whitespace()).count()
+}
+
 fn edit_value(value: &str) -> Vec<u16> {
-    value
-        .replace("\r\n", "\n")
-        .replace('\n', "\r\n")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+    // Win32 multiline edits expect CRLF. Avoid allocating two intermediate strings.
+    let mut wide = Vec::with_capacity(value.len() + 1);
+    for c in value.encode_utf16() {
+        if c == 10 && wide.last() != Some(&13) {
+            wide.push(13);
+        }
+        wide.push(c);
+    }
+    wide.push(0);
+    wide
 }
 
 fn create(
@@ -565,6 +694,14 @@ fn create(
         OPEN_RESULTS.set(OPEN_RESULTS.get() + 1);
         popup::frame(hwnd, popup::Theme::new(state.view.light));
         let setup = || -> Result<()> {
+            let picture = state.view.actions.is_some();
+            let configurable = picture && state.view.image_source.is_some();
+            let shuffle = configurable
+                && state
+                    .view
+                    .actions
+                    .as_ref()
+                    .is_some_and(|a| a.variation.is_some());
             for (id, label) in [
                 (
                     BACK,
@@ -580,8 +717,26 @@ fn create(
                 (EDIT, ""),
                 (OUTPUT, ""),
                 (TRANSLATE, "翻译"),
-                (SAVE, "保存文本"),
-                (COPY, "复制全文"),
+                (
+                    SAVE,
+                    if picture {
+                        "保存图片"
+                    } else {
+                        "保存文本"
+                    },
+                ),
+                (
+                    COPY,
+                    if picture {
+                        "复制图片"
+                    } else {
+                        "复制全文"
+                    },
+                ),
+                (PIN_IMAGE, "贴图"),
+                (IMAGE_SETTINGS, "插件设置"),
+                (REGENERATE, "重新生成"),
+                (SHUFFLE, "换一组"),
                 (CONFIGURE, "去配置"),
                 (RETRY, "重新翻译"),
                 (SMALLER, "缩小"),
@@ -591,9 +746,21 @@ fn create(
                 (LAYOUT, "切换布局"),
                 (PIN, "取消置顶"),
                 (CLOSE, "关闭"),
-            ] {
-                if ((BACK..=OUTPUT).contains(&id)
-                    && (!state.view.translate || state.view.image.is_none()))
+            ]
+            .into_iter()
+            .chain(
+                state
+                    .view
+                    .editor
+                    .iter()
+                    .flat_map(|editor| editor.controls()),
+            ) {
+                if (picture && matches!(id, EDIT | LAYOUT))
+                    || (id == SHUFFLE && !shuffle)
+                    || (id == PIN_IMAGE && !picture)
+                    || (matches!(id, IMAGE_SETTINGS | REGENERATE) && !configurable)
+                    || ((BACK..=OUTPUT).contains(&id)
+                        && (!state.view.translate || state.view.image.is_none()))
                     || (id == TRANSLATE && !state.view.translate)
                     || (matches!(id, CONFIGURE | RETRY) && !state.view.image_translation)
                     || (((SMALLER..=FIT).contains(&id) || id == LAYOUT)
@@ -603,7 +770,9 @@ fn create(
                     continue;
                 }
                 let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
-                let (class, flags) = if matches!(id, EDIT | OUTPUT) {
+                let (class, flags) = if editor::INPUTS.contains(&id) {
+                    (w!("EDIT"), ES_AUTOHSCROLL as u32)
+                } else if matches!(id, EDIT | OUTPUT) {
                     (
                         w!("EDIT"),
                         WS_VSCROLL.0
@@ -628,7 +797,15 @@ fn create(
                     None,
                 )?;
                 SetWindowSubclass(child, Some(child_proc), id, 0).ok()?;
-                if matches!(id, EDIT | OUTPUT) {
+                if editor::INPUTS.contains(&id) {
+                    SendMessageW(
+                        child,
+                        WM_SETFONT,
+                        Some(WPARAM(state.style.borrow().body_font().0 as usize)),
+                        None,
+                    );
+                    SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(8192)), None);
+                } else if matches!(id, EDIT | OUTPUT) {
                     SetWindowSubclass(child, Some(selection::proc), id, 0).ok()?;
                     popup::control_theme(child, state.view.light);
                     SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(4 * 1024 * 1024)), None);
@@ -640,8 +817,13 @@ fn create(
                     );
                 }
             }
+            if let Some(editor) = &state.view.editor {
+                editor.dirty(hwnd, 1);
+            }
             state.position(hwnd)?;
-            set_text(hwnd, &state, text, phase)?;
+            if !picture {
+                set_text(hwnd, &state, text, phase)?;
+            }
             #[cfg(test)]
             if preview && state.view.image.is_some() {
                 // Layout tests render the client into an offscreen bitmap.
@@ -652,7 +834,14 @@ fn create(
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(Some(GetDlgItem(Some(hwnd), EDIT as i32)?));
+                let focus = if let Some(editor) = &state.view.editor {
+                    editor.focus()
+                } else if picture {
+                    COPY
+                } else {
+                    EDIT
+                };
+                let _ = SetFocus(Some(GetDlgItem(Some(hwnd), focus as i32)?));
             }
             Ok(())
         };
@@ -686,6 +875,7 @@ impl State {
             })?);
         }
         let c = style.draw(cache.as_ref().unwrap().dc);
+        let saved = unsafe { SaveDC(c.dc) };
         unsafe {
             IntersectClipRect(c.dc, clip.left, clip.top, clip.right, clip.bottom);
         }
@@ -696,6 +886,7 @@ impl State {
             self.paint_result(&c, layout, clip, t);
         }
         unsafe {
+            RestoreDC(c.dc, saved).ok()?;
             BitBlt(dc, 0, 0, size.right, size.bottom, Some(c.dc), 0, 0, SRCCOPY)?;
         }
         Ok(())
@@ -709,10 +900,15 @@ impl State {
             y,
             viewport,
         } = layout;
-        if let Some(image) = self.view.image.as_ref()
+        if let Some(image) = self.view.displayed().as_ref()
             && self.mode.get() != Mode::Text
         {
-            let tools = layout.toolbar_end();
+            let picture = self.view.actions.is_some();
+            let tools = if picture {
+                w - 60
+            } else {
+                layout.toolbar_end()
+            };
             c.text(
                 "\u{eb9f}",
                 Font::Icon,
@@ -720,7 +916,13 @@ impl State {
                 DT_CENTER,
                 t.muted,
             );
-            c.text("原图", Font::Title, [48, 0, 46, HEADER], DT_LEFT, t.text);
+            c.text(
+                if picture { "预览" } else { "原图" },
+                Font::Title,
+                [48, 0, 46, HEADER],
+                DT_LEFT,
+                t.text,
+            );
             if tools > 420 {
                 c.text(
                     &format!("{} × {}", image.width, image.height),
@@ -736,6 +938,14 @@ impl State {
             {
                 self.zoom
                     .draw(c.dc, image, viewport, self.style.borrow().px(20), t);
+            }
+            if picture {
+                if let Some(editor) = &self.view.editor {
+                    editor.paint(c, t, w, h);
+                }
+                c.fill([0, h - FOOTER, w, 1], 0, t.line);
+                c.fill([w - 56, 18, 1, 20], 0, t.line);
+                return;
             }
             let grip = if self.divider_drag.get().is_some() {
                 t.accent
@@ -833,7 +1043,9 @@ impl State {
             }
         } else if down || active || matches!(id, SOURCE | TARGET) {
             t.tint
-        } else if hot && enabled || matches!(id, SAVE | COPY | RETRY) {
+        } else if hot && enabled
+            || matches!(id, SAVE | COPY | RETRY | PIN_IMAGE | REGENERATE | SHUFFLE)
+        {
             t.hover
         } else {
             t.bg
@@ -851,11 +1063,24 @@ impl State {
         };
         let focus =
             item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+        if let Some(editor) = &self.view.editor
+            && editor::is_control(id)
+        {
+            editor.button(&c, t, item, (w, h), focus, hot || down);
+            return;
+        }
         c.button_face(item.rcItem, bg, focus, false);
         let (icon, label) = match id {
             CONFIGURE => ("\u{e713}", "去配置"),
             RETRY => ("\u{e8c1}", "重新翻译"),
             COPY if self.copied.get() => ("\u{e73e}", "已复制"),
+            PIN_IMAGE => ("\u{e718}", "贴图"),
+            IMAGE_SETTINGS => ("\u{e713}", "插件设置"),
+            SHUFFLE => ("\u{e8b1}", "换一组"),
+            REGENERATE if self.phase.get() == Phase::Pending => ("\u{e895}", "生成中…"),
+            REGENERATE => ("\u{e72c}", "重新生成"),
+            COPY if self.view.actions.is_some() => ("\u{e8c8}", "复制图片"),
+            SAVE if self.view.actions.is_some() => ("\u{e74e}", "保存图片"),
             COPY if self.translation.active() => ("\u{e8c8}", "复制译文"),
             SAVE if self.translation.active() => ("\u{e74e}", "保存译文"),
             TRANSLATE if self.translation.active() => ("\u{e8c1}", "重新翻译"),
@@ -881,7 +1106,7 @@ impl State {
             c.text("布局", Font::Body, [9, 0, 36, h], DT_LEFT, ink);
             c.text("\u{e70d}", Font::Icon, [46, 0, 20, h], DT_CENTER, ink);
         } else if id == ACTUAL {
-            if let Some(img) = &self.view.image {
+            if let Some(img) = &self.view.displayed() {
                 let scale = self
                     .zoom
                     .scale(img, self.layout(hwnd).viewport, style.px(20));
@@ -896,9 +1121,9 @@ impl State {
         } else if label.is_empty() {
             c.text(icon, Font::Icon, [0, 0, w, h], DT_CENTER, ink);
         } else {
-            let width = if id == CONFIGURE {
+            let width = if matches!(id, CONFIGURE | SHUFFLE) {
                 44
-            } else if id == FIT
+            } else if matches!(id, FIT | PIN_IMAGE)
                 || (id == TRANSLATE
                     && !self.translation.active()
                     && !self.translation.has_preview())
@@ -920,7 +1145,7 @@ impl State {
     }
 
     fn zoom(&self, hwnd: HWND, id: usize, p: Option<POINT>) {
-        if let Some(img) = self.view.image.as_ref() {
+        if let Some(img) = self.view.displayed().as_ref() {
             let r = self.layout(hwnd).viewport;
             self.zoom.change(img, r, self.style.borrow().px(20), id, p);
             unsafe {
@@ -933,6 +1158,11 @@ impl State {
     }
 
     fn command(self: &Rc<Self>, hwnd: HWND, id: usize, code: u32) -> Result<()> {
+        if let Some(editor) = &self.view.editor
+            && editor::is_control(id)
+        {
+            return editor.command(self, hwnd, id, code);
+        }
         if id == EDIT && code == EN_CHANGE {
             self.translation.clear_preview(hwnd);
             self.selection.changed();
@@ -981,8 +1211,9 @@ impl State {
                 }
                 SMALLER | ACTUAL | LARGER | FIT => self.zoom(hwnd, id, None),
                 CONFIGURE if self.phase.get() == Phase::Setup => {
-                    crate::HOST_EVENTS
-                        .with_borrow_mut(|q| q.push_back(crate::HostEvent::ConfigureTranslation));
+                    crate::HOST_EVENTS.with_borrow_mut(|q| {
+                        q.push_back(crate::HostEvent::ConfigurePlugin("st.translate".into()))
+                    });
                 }
                 RETRY if self.phase.get() == Phase::Setup => {
                     if let Some(image) = self.view.image.clone() {
@@ -1000,6 +1231,11 @@ impl State {
                             ))
                         });
                     }
+                }
+                COPY | SAVE | PIN_IMAGE | IMAGE_SETTINGS | REGENERATE | SHUFFLE
+                    if self.view.actions.is_some() =>
+                {
+                    self.image_action(hwnd, id)?;
                 }
                 _ if self.phase.get() != Phase::Ready || self.count.get() == 0 => {}
                 COPY => {
@@ -1026,6 +1262,10 @@ fn point(lp: LPARAM) -> POINT {
     }
 }
 
+fn is_edit(id: usize) -> bool {
+    matches!(id, EDIT | OUTPUT) || editor::INPUTS.contains(&id)
+}
+
 unsafe extern "system" fn child_proc(
     child: HWND,
     msg: u32,
@@ -1037,7 +1277,7 @@ unsafe extern "system" fn child_proc(
     unsafe {
         if let Ok(parent) = GetParent(child) {
             match msg {
-                WM_MOUSEMOVE if !matches!(id, EDIT | OUTPUT) => {
+                WM_MOUSEMOVE if !is_edit(id) => {
                     if let Some(s) = state(parent)
                         && s.hover.replace(id) != id
                     {
@@ -1050,7 +1290,7 @@ unsafe extern "system" fn child_proc(
                         refresh(child);
                     }
                 }
-                WM_MOUSELEAVE if !matches!(id, EDIT | OUTPUT) => {
+                WM_MOUSELEAVE if !is_edit(id) => {
                     if let Some(s) = state(parent)
                         && s.hover.get() == id
                     {
@@ -1058,7 +1298,7 @@ unsafe extern "system" fn child_proc(
                     }
                     refresh(child);
                 }
-                WM_SETCURSOR if !matches!(id, EDIT | OUTPUT) => {
+                WM_SETCURSOR if !is_edit(id) => {
                     if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
                         SetCursor(Some(cursor));
                         return LRESULT(1);
@@ -1090,23 +1330,26 @@ unsafe extern "system" fn child_proc(
                                 let _ = SetFocus(Some(next));
                             }
                         }
-                        VK_A if ctrl && matches!(id, EDIT | OUTPUT) => {
+                        VK_A if ctrl && is_edit(id) => {
                             SendMessageW(child, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        }
+                        VK_C if ctrl
+                            && !editor::INPUTS.contains(&id)
+                            && state(parent).is_some_and(|s| s.view.actions.is_some()) =>
+                        {
+                            SendMessageW(parent, WM_COMMAND, Some(WPARAM(COPY)), None);
                         }
                         VK_S if ctrl => {
                             SendMessageW(parent, WM_COMMAND, Some(WPARAM(SAVE)), None);
                         }
-                        VK_RETURN if !matches!(id, EDIT | OUTPUT) => {
+                        VK_RETURN if !is_edit(id) => {
                             SendMessageW(parent, WM_COMMAND, Some(WPARAM(id)), None);
                         }
                         _ => return DefSubclassProc(child, msg, wp, lp),
                     }
                     return LRESULT(0);
                 }
-                WM_CHAR
-                    if matches!(wp.0, 1 | 9 | 19 | 27)
-                        || (wp.0 == 13 && !matches!(id, EDIT | OUTPUT)) =>
-                {
+                WM_CHAR if matches!(wp.0, 1 | 9 | 19 | 27) || (wp.0 == 13 && !is_edit(id)) => {
                     return LRESULT(0);
                 }
                 _ => {}
@@ -1155,7 +1398,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let style = s.style.borrow();
                 m.ptMinTrackSize = POINT {
                     x: style.px(if s.view.image.is_some() { 710 } else { 398 }),
-                    y: style.px(if s.view.image.is_some() { 420 } else { 314 }),
+                    y: style.px(if s.view.editor.is_some() {
+                        556
+                    } else if s.view.image.is_some() {
+                        420
+                    } else {
+                        314
+                    }),
                 };
                 Ok(())
             }
@@ -1171,12 +1420,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let rect = *(lp.0 as *const RECT);
                 Style::new((wp.0 & 0xffff) as f32 / 96., s.view.light).and_then(|style| {
                     let old = s.style.replace(style);
-                    for id in [EDIT, OUTPUT] {
+                    for id in [EDIT, OUTPUT].into_iter().chain(editor::INPUTS) {
                         if let Ok(edit) = GetDlgItem(Some(hwnd), id as i32) {
                             SendMessageW(
                                 edit,
                                 WM_SETFONT,
-                                Some(WPARAM(s.style.borrow().reading_font().0 as usize)),
+                                Some(WPARAM(
+                                    if editor::INPUTS.contains(&id) {
+                                        s.style.borrow().body_font()
+                                    } else {
+                                        s.style.borrow().reading_font()
+                                    }
+                                    .0 as usize,
+                                )),
                                 Some(LPARAM(1)),
                             );
                         }
@@ -1231,6 +1487,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(1);
             }
             WM_COMMAND => s.command(hwnd, wp.0 & 0xffff, (wp.0 >> 16) as u32),
+            WM_TIMER
+                if wp.0 == editor::TIMER
+                    && let Some(editor) = &s.view.editor =>
+            {
+                editor.tick(&s, hwnd)
+            }
             WM_TIMER if wp.0 == FEEDBACK => {
                 let _ = KillTimer(Some(hwnd), FEEDBACK);
                 s.copied.set(false);
@@ -1323,7 +1585,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Ok(())
             }
             WM_MOUSEMOVE if s.zoom.panning() => {
-                if let Some(img) = &s.view.image {
+                if let Some(img) = &s.view.displayed() {
                     let r = s.layout(hwnd).viewport;
                     s.zoom.pan(point(lp), img, r, s.style.borrow().px(20));
                     let _ = InvalidateRect(Some(hwnd), Some(&r), false);
@@ -1349,7 +1611,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         };
         if let Err(err) = result {
-            crate::report_error(Some(hwnd), "识别结果操作失败", &err);
+            crate::report_error(
+                Some(hwnd),
+                if s.view.actions.is_some() {
+                    "图片操作失败"
+                } else {
+                    "识别结果操作失败"
+                },
+                &err,
+            );
         }
         LRESULT(0)
     }
@@ -1361,15 +1631,5 @@ fn result_text(hwnd: HWND) -> Result<String> {
 
 fn edit_text(hwnd: HWND, id: usize) -> Result<String> {
     let edit = unsafe { GetDlgItem(Some(hwnd), id as i32)? };
-    Ok(String::from_utf16_lossy(&read_edit(edit)))
-}
-
-fn read_edit(edit: HWND) -> Vec<u16> {
-    unsafe {
-        let length = GetWindowTextLengthW(edit).max(0) as usize;
-        let mut contents = vec![0u16; length + 1];
-        let len = GetWindowTextW(edit, &mut contents).max(0) as usize;
-        contents.truncate(len);
-        contents
-    }
+    Ok(popup::control_text(edit))
 }

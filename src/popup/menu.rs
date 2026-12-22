@@ -109,6 +109,25 @@ pub(crate) fn at_cursor(hwnd: HWND, light: bool, items: Vec<Item>) -> Result<usi
 
 // Anchor a button menu to the trailing edge, including keyboard invocation.
 // Exclude the button so USER32 can flip above it at the work area's bottom.
+pub(crate) fn choices(options: &[String], current: &str) -> Vec<Item> {
+    options
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Item::new(i + 1, "", name).checked(name == current))
+        .collect()
+}
+
+pub(crate) fn choose<'a>(
+    owner: HWND,
+    button: HWND,
+    light: bool,
+    options: &'a [String],
+    current: &str,
+) -> Result<Option<&'a String>> {
+    let selected = below(owner, button, light, choices(options, current))?;
+    Ok(options.get(selected.wrapping_sub(1)))
+}
+
 pub(crate) fn below(hwnd: HWND, button: HWND, light: bool, items: Vec<Item>) -> Result<usize> {
     let mut rect = RECT::default();
     unsafe {

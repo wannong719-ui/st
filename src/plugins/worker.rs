@@ -34,7 +34,7 @@ use windows::{
 pub(crate) const FLAG: &str = "--st-plugin-worker";
 const CONNECT: Duration = Duration::from_secs(8);
 const TRANSFER: Duration = Duration::from_secs(10);
-use super::protocol::{MAX_INPUT, MAX_OUTPUT};
+use super::protocol::{MAX_INPUT, max_output};
 const MAX_HEADER: usize = 16384;
 const MAX_ERROR: usize = 1024;
 // A nonblocking write larger than the pipe quota can succeed with zero bytes.
@@ -231,7 +231,7 @@ pub(super) fn request(
     drop(data);
     pipe.deadline = Instant::now() + runtime::TIMEOUT + TRANSFER;
     match pipe.receive(1)?.as_slice() {
-        [0] => pipe.receive(MAX_OUTPUT),
+        [0] => pipe.receive(max_output(expected.output == "image")),
         [1] => Err(error(String::from_utf8_lossy(&pipe.receive(MAX_ERROR)?))),
         _ => Err(error("插件进程返回了无效数据")),
     }

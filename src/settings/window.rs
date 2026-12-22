@@ -40,7 +40,7 @@ mod paint;
 mod reorder;
 mod tips;
 use crate::plugins::configuration::{
-    self, Action as ConfigAction, Editor, Kind, MAX_FIELDS, Values,
+    self, Action as ConfigAction, ChoiceDisplay, Editor, Kind, MAX_FIELDS, Values,
 };
 use crate::plugins::{Category, DownloadPrompt};
 use editor::*;
@@ -127,6 +127,7 @@ pub enum Request {
     Plugin(crate::plugins::Command),
     DownloadConfirmed(Box<DownloadPrompt>),
     PluginImage(String),
+    ExtractWatermark,
     PluginSettings(String),
     CheckPlugin(ConfigAction),
     PluginToggle(String, bool),
@@ -173,6 +174,7 @@ impl Request {
             | Self::Plugin(_)
             | Self::DownloadConfirmed(_)
             | Self::PluginImage(_)
+            | Self::ExtractWatermark
             | Self::PluginSettings(_)
             | Self::CheckPlugin(_) => unreachable!(),
             Self::Toggle(id) => {
@@ -338,6 +340,9 @@ fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     let mut items = Vec::new();
     if p.tool.enabled && p.profile.category == Category::Extension {
         items.push(Item::new(1, "\u{eb9f}", "从图片运行…"));
+        if p.id == crate::plugins::WATERMARK {
+            items.push(Item::new(5, "\u{e721}", "提取隐藏水印…"));
+        }
     }
     if !dev {
         if p.update {
@@ -374,6 +379,7 @@ struct State {
     owner: HWND,
     instance: HINSTANCE,
     controls: Vec<(usize, HWND)>,
+    choice_controls: RefCell<Vec<(usize, HWND)>>,
     page: Cell<Page>,
     pointer_at_tab: Cell<Option<POINT>>,
     hovered: Cell<Option<usize>>,
@@ -503,6 +509,7 @@ impl Window {
                 owner,
                 instance,
                 controls: Vec::new(),
+                choice_controls: RefCell::default(),
                 page: Cell::new(Page::General),
                 pointer_at_tab: Cell::default(),
                 hovered: Cell::default(),
@@ -1082,8 +1089,9 @@ impl State {
                 }
             }
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
-            let mut layout = BeginDeferWindowPos(self.controls.len() as i32)?;
-            for &(id, control) in &self.controls {
+            let choices = self.choice_controls.borrow();
+            let mut layout = BeginDeferWindowPos((self.controls.len() + choices.len()) as i32)?;
+            for &(id, control) in self.controls.iter().chain(choices.iter()) {
                 if let Some((_, r, _)) = controls.iter().find(|(key, _, _)| *key == id) {
                     layout = DeferWindowPos(
                         layout,
@@ -1274,6 +1282,13 @@ impl State {
             self.send(Request::Hotkey(index, value))?;
             return Ok(true);
         }
+        if msg.message == WM_KEYDOWN
+            && !self.choice_controls.borrow().is_empty()
+            && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() }
+            && self.choice_key(msg.hwnd, VIRTUAL_KEY(code as u16))?
+        {
+            return Ok(true);
+        }
         if down
             && code == u32::from(VK_RETURN.0)
             && unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() }
@@ -1405,6 +1420,7 @@ impl State {
             1 if p.tool.enabled && p.profile.category == Category::Extension => {
                 Request::PluginImage(p.id)
             }
+            5 if p.tool.enabled && p.id == crate::plugins::WATERMARK => Request::ExtractWatermark,
             2 if !dev && p.update => Request::Plugin(Command::Download(p.id)),
             3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
             4 if !dev && p.installed => {
@@ -1760,14 +1776,7 @@ impl State {
     }
 }
 
-// Use the panel's hint when the edit is empty, even without themed common controls.
-fn control_text(hwnd: HWND) -> String {
-    unsafe {
-        let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
-        let n = GetWindowTextW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf[..n as usize])
-    }
-}
+use crate::popup::control_text;
 
 unsafe extern "system" fn hint_proc(
     hwnd: HWND,
@@ -1820,6 +1829,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     && state
                         .controls
                         .iter()
+                        .chain(state.choice_controls.borrow().iter())
                         .any(|(id, child)| child.0 as usize == wp.0 && !is_edit(*id)) =>
             {
                 if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
@@ -2864,7 +2874,14 @@ mod tests {
                 );
                 let popup = menu::Menu::new(plugin_menu(row, true), 1., true)?;
                 let menu = popup.handle();
-                assert_eq!(GetMenuItemCount(Some(menu)), 1);
+                assert_eq!(
+                    GetMenuItemCount(Some(menu)),
+                    if row.id == crate::plugins::WATERMARK {
+                        2
+                    } else {
+                        1
+                    }
+                );
                 let mut label = [0; 32];
                 let len = GetMenuStringW(menu, 0, Some(&mut label), MF_BYPOSITION);
                 assert_eq!(
@@ -3028,6 +3045,123 @@ mod tests {
                     configuration::load("st.translate")?.unwrap()["base_url"],
                     "http://127.0.0.1:8080/v1"
                 );
+            }
+            if manager.outputs_image("st.watermark") {
+                let crate::plugins::Outcome::Editor(editor) =
+                    manager.open_editor("st.watermark")?
+                else {
+                    panic!()
+                };
+                panel.edit_plugin(editor)?;
+                assert!(visible(INPUT) && visible(SAVE) && !visible(TEST));
+                assert_eq!(control_text(panel.0.control(INPUT)), "仅供预览");
+                let preview = |name: &str| -> Result<()> {
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        let surface = panel.0.surface.borrow();
+                        let surface = surface.as_ref().unwrap();
+                        export_preview(
+                            surface,
+                            std::path::PathBuf::from(dir)
+                                .join(format!("watermark-{name}.png"))
+                                .into_os_string(),
+                        );
+                    }
+                    Ok(())
+                };
+                let choose = |field, option| panel.0.command(choice_id(field, option), 0);
+                let selected = |field, option| {
+                    control_text(panel.0.control(choice_id(field, option))).ends_with("已选中")
+                };
+                assert!(selected(3, 5) && visible(FIELD + 1) && visible(FIELD + 2));
+                assert!(visible(INPUT + 6) && visible(FIELD + 6));
+                assert_eq!(control_text(panel.0.control(INPUT + 6)), "自动");
+                preview("settings")?;
+                choose(3, 4)?;
+                assert!(!visible(choice_id(4, 0)));
+                preview("center-settings")?;
+                let arrow = |from, key: VIRTUAL_KEY, to| -> Result<()> {
+                    assert!(panel.0.key(&MSG {
+                        hwnd: panel.0.control(choice_id(3, from)),
+                        message: WM_KEYDOWN,
+                        wParam: WPARAM(key.0 as usize),
+                        ..Default::default()
+                    })?);
+                    assert!(selected(3, to));
+                    Ok(())
+                };
+                arrow(4, VK_UP, 1)?;
+                arrow(1, VK_LEFT, 0)?;
+                arrow(0, VK_LEFT, 2)?;
+                arrow(2, VK_DOWN, 5)?;
+                arrow(5, VK_LEFT, 4)?;
+                let mut before = RECT::default();
+                GetWindowRect(panel.0.control(choice_id(3, 7)), &mut before)?;
+                choose(3, 7)?;
+                let mut after = RECT::default();
+                GetWindowRect(panel.0.control(choice_id(3, 7)), &mut after)?;
+                assert_eq!(before, after);
+                assert!(visible(choice_id(4, 0)));
+                choose(4, 2)?;
+                panel.0.command(FIELD + 1, 0)?;
+                assert!(visible(choice_id(3, 4)) && visible(choice_id(4, 0)) && visible(INPUT + 6));
+                assert!(!visible(choice_id(7, 0)) && !visible(choice_id(8, 0)));
+                preview("hidden")?;
+                panel.0.command(FIELD + 1, 0)?;
+                assert!(visible(choice_id(7, 0)) && visible(choice_id(8, 0)));
+                assert!(selected(4, 2));
+                if std::env::var_os("ST_SETTINGS_PREVIEW").is_some() {
+                    let dark = Settings {
+                        appearance: Appearance::Dark,
+                        ..Default::default()
+                    };
+                    panel.sync_with_plugins(&dark, None, manager.rows(&s), "")?;
+                    preview("tile-dark")?;
+                    panel.sync_with_plugins(&s, None, manager.rows(&s), "")?;
+                }
+                SetWindowTextW(panel.0.control(INPUT), w!("内部资料"))?;
+                for invalid in [w!(""), w!("300")] {
+                    SetWindowTextW(panel.0.control(INPUT + 6), invalid)?;
+                    panel.0.command(SAVE, 0)?;
+                    assert!(panel.0.editor.borrow().as_ref().unwrap().failed);
+                }
+                SetWindowTextW(panel.0.control(INPUT + 6), w!("35"))?;
+                assert!(panel.0.key(&MSG {
+                    hwnd: panel.0.control(choice_id(5, 0)),
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_RIGHT.0 as usize),
+                    ..Default::default()
+                })?);
+                assert!(selected(5, 1));
+                choose(7, 4)?;
+                choose(8, 1)?;
+                panel.0.command(FIELD + 2, 0)?;
+                panel.0.command(SAVE, 0)?;
+                assert!(panel.0.choice_controls.borrow().is_empty());
+                let values = configuration::load("st.watermark")?.unwrap();
+                for (key, value) in [
+                    ("text", "内部资料"),
+                    ("position", "平铺"),
+                    ("spacing", "宽松"),
+                    ("angle", "水平"),
+                    ("size", "35"),
+                    ("color", "蓝色"),
+                    ("opacity", "25%"),
+                    ("auto", "true"),
+                    ("hidden", "false"),
+                ] {
+                    assert_eq!(values[key], value);
+                }
+                let crate::plugins::Outcome::Editor(editor) =
+                    manager.open_editor("st.watermark")?
+                else {
+                    panic!()
+                };
+                panel.edit_plugin(editor)?;
+                assert!(selected(3, 7) && selected(4, 2));
+                choose(4, 0)?;
+                panel.0.command(CANCEL, 0)?;
+                assert!(panel.0.choice_controls.borrow().is_empty());
+                assert_eq!(configuration::load("st.watermark")?.unwrap(), values);
             }
             panel.0.command(RELOAD_LOCAL, 0)?;
             assert_eq!(

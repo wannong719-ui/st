@@ -4,6 +4,7 @@ use semver::Version;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
+    os::windows::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -28,6 +29,7 @@ pub(super) struct Plugin {
     default_enabled: Option<bool>,
     api_version: u32,
     settings: Option<PathBuf>,
+    pub(super) output: Option<String>,
     #[serde(skip)]
     pub(super) schema: Option<Vec<u8>>,
 }
@@ -53,6 +55,13 @@ impl Manager {
             if p.api_version != 3 {
                 return Err(error("开发插件必须声明 api_version = 3"));
             }
+            if !package::valid_output(
+                &p.id,
+                p.profile().category,
+                p.output.as_deref().unwrap_or("text"),
+            ) {
+                return Err(error("开发插件输出类型无效"));
+            }
             if let Some(path) = &p.settings {
                 let root = file.parent().unwrap();
                 let full = root.join(path).canonicalize()?;
@@ -63,7 +72,7 @@ impl Manager {
                     return Err(error("开发插件配置文件无效"));
                 }
                 let bytes = package::read(&full, 8192)?;
-                super::configuration::Schema::parse(&bytes)?;
+                super::configuration::Schema::parse(&bytes, p.output.as_deref() == Some("image"))?;
                 p.schema = Some(bytes);
             }
             if p.id == "st.translate" && p.schema.is_none() {
@@ -144,7 +153,7 @@ impl Catalog {
             .collect()
     }
 
-    pub(super) fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+    pub(super) fn command(&self, id: &str) -> Result<Command> {
         require_normal_user()?;
         let plugin = self
             .plugins
@@ -156,7 +165,16 @@ impl Catalog {
         let mut command = Command::new(&program);
         command
             .current_dir(program.parent().unwrap())
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
             .stderr(Stdio::inherit());
-        runtime::invoke(command, data)
+        Ok(command)
+    }
+    pub(super) fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        let command = self.command(id)?;
+        runtime::invoke(
+            command,
+            data,
+            self.plugins[id].output.as_deref() == Some("image"),
+        )
     }
 }

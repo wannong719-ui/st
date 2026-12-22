@@ -43,10 +43,7 @@ impl Content {
         match self {
             Self::Text(text) => clipboard::copy_text(owner, text),
             Self::Files(files) => clipboard::copy_files(owner, files),
-            Self::Image(_) => {
-                let frame = self.image()?;
-                clipboard::copy_selection(owner, &frame, frame.bounds)
-            }
+            Self::Image(_) => clipboard::copy_image(owner, &self.image()?),
         }
     }
 

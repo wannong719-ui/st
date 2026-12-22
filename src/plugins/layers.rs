@@ -1,0 +1,204 @@
+//! A bounded cache of a single transparent stamp and its placement list.
+//! Only the official watermark plugin can opt in to automatic screenshot output.
+use super::{
+    Manager, Request, Settings,
+    configuration::{self, Values},
+    error, output, protocol,
+    protocol::Reply,
+};
+use crate::capture::Frame;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use windows::core::Result;
+
+pub(crate) const WATERMARK: &str = "st.watermark";
+// Old Dev builds used named sizes and a discontinued layout. Missing keys
+// are filled from the plugin defaults when preparing the settings.
+pub(super) fn migrate_defaults(values: &mut Values) {
+    // The remaining hidden switch also covers the former dual mode.
+    values.remove("visible");
+    if values.get("position").is_some_and(|s| s == "自然散布") {
+        values.remove("position");
+    }
+    if values
+        .get("size")
+        .is_some_and(|s| matches!(s.as_str(), "小" | "中" | "大"))
+    {
+        values.remove("size");
+    }
+}
+
+static REVISION: AtomicU64 = AtomicU64::new(1);
+pub(super) fn invalidate() {
+    REVISION.fetch_add(1, Ordering::Release);
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    automatic: Mutex<(u64, Option<Values>)>,
+    last: Mutex<Option<Arc<Layer>>>,
+    pub(super) session: super::reusable::Session,
+}
+
+struct Layer {
+    size: (u32, u32),
+    settings: Values,
+    stamp: Frame,
+    positions: Vec<(usize, usize)>,
+}
+
+impl Layer {
+    fn parse(data: &[u8], size: (u32, u32), settings: &Values) -> Result<Self> {
+        let bad = || error("插件返回的图层无效");
+        let (count, data) = data.split_at_checked(4).ok_or_else(bad)?;
+        let n = u32::from_le_bytes(count.try_into().unwrap()) as usize;
+        if !(1..=1_000_000).contains(&n) {
+            return Err(bad());
+        }
+        let (coords, png) = data.split_at_checked(8 * n).ok_or_else(bad)?;
+        let stamp = output::decode_image(png, image::ImageFormat::Png)?;
+        let (w, h) = size;
+        if u64::from(stamp.width) * u64::from(stamp.height) * n as u64 > u64::from(w) * u64::from(h)
+        {
+            return Err(bad());
+        }
+        let mut positions = Vec::with_capacity(n);
+        for pair in coords.as_chunks::<8>().0 {
+            let x = u32::from_le_bytes(pair[..4].try_into().unwrap());
+            let y = u32::from_le_bytes(pair[4..].try_into().unwrap());
+            if stamp.width > w || stamp.height > h || x > w - stamp.width || y > h - stamp.height {
+                return Err(bad());
+            }
+            positions.push((x as usize, y as usize));
+        }
+        Ok(Self {
+            size,
+            settings: settings.clone(),
+            stamp,
+            positions,
+        })
+    }
+    fn draw(&self, target: &mut Frame) {
+        let stride = target.width as usize * 4;
+        let width = self.stamp.width as usize * 4;
+        for &(x, y) in &self.positions {
+            for (j, row) in self.stamp.pixels.chunks_exact(width).enumerate() {
+                let start = (y + j) * stride + x * 4;
+                for (src, dst) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(target.pixels[start..start + width].as_chunks_mut::<4>().0)
+                {
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let a = u32::from(src[3]) * 255;
+                    let b = u32::from(dst[3]) * u32::from(255 - src[3]);
+                    let total = a + b;
+                    for k in 0..3 {
+                        dst[k] = ((u32::from(src[k]) * a + u32::from(dst[k]) * b + total / 2)
+                            / total) as u8;
+                    }
+                    dst[3] = ((total + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+impl Manager {
+    pub(crate) fn auto_watermark(&self, options: &Settings) -> Result<Option<Values>> {
+        if !self.outputs_image(WATERMARK) || !self.enabled(WATERMARK, options) {
+            return Ok(None);
+        }
+        let revision = REVISION.load(Ordering::Acquire);
+        let mut cache = self.layers.automatic.lock().unwrap();
+        if cache.0 != revision {
+            let saved = configuration::load(WATERMARK)?
+                .filter(|s| s.get("auto").is_some_and(|v| v == "true"));
+            let values = saved
+                .map(|v| self.schema(WATERMARK)?.prepare(&v))
+                .transpose()?;
+            *cache = (revision, values);
+        }
+        Ok(cache.1.clone())
+    }
+
+    fn pixel_request(&self, frame: &Frame, values: &Values) -> Result<Vec<u8>> {
+        let req = if frame.pixels.len() <= 64 * 1024 * 1024 {
+            Request::Bgra(frame)
+        } else {
+            Request::Image(output::png_bytes(frame)?)
+        };
+        self.watermark_request(req.encode(values)?)
+    }
+
+    pub(crate) fn extract_watermark(&self, frame: &Frame) -> Result<super::Outcome> {
+        if !self.outputs_image(WATERMARK) {
+            return Err(error("水印插件不可用"));
+        }
+        let raw = self.pixel_request(
+            frame,
+            &Values::from([("st_action".into(), "extract".into())]),
+        )?;
+        match protocol::parse(&raw)? {
+            Reply::Image(bytes, image::ImageFormat::Png) => Ok(super::Outcome::Image(
+                "提取的隐藏水印".into(),
+                output::decode_image(bytes, image::ImageFormat::Png)?,
+                None,
+            )),
+            Reply::Text(reply) => Ok(super::Outcome::Text("旧版隐藏水印".into(), reply.text)),
+            _ => Err(error("未收到有效的隐藏水印图案")),
+        }
+    }
+
+    pub(crate) fn apply_watermark(&self, frame: &Frame, values: &Values) -> Result<Frame> {
+        let size = (frame.width, frame.height);
+        if values.get("hidden").is_some_and(|v| v == "true") {
+            let mut raw = self.pixel_request(frame, values)?;
+            match protocol::parse(&raw)? {
+                Reply::Bgra(bytes) if bytes.len() == frame.pixels.len() => {
+                    let off = raw.len() - bytes.len();
+                    raw.copy_within(off.., 0);
+                    raw.truncate(frame.pixels.len());
+                    return Ok(Frame {
+                        bounds: frame.bounds,
+                        width: size.0,
+                        height: size.1,
+                        pixels: raw,
+                    });
+                }
+                Reply::Image(bytes, fmt) if frame.pixels.len() > 64 * 1024 * 1024 => {
+                    let mut img = output::decode_image(bytes, fmt)?;
+                    if (img.width, img.height) != size {
+                        return Err(error("水印图片尺寸不匹配"));
+                    }
+                    img.bounds = frame.bounds;
+                    return Ok(img);
+                }
+                _ => return Err(error("插件未返回有效的水印图片")),
+            }
+        }
+        let cached = self.layers.last.lock().unwrap().clone();
+        let layer = if let Some(prev) = cached.filter(|l| l.size == size && l.settings == *values) {
+            prev
+        } else {
+            let req = Request::Layer(size.0, size.1).encode(values)?;
+            let raw = self.watermark_request(req)?;
+            let Reply::Layer(data) = protocol::parse(&raw)? else {
+                return Err(error("插件未返回图层"));
+            };
+            let new = Arc::new(Layer::parse(data, size, values)?);
+            if new.stamp.pixels.len() + new.positions.len() * 16 <= 4 * 1024 * 1024 {
+                self.layers.last.lock().unwrap().replace(new.clone());
+            }
+            new
+        };
+        let mut result = frame.clone();
+        layer.draw(&mut result);
+        Ok(result)
+    }
+}

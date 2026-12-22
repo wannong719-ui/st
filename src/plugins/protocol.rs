@@ -4,6 +4,7 @@ use super::{
     error,
 };
 use serde::Deserialize;
+#[cfg(test)]
 use serde_json::json;
 use windows::core::Result;
 
@@ -12,7 +13,10 @@ const BODY: usize = 64 * 1024 * 1024;
 const LAYOUT: usize = 2 * 1024 * 1024;
 pub(super) const MAX_INPUT: usize = 4 + HEADER + BODY;
 // Bound the entire stdout stream, including progress, independently of stdin.
-pub(super) const MAX_OUTPUT: usize = LAYOUT + HEADER + 4 + 200 * 1024;
+pub(super) fn max_output(image: bool) -> usize {
+    let body = if image { BODY } else { LAYOUT };
+    body + HEADER + 4 + 200 * 1024
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Translation {
@@ -23,6 +27,8 @@ pub(super) enum Translation {
 
 pub(super) enum Request<'a> {
     Image(Vec<u8>),
+    Layer(u32, u32),
+    Bgra(&'a crate::capture::Frame),
     Layout(Vec<u8>),
     Text(&'a str, Translation),
     Test,
@@ -32,39 +38,87 @@ pub(super) enum Request<'a> {
 impl Request<'_> {
     pub fn encode(self, settings: &Values) -> Result<Vec<u8>> {
         configuration::encode(settings)?;
-        let layout = matches!(&self, Self::Layout(_));
-        let (mut header, mut body) = match self {
-            Self::Image(body) | Self::Layout(body) => {
-                if body.is_empty() || body.len() > BODY {
+        #[derive(serde::Serialize)]
+        struct Input<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            bytes: usize,
+            settings: &'a Values,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mime: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            field: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            value: Option<&'a str>,
+        }
+        let dimensions;
+        let mut header = Input {
+            kind: "test",
+            bytes: 0,
+            settings,
+            mime: None,
+            field: None,
+            value: None,
+        };
+        let mut body = Vec::new();
+        let mut pixels = None;
+        let layout = matches!(self, Self::Layout(_));
+        match self {
+            Self::Image(data) | Self::Layout(data) => {
+                if data.is_empty() || data.len() > BODY {
                     return Err(error("请缩小图片，最多 64 MiB"));
                 }
-                (
-                    json!({"type":if layout {"layout"} else {"image"},"mime":"image/png"}),
-                    body,
-                )
+                header.kind = if layout { "layout" } else { "image" };
+                header.mime = Some("image/png");
+                body = data;
+            }
+            Self::Layer(w, h) => {
+                header.kind = "layer";
+                dimensions = format!("{w}x{h}");
+                header.value = Some(&dimensions);
+            }
+            Self::Bgra(frame) => {
+                if frame.pixels.is_empty() || frame.pixels.len() > BODY {
+                    return Err(error("位图大小超出限制"));
+                }
+                header.kind = "bgra";
+                dimensions = format!("{}x{}", frame.width, frame.height);
+                header.value = Some(&dimensions);
+                pixels = Some(&frame.pixels);
             }
             Self::Text(value, mode) => {
                 if value.contains('\0') {
                     return Err(error("文字包含无效字符"));
                 }
-                (
-                    json!({"type":match mode {Translation::Input=>"input",Translation::Detect=>"detect",Translation::Read=>"text"},"value":value}),
-                    vec![],
-                )
+                header.kind = match mode {
+                    Translation::Input => "input",
+                    Translation::Detect => "detect",
+                    Translation::Read => "text",
+                };
+                header.value = Some(value);
             }
-            Self::Test => (json!({"type":"test"}), vec![]),
-            Self::Options(field) => (json!({"type":"options","field":field}), vec![]),
-        };
-        header["bytes"] = json!(body.len());
-        header["settings"] = json!(settings);
+            Self::Test => {}
+            Self::Options(field) => {
+                header.kind = "options";
+                header.field = Some(field);
+            }
+        }
+        header.bytes = pixels.map_or(body.len(), Vec::len);
         let raw = serde_json::to_vec(&header).map_err(error)?;
         if raw.len() > HEADER {
             return Err(error("插件请求过长，请减少文字或配置内容"));
         }
         let offset = 4 + raw.len();
-        let len = body.len();
-        body.resize(len + offset, 0);
-        body.copy_within(..len, offset);
+        if let Some(pixels) = pixels {
+            // The original BGRA frame stays borrowed. Copy it just once, after the header.
+            body.reserve_exact(offset + pixels.len());
+            body.resize(offset, 0);
+            body.extend_from_slice(pixels);
+        } else {
+            let len = body.len();
+            body.resize(len + offset, 0);
+            body.copy_within(..len, offset);
+        }
         body[..4].copy_from_slice(&(raw.len() as u32).to_le_bytes());
         body[4..offset].copy_from_slice(&raw);
         Ok(body)
@@ -85,6 +139,16 @@ enum Header {
         value: String,
         #[serde(default, deserialize_with = "optional")]
         detected_source: Option<String>,
+    },
+    Layer {
+        bytes: usize,
+    },
+    Bgra {
+        bytes: usize,
+    },
+    Image {
+        bytes: usize,
+        mime: String,
     },
     Layout {
         bytes: usize,
@@ -119,6 +183,9 @@ pub(super) struct TextReply {
 }
 pub(super) enum Reply<'a> {
     Text(TextReply),
+    Layer(&'a [u8]),
+    Bgra(&'a [u8]),
+    Image(&'a [u8], image::ImageFormat),
     Layout(&'a [u8]),
     None,
     Options(Vec<String>),
@@ -148,6 +215,23 @@ pub(super) fn parse(mut raw: &[u8]) -> Result<Reply<'_>> {
             {
                 last = percent;
                 raw = body;
+            }
+            Header::Image { bytes, mime } if (1..=BODY).contains(&bytes) && bytes == body.len() => {
+                let format = match mime.as_str() {
+                    "image/png" => image::ImageFormat::Png,
+                    "image/jpeg" => image::ImageFormat::Jpeg,
+                    _ => return Err(invalid()),
+                };
+                if image::guess_format(body).ok() != Some(format) {
+                    return Err(invalid());
+                }
+                return Ok(Reply::Image(body, format));
+            }
+            Header::Layer { bytes } if (1..=BODY).contains(&bytes) && bytes == body.len() => {
+                return Ok(Reply::Layer(body));
+            }
+            Header::Bgra { bytes } if (1..=BODY).contains(&bytes) && bytes == body.len() => {
+                return Ok(Reply::Bgra(body));
             }
             Header::Layout { bytes } if (1..=LAYOUT).contains(&bytes) && bytes == body.len() => {
                 return Ok(Reply::Layout(body));
@@ -217,6 +301,52 @@ mod tests {
         ] {
             assert!(parse(&invalid).is_err());
         }
+    }
+    #[test]
+    fn image_results_are_typed_and_bounded() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let raw = |mime: &str, bytes: usize| {
+            let mut buf = frame(&json!({"type":"image","mime":mime,"bytes":bytes}).to_string());
+            buf.extend(png);
+            buf
+        };
+        let buf = raw("image/png", png.len());
+        assert!(
+            matches!(parse(&buf),Ok(Reply::Image(bytes, image::ImageFormat::Png)) if bytes==png)
+        );
+        assert!(super::super::runtime::text(&buf).is_err());
+        assert!(crate::output::decode_image(png, image::ImageFormat::Png).is_err());
+        for invalid in [
+            raw("image/jpeg", 8),
+            raw("image/svg+xml", 8),
+            raw("image/png", 0),
+            raw("image/png", 7),
+            raw("image/png", BODY + 1),
+            buf.repeat(2),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+        assert_eq!(max_output(true) - max_output(false), BODY - LAYOUT);
+    }
+
+    #[test]
+    fn raw_frame_follows_the_declared_header_without_altering_pixels() {
+        let frame = crate::capture::Frame {
+            width: 2,
+            height: 1,
+            bounds: Default::default(),
+            pixels: vec![3, 2, 1, 255, 6, 5, 4, 0],
+        };
+        let settings = Values::from([("text".into(), "换行\\水印".into())]);
+        let msg = Request::Bgra(&frame).encode(&settings).unwrap();
+        let n = u32::from_le_bytes(msg[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&msg[4..4 + n]).unwrap(),
+            json!({
+                "type":"bgra","bytes":8,"settings":settings,"value":"2x1"
+            })
+        );
+        assert_eq!(&msg[4 + n..], frame.pixels);
     }
     #[test]
     fn input_sizes_include_escaping() {

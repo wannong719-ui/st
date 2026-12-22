@@ -569,9 +569,7 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
             panic!()
         };
         assert_eq!(text.replace("\r\n", "\n"), original.replace("\r\n", "\n"));
-        let Outcome::TranslationSource(source) =
-            manager.run("st.translate", &frame, engine.clone())?
-        else {
+        let Outcome::Text(_, source) = manager.run("st.translate", &frame, engine.clone())? else {
             panic!()
         };
         assert_eq!(source, text);
@@ -1054,6 +1052,177 @@ fn old_signed_packages_need_replacement() -> Result<()> {
         let path = dir.join(format!("{id}.stplugin"));
         assert!(package::inspect(&fs::read(path)?, None).is_err());
         assert!(!mgr.configurable(id));
+    }
+    Ok(())
+}
+
+#[test]
+fn image_output_only_for_image_extensions() {
+    assert!(package::valid_output(
+        "st.example",
+        Category::Extension,
+        "image"
+    ));
+    for (id, category) in [
+        ("st.example", Category::Ocr),
+        ("st.translate", Category::Extension),
+        ("st.textpick", Category::Extension),
+    ] {
+        assert!(!package::valid_output(id, category, "image"));
+        assert!(package::valid_output(id, category, "text"));
+    }
+    assert!(!package::valid_output(
+        "st.example",
+        Category::Extension,
+        "file"
+    ));
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+#[ignore = "run st-plugins/Dev.ps1 -Test with local plugins"]
+fn local_watermark() -> Result<()> {
+    let config = std::env::var("ST_DEV_TEST_CONFIG").unwrap();
+    configure(&["st".into(), "--dev-plugins".into(), config])?;
+    check_watermark(Manager::load()?)
+}
+
+#[test]
+#[ignore = "run plugin-kit/Test-Plugins.ps1 with an isolated test key"]
+fn signed_watermark_offline() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var_os("ST_OFFLINE_FIXTURE").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let name = "st.watermark.stplugin";
+    fs::copy(fixture.join("plugins").join(name), dir.join(name))?;
+    let manager = Manager::load()?;
+    assert!(manager.catalog.is_empty());
+    check_watermark(manager)
+}
+
+fn check_watermark(manager: Manager) -> Result<()> {
+    let id = "st.watermark";
+    assert!(manager.outputs_image(id));
+    assert!(!manager.outputs_image("st.qrcode"));
+    assert!(manager.enabled(id, &Settings::default()));
+    let original = output::from_image(image::DynamicImage::new_rgba8(640, 400))?;
+    let run = || -> Result<Frame> {
+        let Outcome::Image(name, frame, None) = manager.run(id, &original, Recognition::Windows)?
+        else {
+            panic!()
+        };
+        assert_eq!(name, "水印");
+        assert_eq!((frame.width, frame.height), (640, 400));
+        Ok(frame)
+    };
+    let five = run()?;
+    assert!(five.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert!(five.pixels.as_chunks::<4>().0.iter().all(|p| p[3] <= 102));
+    let Outcome::Editor(mut editor) = manager.open_editor(id)? else {
+        panic!()
+    };
+    for (key, value) in [
+        ("text", "ST 预览"),
+        ("position", "右下角"),
+        ("color", "红色"),
+        ("angle", "水平"),
+    ] {
+        editor.values.insert(key.into(), value.into());
+    }
+    configuration::save(id, editor.values)?;
+    let corner = run()?;
+    assert!(corner.pixels[..320 * 640 * 4].iter().all(|v| *v == 0));
+    assert!(
+        corner
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 60 && p[2] > p[0])
+    );
+    let options = Settings::default();
+    assert!(manager.auto_watermark(&options)?.is_none());
+    let mut values = configuration::load(id)?.unwrap();
+    let src = output::from_image(image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_pixel(640, 400, image::Rgba([255; 4])),
+    ))?;
+    assert!(manager.extract_watermark(&src).is_err());
+    values.insert("hidden".into(), "true".into());
+    values.insert("auto".into(), "true".into());
+    for hidden in ["false", "true"] {
+        values.insert("hidden".into(), hidden.into());
+        // Simulate upgrading a saved dual-switch draft.
+        let mut legacy = values.clone();
+        legacy.insert("visible".into(), "true".into());
+        configuration::save(id, legacy)?;
+        let params = manager.auto_watermark(&options)?.unwrap();
+        assert!(!params.contains_key("visible"));
+        let output = manager.apply_watermark(&src, &params)?;
+        assert!(src.pixels.iter().all(|b| *b == 255));
+        let extracted = manager.extract_watermark(&output);
+        if hidden == "true" {
+            let Outcome::Image(_, mask, None) = extracted? else {
+                panic!()
+            };
+            assert!(output.pixels.iter().all(|&v| v >= 252));
+            assert_eq!((mask.width, mask.height), (640, 400));
+            assert!(mask.pixels[..320 * 640 * 4].iter().all(|&v| v == 255));
+            assert!(mask.pixels.as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
+        } else {
+            assert!(extracted.is_err());
+            assert!(output.pixels.as_chunks::<4>().0.iter().any(|p| p[2] > p[0]));
+        }
+    }
+    values.insert("auto".into(), "false".into());
+    configuration::save(id, values)?;
+    assert!(manager.auto_watermark(&options)?.is_none());
+    assert!(original.pixels.iter().all(|v| *v == 0));
+    Ok(())
+}
+
+#[cfg(st_channel = "dev")]
+#[test]
+#[ignore = "opt-in benchmark using a local optimized watermark binary"]
+fn watermark_timing() -> Result<()> {
+    use std::time::Instant;
+    let config = std::env::var("ST_DEV_TEST_CONFIG").unwrap();
+    configure(&["st".into(), "--dev-plugins".into(), config])?;
+    let manager = Manager::load()?;
+    let mut values = manager.schema(WATERMARK)?.prepare(&Default::default())?;
+    for (w, h) in [(800, 600), (1920, 1080), (3840, 2160)] {
+        let rgb = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([x as u8, (x + y) as u8, y as u8, 255])
+        });
+        let frame = output::from_image(image::DynamicImage::ImageRgba8(rgb))?;
+        for hidden in ["false", "true"] {
+            values.insert("hidden".into(), hidden.into());
+            let mut times = vec![];
+            for _ in 0..6 {
+                let before = Instant::now();
+                let result = manager.apply_watermark(&frame, &values)?;
+                times.push(before.elapsed().as_secs_f64() * 1000.);
+                std::hint::black_box(result);
+            }
+            let cold = times.remove(0);
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "TIMING {w}x{h} hidden={hidden} first={cold:.2}ms median={:.2}ms",
+                times[2]
+            );
+        }
+        let before = Instant::now();
+        let bytes = Request::Image(output::png_bytes(&frame)?).encode(&values)?;
+        let data = manager.invoke(WATERMARK, bytes)?;
+        let protocol::Reply::Image(bytes, fmt) = protocol::parse(&data)? else {
+            panic!()
+        };
+        std::hint::black_box(output::decode_image(bytes, fmt)?);
+        eprintln!(
+            "TIMING {w}x{h} hidden via PNG {:.2}ms",
+            before.elapsed().as_secs_f64() * 1000.
+        );
     }
     Ok(())
 }

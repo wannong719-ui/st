@@ -51,7 +51,18 @@ try {
     }
     [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
         [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
-    foreach ($test in 'signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+    # Test a signed image-producing plugin independently of the text-only v0.6.0 catalog.
+    $sample = @{
+        File = 'st.watermark.stplugin'
+        Manifest = [ordered]@{
+            id = 'st.watermark'; name = '水印'; description = '离线水印测试'; version = '0.1.0'
+            api_version = [long]3; min_st_version = '0.6.0'; platform = 'windows-x86_64'; author = 'ST'
+            mode = 'once'; input = 'image'; output = 'image'; network = $false; entrypoints = @('screenshot')
+            settings = Get-Content -LiteralPath "$plugins/plugins/watermark/settings.json" -Raw | ConvertFrom-Json
+        }
+    }
+    $null = New-PluginPackage $sample "$plugins/plugins/watermark/target/debug/st-watermark.exe" $store $rsa
+    foreach ($test in 'signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
     }
 } finally {

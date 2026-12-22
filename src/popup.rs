@@ -11,11 +11,25 @@ use windows::{
         Graphics::Gdi::*,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::GetCursorPos,
+            WindowsAndMessaging::{GetCursorPos, GetWindowTextLengthW, GetWindowTextW},
         },
     },
     core::{Error, Result, w},
 };
+
+pub fn control_text(hwnd: HWND) -> String {
+    String::from_utf16_lossy(&read_edit(hwnd))
+}
+
+pub fn read_edit(edit: HWND) -> Vec<u16> {
+    unsafe {
+        let length = GetWindowTextLengthW(edit).max(0) as usize;
+        let mut contents = vec![0u16; length + 1];
+        let len = GetWindowTextW(edit, &mut contents).max(0) as usize;
+        contents.truncate(len);
+        contents
+    }
+}
 
 pub fn round_window(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::*;

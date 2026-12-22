@@ -12,7 +12,7 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 ..\st-plugins\Dev.ps1
 ```
 
-脚本编译四个插件和 `dist\dev\st-dev.exe`，启动后可在「扩展管理」看到「本地开发」。按 `Ctrl+Shift+F1` 截图，或从「⋯ → 从图片运行…」选择本地图片。OCR 引擎在「图文识别」管理。
+脚本编译五个本地插件和 `dist\dev\st-dev.exe`，启动后可在「扩展管理」看到「本地开发」。按 `Ctrl+Shift+F1` 截图，或从「⋯ → 从图片运行…」选择本地图片。OCR 引擎在「图文识别」管理。
 
 | 目的 | 命令或操作 |
 | --- | --- |
@@ -32,10 +32,11 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 .\plugin-kit\Test-Plugins.ps1
 ```
 
-脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个插件和测试目录。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
+脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个已发布插件、对应的测试目录和一份独立水印测试包。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
 
 | 测试 | 验证范围 |
 | --- | --- |
+| `signed_watermark_offline` | 无目录时验证水印包签名、默认五点分布、保存设置、四角署名、自动添加开关、单开关模式迁移及隐藏图案提取 |
 | `signed_plugin_lifecycle` | 二维码插件下载安装、执行、拒绝篡改、升级、回退和卸载 |
 | `offline_installed_plugins` | 无网络、缓存丢失或损坏时加载四个本地包，读取配置并运行 OCR 和二维码识别 |
 | `signed_ocr_translation` | 翻译设置、手动获取模型、测试连接、输入翻译和语种回传，使用本地模拟服务 |
@@ -48,10 +49,11 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 
 ## API v3
 
-主程序当前接入 Windows x64 官方签名插件的单次任务（`mode: once`）。每次以 `plugin.exe --st-v3` 启动一个进程，单次限时 20 秒。没有无参探测、旧参数重试或旧消息解析。第三方导入、图片或文件等通用输出、长截图和录制会话仍处于协议设计阶段。
+主程序当前接入 Windows x64 官方签名插件的单次任务（`mode: once`）。每次以 `plugin.exe --st-v3` 启动一个进程，单次限时 20 秒。没有无参探测、旧参数重试或旧消息解析。开发版支持图片结果，第三方导入、文件输出、长截图和录制会话仍处于协议设计阶段。
 
 | 插件 ID | 请求类型 | 主程序接收的结果 |
 | --- | --- | --- |
+| `st.watermark`（本地开发） | `image` | 支持明水印或隐藏水印、自动输出、手动编辑和从原图提取黑白图案 |
 | `st.qrcode` | `image` | 二维码文字，未识别到时为空 |
 | `st.textpick` | `image`、`layout` | 全文或原图坐标下的词框 |
 | `st.paddleocr` | `image`、`layout` | 本地 OCR 全文或词框，供 F7、取词或截图翻译使用 |
@@ -61,6 +63,9 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正文写入标准输入，随后关闭写端。插件可先写入进度消息，最后写入一条结果并退出。标准输出只允许写协议消息，诊断信息写入标准错误并避开密钥和原文。主程序拒绝截断、重复终态、尾随数据及不符合当前请求的结果。
 
 - 消息头上限为 64 KiB，其中 `settings` 对象最多 32 KiB。图片输入使用 PNG 正文，最多 64 MiB。`layout` 响应的 JSON 正文最多 2 MiB。
+- 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，开发版水印尚未列入线上目录。
+- 所有扩展共用同一套设置表单。按顺序在 `settings.json` 声明字段，ST 自动处理分组、开关并排、菜单、色块、点位网格和条件显示。`max_length`、`integer_range` 和 `require_one` 分别限制文本长度、整数范围和一组开关中至少开启一项。参考 `st-plugins/docs/v3/manifest.md` 和 `st-plugins/plugins/watermark/settings.json`，使用现有控件无需为插件编写新的设置窗口。
+- 本地图片处理插件可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
 - `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
 - 截图翻译先在本机完成 OCR，只把文字和翻译插件自身的配置交给 `st.translate`。用户选择的引擎不可用时使用 Windows OCR。识别失败回退由「图文识别」中的选项控制，翻译请求失败不会触发第二次翻译。
 
