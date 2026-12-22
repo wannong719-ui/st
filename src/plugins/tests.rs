@@ -33,7 +33,11 @@ fn elevated_signed_qrcode() -> Result<()> {
         ))
     })?;
     assert!(crate::admin::elevated());
-    let reply = runtime::installed(&path, &manifest, None, png)?;
+    let reply = runtime::installed(
+        &path,
+        &manifest,
+        Request::Image(png).encode(&Default::default())?,
+    )?;
     assert_eq!(runtime::text(&reply)?, "ST local plugin test");
     assert!(crate::admin::elevated());
     Ok(())
@@ -60,17 +64,23 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     use crate::settings::OcrEngine;
     let mut before = Manager::default();
     let manifest = Manifest {
-        category: None,
-        icon: None,
+        category: Some(Category::Ocr),
+        icon: Some(Icon::Ocr),
         default_enabled: None,
         id: PADDLE.into(),
         name: "PaddleOCR".into(),
-        description: "离线识别中英文，为取词、图片翻译和 F7 提供文字".into(),
+        description: "离线识别横排中文和英文，无需安装系统语言包".into(),
         version: Version::new(0, 1, 0),
         min_st_version: Version::new(0, 3, 0),
-        api_version: 1,
+        api_version: 3,
         platform: "windows-x86_64".into(),
-        action: "image-to-text".into(),
+        author: "ST".into(),
+        mode: "once".into(),
+        input: "image".into(),
+        output: "text".into(),
+        entrypoints: vec!["screenshot".into()],
+        network: false,
+        settings: None,
         executable_sha256: "0".repeat(64),
     };
     before.catalog.insert(
@@ -83,11 +93,24 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     );
     let prompt = before.download_prompt(PADDLE).unwrap();
     assert!(prompt.activates_engine());
+    let mut old_install = before.clone();
+    old_install.incompatible.insert(PADDLE.into());
+    let mut replacement = before.clone();
+    replacement
+        .installed
+        .insert(PADDLE.into(), manifest.clone());
+    let mut prefs = Settings {
+        ocr_engine: OcrEngine::Windows,
+        ..Default::default()
+    };
+    prefs.plugins.entry(PADDLE.into()).or_default().enabled = false;
+    assert!(replacement.install_settings(&old_install, &prefs).is_none());
+    assert_eq!(replacement.recognition(&prefs), Recognition::Windows);
     assert_eq!(
         prompt.description,
         "离线识别横排中文和英文，无需安装系统语言包"
     );
-    assert_ne!(prompt.description, manifest.description);
+    assert_eq!(prompt.description, manifest.description);
     let mut after = before.clone();
     after.installed.insert(PADDLE.into(), manifest);
     assert!(after.download_prompt(PADDLE).is_none());
@@ -137,6 +160,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
 
     let mut qr = after.installed[PADDLE].clone();
     qr.id = "st.qrcode".into();
+    qr.category = Some(Category::Extension);
     old.toolbar_order = vec!["st.translate".into(), "ocr".into()];
     old.plugins.insert(
         qr.id.clone(),
@@ -168,7 +192,7 @@ fn inaccessible_store_is_not_an_empty_installation() -> Result<()> {
 #[test]
 fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let cache = tmp.path().join("catalog.dat");
+    let cache = tmp.path().join("catalog-v3.dat");
     fs::write(&cache, b"previous")?;
     let requests = std::cell::RefCell::new(Vec::new());
     let result = fetch_catalog(tmp.path(), |host, path, limit| {
@@ -181,11 +205,11 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
         requests.into_inner(),
         [
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/index.sig".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3/index.sig".to_owned(),
                 package::SIGNATURE_BYTES,
             ),
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/index.json".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3/index.json".to_owned(),
                 package::MAX_INDEX,
             ),
         ]
@@ -217,6 +241,7 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     let config = tmp.path().join("dev.toml");
     let entry = r#"
         [[plugins]]
+        api_version = 3
         id = "st.test"
         name = "示例"
         description = "本地测试"
@@ -245,6 +270,8 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     }
     for bad in [
         entry.repeat(2),
+        entry.replace("api_version = 3", ""),
+        entry.replace("api_version = 3", "api_version = 2"),
         entry.replace("st.test", "st.abc/def"),
         entry.replace("demo.exe", "../demo.exe"),
         entry.replace("demo.exe", "demo.cmd"),
@@ -265,10 +292,14 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     assert!(keys[crate::SELECTION_INDEX].is_none());
     assert!(keys[crate::HISTORY_INDEX].is_some());
     fs::write(
+        tmp.path().join("settings.json"),
+        r#"{"fields":[{"key":"name","kind":"text","label":"Name"}]}"#,
+    )?;
+    fs::write(
         &config,
         entry
             .replace("st.test", "st.translate")
-            .replace("name =", "configurable = true\nname ="),
+            .replace("name =", "settings = \"settings.json\"\nname ="),
     )?;
     let translation = Manager::local(&config)?;
     assert!(crate::active_keys(&s, &translation)?[crate::SELECTION_INDEX].is_some());
@@ -399,11 +430,75 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
             });
             Ok(mock)
         };
+    // Fetch is explicit. It must use the current form values without persisting them.
+    let models = TcpListener::bind("127.0.0.1:0")?;
+    let Outcome::Editor(mut editor) = manager.open_editor("st.translate")? else {
+        panic!()
+    };
+    let saved = configuration::load("st.translate")?;
+    editor.values.insert(
+        "base_url".into(),
+        format!("http://{}/v1", models.local_addr()?),
+    );
+    editor.values.insert("model".into(), String::new());
+    let mock = std::thread::spawn(move || {
+        let (mut conn, _) = models.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+            let n = conn.read(&mut chunk).unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&chunk[..n]);
+            assert!(request.len() <= 16384);
+        }
+        assert!(request.starts_with(b"GET /v1/models "));
+        let body = r#"{"data":[{"id":"test-model"}]}"#;
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let fetch = configuration::Action::Fetch(2);
+    let Outcome::Checked(_, names) =
+        manager.check_settings("st.translate", fetch, editor.values, Some("model".into()))?
+    else {
+        panic!()
+    };
+    mock.join().unwrap();
+    assert_eq!(names, ["test-model"]);
+    assert_eq!(configuration::load("st.translate")?, saved);
+    let mock = mock_translation("Hello".into(), "200 OK", "简体中文")?;
+    let Outcome::Editor(editor) = manager.open_editor("st.translate")? else {
+        panic!()
+    };
+    assert!(!editor.values.contains_key("show_original"));
+    assert!(matches!(
+        manager.check_settings(
+            "st.translate",
+            configuration::Action::Test,
+            editor.values,
+            None
+        )?,
+        Outcome::Checked(configuration::Action::Test, _)
+    ));
+    mock.join().unwrap();
     let mock = mock_translation("Hello\r\nworld".into(), "200 OK", "简体中文")?;
     let Outcome::Text(_, text) = manager.translate_picked("Hello\r\nworld")? else {
         panic!()
     };
     assert_eq!(text, "你好，世界");
+    mock.join().unwrap();
+    let mock = mock_translation("输入翻译".into(), "200 OK", "英语")?;
+    let saved = configuration::load("st.translate")?.unwrap();
+    assert_eq!(
+        manager
+            .translate_text(&saved, "输入翻译", protocol::Translation::Input)?
+            .text,
+        "你好，世界"
+    );
     mock.join().unwrap();
     let mock = mock_translation("校对后的文字".into(), "200 OK", "from 简体中文 into 日语")?;
     let before = configuration::load("st.translate")?.unwrap();
@@ -438,9 +533,7 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     };
     mock.join().unwrap();
     assert_eq!(text, "你好，世界");
-    if manager.local.is_some() {
-        assert_eq!(detected_source.as_deref(), Some("英语"));
-    }
+    assert_eq!(detected_source.as_deref(), Some("英语"));
     assert_eq!(configuration::load("st.translate")?.unwrap(), before);
     if let Some(path) = fixture {
         let frame = output::decode_image(&fs::read(path)?, image::ImageFormat::Png)?;
@@ -458,6 +551,18 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
             }
         );
         assert!(manager.shortcuts(&settings).iter().all(|p| p.id != PADDLE));
+        for mode in [engine.clone(), Recognition::Windows] {
+            let frame = output::decode_image(&output::png_bytes(&frame)?, image::ImageFormat::Png)?;
+            let layout = manager.text_layout(frame, mode)?;
+            // Windows may recognize the two lowercase Ls as uppercase Is.
+            let words: Vec<_> = layout.lines.iter().flatten().collect();
+            assert!(words.len() >= 2 && words[0].0 < words[1].0);
+            assert!(
+                words
+                    .iter()
+                    .any(|word| word.5.to_lowercase().contains("world"))
+            );
+        }
         let original = crate::ocr::recognize_content(&frame, |f| engine.text(&manager, f))?;
         assert!(original.contains("Hello world"), "{original}");
         let Outcome::Text(_, text) = manager.run("st.textpick", &frame, engine.clone())? else {
@@ -540,6 +645,7 @@ fn local_qrcode() -> Result<()> {
         &config,
         r#"
         [[plugins]]
+        api_version = 3
         id = "st.qrcode"
         name = "二维码"
         description = ""
@@ -598,6 +704,11 @@ fn signed_plugin_lifecycle() -> Result<()> {
                 "/wannong719-ui/st-plugins/releases/download/qrcode-v1.0.0/qrcode-1.0.0.stplugin"
             )
         }
+        let root = if path.ends_with(".stplugin") {
+            root.clone()
+        } else {
+            root.join("v3")
+        };
         package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
     };
     let apply = |manager: Manager, cmd| {
@@ -637,8 +748,7 @@ fn signed_plugin_lifecycle() -> Result<()> {
         runtime::text(&runtime::installed(
             &path,
             &current.installed[&id],
-            None,
-            output::png_bytes(&frame)?
+            Request::Image(output::png_bytes(&frame)?).encode(&Default::default())?
         )?)?,
         "ST local plugin test"
     );
@@ -689,33 +799,34 @@ fn signed_plugin_lifecycle() -> Result<()> {
 fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
     use crate::settings::OcrEngine;
     use serde_json::json;
-    let legacy = json!({"manifest":{"id":"st.example", "name":"Example", "description":"test",
-        "version":"1.0.0", "min_st_version":"0.3.0", "api_version":1, "platform":"windows-x86_64",
-        "action":"image-to-text", "executable_sha256":"0".repeat(64)},
+    let mut modern = json!({"manifest":{"id":"st.example", "name":"Example", "description":"test",
+        "version":"1.0.0", "min_st_version":"0.3.0", "api_version":3, "platform":"windows-x86_64",
+        "author":"ST","mode":"once","input":"image","output":"text","entrypoints":["screenshot"],"network":false, "executable_sha256":"0".repeat(64)},
         "size":100, "sha256":"1".repeat(64)});
-    let mut modern = legacy.clone();
     modern["manifest"]["version"] = json!("2.0.0");
     modern["manifest"]["category"] = json!("ocr");
-    modern["manifest"]["icon"] = json!("ocr");
+    modern["manifest"]["builtin_icon"] = json!("ocr");
     modern["manifest"]["default_enabled"] = json!(false);
-    let data = |modern| {
-        serde_json::to_vec(&json!({"schema_version":1,"plugins":[legacy],"plugins_v2":modern}))
-            .unwrap()
-    };
+    let data = |modern| serde_json::to_vec(&json!({"schema_version":3,"plugins":modern})).unwrap();
     let mut mgr = Manager::default();
     let catalog = parse_index(&data(vec![modern.clone()]))?;
     assert_eq!(catalog.len(), 1);
     let m = catalog["st.example"].manifest.clone();
     assert_eq!(m.version.major, 2);
     assert!(parse_index(&data(vec![modern.clone(), modern.clone()])).is_err());
+    for api in [json!(1), json!(2), json!("3"), json!(null)] {
+        let mut bad = modern.clone();
+        bad["manifest"]["api_version"] = api;
+        assert!(parse_index(&data(vec![bad])).is_err());
+    }
+    for invalid in [
+        json!({"schema_version":1,"plugins":[]}),
+        json!({"schema_version":3,"plugins":[],"plugins_v2":[]}),
+    ] {
+        assert!(parse_index(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
     modern["manifest"]["category"] = json!("future");
-    assert_eq!(
-        parse_index(&data(vec![modern]))?["st.example"]
-            .manifest
-            .version
-            .major,
-        1
-    );
+    assert!(parse_index(&data(vec![modern])).is_err());
     let initial = Settings::default();
     mgr.installed.insert(m.id.clone(), m.clone());
     let mut previous = mgr.clone();
@@ -757,8 +868,8 @@ fn offline_installed_plugins() -> Result<()> {
     crate::data::preview_install(temp.path().to_path_buf());
     let dir = Manager::directory()?;
     fs::create_dir_all(&dir)?;
-    let cache = dir.join("catalog.dat");
-    fs::copy(fixture.join("catalog.dat"), &cache)?;
+    let cache = dir.join("catalog-v3.dat");
+    fs::copy(fixture.join("catalog-v3.dat"), &cache)?;
     let cached = Manager::load()?;
     assert_eq!(cached.catalog.len(), 4);
     for (id, release) in &cached.catalog {
@@ -925,5 +1036,24 @@ fn signed_batch_download_from_catalog() -> Result<()> {
         prompt.current.as_ref().unwrap(),
         prompt.version
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a directory with old signed official packages, no execution"]
+fn old_signed_packages_need_replacement() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("ST_OLD_PLUGIN_STORE").unwrap());
+    let mgr = Manager::at(&dir)?;
+    assert!(mgr.installed.is_empty() && mgr.backups.is_empty());
+    assert_eq!(mgr.incompatible.len(), 4);
+    assert!(mgr.migration_notice().unwrap().contains("需要更新插件"));
+    let settings = Settings::default();
+    assert!(mgr.shortcuts(&settings).is_empty());
+    assert_eq!(mgr.recognition(&settings), Recognition::Windows);
+    for id in &mgr.incompatible {
+        let path = dir.join(format!("{id}.stplugin"));
+        assert!(package::inspect(&fs::read(path)?, None).is_err());
+        assert!(!mgr.configurable(id));
+    }
     Ok(())
 }

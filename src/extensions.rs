@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn enabled_then_disabled_then_catalog_downloads() {
         let plugin = |id: &str, installed, enabled| crate::plugins::Row {
-            profile: crate::plugins::Profile::legacy(id),
+            profile: crate::plugins::Profile::fixture(id),
             id: id.into(),
             name: id.into(),
             description: String::new(),

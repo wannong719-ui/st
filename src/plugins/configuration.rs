@@ -55,11 +55,13 @@ fn clean(text: &str, len: usize) -> bool {
     text.chars().count() <= len && !text.contains(char::is_control)
 }
 fn valid_options(list: &[String]) -> bool {
-    (1..=256).contains(&list.len()) && list.iter().all(|v| !v.trim().is_empty() && clean(v, 160))
+    (1..=256).contains(&list.len())
+        && list.iter().collect::<BTreeSet<_>>().len() == list.len()
+        && list.iter().all(|v| !v.trim().is_empty() && clean(v, 160))
 }
 
 impl Schema {
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let invalid = || error("插件配置声明无效");
         let schema: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let mut keys = BTreeSet::new();
@@ -101,7 +103,26 @@ impl Schema {
         Ok(schema)
     }
 
+    // Reuse only declared, still valid fields. Never forward deleted keys.
+    pub(super) fn prepare(&self, saved: &Values) -> Result<Values> {
+        let values = self
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.key.clone(),
+                    saved.get(&f.key).unwrap_or(&f.default).clone(),
+                )
+            })
+            .collect();
+        self.validate(&values, Action::Save)?;
+        Ok(values)
+    }
+
     pub fn validate(&self, values: &Values, action: Action) -> Result<()> {
+        if values.len() != self.fields.len() {
+            return Err(error("插件配置与清单不匹配"));
+        }
         for (i, f) in self.fields.iter().enumerate() {
             let value = values.get(&f.key).ok_or_else(|| error("插件配置不完整"))?;
             if value.is_empty() && f.required && action != Action::Fetch(i) {
@@ -236,11 +257,28 @@ fn write_settings(id: &str, values: Values) -> Result<()> {
 }
 
 impl Manager {
-    pub fn open_editor(&self, id: &str) -> Result<Outcome> {
-        if !self.configurable(id) {
-            return Err(error("插件不支持配置"));
+    pub(super) fn schema(&self, id: &str) -> Result<Schema> {
+        let missing = || error("插件不支持配置");
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return Schema::parse(
+                local
+                    .plugins
+                    .get(id)
+                    .and_then(|p| p.schema.as_deref())
+                    .ok_or_else(missing)?,
+            );
         }
-        let schema = Schema::parse(&self.invoke(id, Some("--st-schema"), vec![])?)?;
+        let value = self
+            .installed
+            .get(id)
+            .and_then(|m| m.settings.as_ref())
+            .ok_or_else(missing)?;
+        Schema::parse(&serde_json::to_vec(value).map_err(error)?)
+    }
+
+    pub fn open_editor(&self, id: &str) -> Result<Outcome> {
+        let schema = self.schema(id)?;
         let name = self.plugin_name(id)?;
         let loaded = load(id);
         let failed = loaded.is_err();
@@ -280,34 +318,28 @@ impl Manager {
         values: Values,
         field: Option<String>,
     ) -> Result<Outcome> {
-        if !self.configurable(id) {
-            return Err(error("插件不支持配置"));
-        }
-        let arg = match action {
-            Action::Test => "--st-test".to_owned(),
-            Action::Fetch(_) => format!(
-                "--st-options={}",
-                field.ok_or_else(|| error("配置字段无效"))?
-            ),
-            Action::Save => return Err(error("无效的配置操作")),
+        use super::protocol::{self, Reply, Request};
+        let schema = self.schema(id)?;
+        schema.validate(&values, action)?;
+        let request = match action {
+            Action::Test if schema.test => Request::Test,
+            Action::Fetch(i)
+                if schema
+                    .fields
+                    .get(i)
+                    .is_some_and(|f| f.fetch && field.as_ref() == Some(&f.key)) =>
+            {
+                Request::Options(&schema.fields[i].key)
+            }
+            _ => return Err(error("无效的配置操作")),
         };
-        let bytes = self.invoke(id, Some(&arg), encode(&values)?)?;
-        #[derive(Deserialize)]
-        struct Response {
-            #[serde(default)]
-            options: Vec<String>,
-            #[serde(default)]
-            ok: bool,
-        }
-        let reply: Response =
-            serde_json::from_slice(&bytes).map_err(|_| error("插件响应格式错误"))?;
-        if action == Action::Test && !reply.ok {
-            return Err(error("连接测试失败"));
-        }
-        if matches!(action, Action::Fetch(_)) && !valid_options(&reply.options) {
-            return Err(error("未获取到可用选项，请手动填写"));
-        }
-        Ok(Outcome::Checked(action, reply.options))
+        let raw = self.invoke(id, request.encode(&values)?)?;
+        let options = match (action, protocol::parse(&raw)?) {
+            (Action::Test, Reply::None) => vec![],
+            (Action::Fetch(_), Reply::Options(list)) if valid_options(&list) => list,
+            _ => return Err(error("插件响应格式错误")),
+        };
+        Ok(Outcome::Checked(action, options))
     }
 }
 

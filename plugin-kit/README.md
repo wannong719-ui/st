@@ -1,60 +1,95 @@
 # ST 插件与发布
 
-ST 主程序和图片插件各自发布。主程序仓库维护插件接口、签名打包脚本和集成测试。[st-plugins](https://github.com/wannong719-ui/st-plugins) 保存插件源码、开发配置和签名目录，Releases 存放安装包。开发插件和运行下面的脚本时，请将两个仓库放在同一父目录。单独构建 ST 无需克隆插件仓库。
+ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.5 和更早版本使用原有协议。主程序版本、插件版本和 `api_version` 分别管理，不能只改版本号来迁移旧插件。
+
+单独构建 ST 只需要本仓库。联调插件时，请把 `st` 与 [st-plugins](https://github.com/wannong719-ui/st-plugins) 的 v3 源码放在同一父目录。本文命令均从 `st` 根目录执行。
 
 ## 本地调试
 
-使用普通用户权限和 PowerShell 7.2 或更新版本。从 `st` 根目录执行以下命令。若 ST Dev 已运行，请先从托盘退出开发版。Beta 和正式版可继续运行。
+使用普通用户权限打开 PowerShell 7.4 或更新版本。先退出同渠道的 ST Dev，已安装的正式版可以继续运行。首次编译 PaddleOCR 需要联网下载 PP-OCRv5 Mobile 模型和 ONNX Runtime。
 
 ```powershell
 ..\st-plugins\Dev.ps1
 ```
 
-脚本编译二维码、截图取词、PaddleOCR 和 AI 翻译插件并启动 `dist\dev\st-dev.exe`。打开的「扩展管理」页面会显示「本地开发」。选择「⋯ → 从图片运行…」或按 Ctrl+Shift+F1 截图后点击对应的插件图标。在截图中按 F6 使用截图取词，默认 Ctrl+C 复制后退出。首次编译 PaddleOCR 插件需要联网获取 PP-OCRv5 Mobile 模型和 ONNX Runtime，运行时可离线识别。在截图取词设置中开启「多次选词」后，可按住 Ctrl 多选，Ctrl+C 复制后继续取词，Ctrl+Shift+C 追加，Enter 复制并退出。AI 翻译需要先[配置 OpenAI 兼容服务](https://github.com/wannong719-ui/st-plugins#ai-翻译)，仅发送本机 OCR 识别或主动选中的文字。在输入框中选中文字后按 Ctrl+Alt+T 可翻译并替换选区。需要让出全局快捷键时，启动脚本可加 `-NoHotkeys`。修改插件源码后，在另一个终端运行 `..\st-plugins\Dev.ps1 -BuildOnly`，再次调用即可。只有修改了 `dev.toml` 才需要点「重载配置」。执行 `..\st-plugins\Dev.ps1 -Test` 可运行翻译接口模拟测试并用生成的二维码验证插件调用流程，已有 ST 实例也能测试。
+脚本编译四个插件和 `dist\dev\st-dev.exe`，启动后可在「扩展管理」看到「本地开发」。按 `Ctrl+Shift+F1` 截图，或从「⋯ → 从图片运行…」选择本地图片。OCR 引擎在「图文识别」管理。
 
-需要手动启动或接入 IDE 时，在插件编译完成后运行以下命令。
+| 目的 | 命令或操作 |
+| --- | --- |
+| 避免与其他渠道的快捷键冲突 | `..\st-plugins\Dev.ps1 -NoHotkeys` |
+| 修改插件代码后重新编译 | `..\st-plugins\Dev.ps1 -BuildOnly`，下次调用使用新 EXE |
+| 修改 `dev.toml` 或 `settings.json` | 在「扩展管理」点击「重载配置」。重载失败时保留上次成功的配置 |
+| 已编译插件，手动启动主程序 | `cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml` |
+| 验证本地调用和设置界面 | `..\st-plugins\Dev.ps1 -Test`，使用生成的测试图和本地模拟翻译服务 |
 
-```powershell
-cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
-```
+只有 Debug 构建接受 `--dev-plugins`。开发模式按 `dev.toml` 加载本地 EXE，不读取官方目录、已安装包或备份。每项必须声明整数 `api_version = 3`，`executable` 及可选的 `settings` 路径都相对于配置文件，目标须位于该目录内。配置示例见同级仓库的 `dev.toml`。只加载信任的程序，开发模式会以当前用户权限运行它们。
 
-只有 Debug 版显式指定配置时才会直接启动未签名的 EXE。只使用可信的配置和程序，插件拥有当前用户的权限。配置里的相对路径必须指向配置文件所在目录或其子目录内的 EXE。每次调用会启动新进程，工作目录为 EXE 所在目录，标准错误输出保留到终端。标准输出仅可写协议 JSON。超时仍为 20 秒，长时间断点调试可直接运行插件单元测试。
+**直接双击 `st-dev.exe` 不会加载本地插件。** 要使用刚编译的插件，请通过上面的脚本或带配置参数的命令启动。开发版的设置和本地数据使用 `ST-Dev` 目录，本地调试和签名安装的插件配置分开保存。
 
-开发模式不读取已安装插件、备份或在线目录。设置存放在 `%APPDATA%\ST-Dev`，历史和贴图备份存放在 `%LOCALAPPDATA%\ST-Dev`。退出后正常启动 ST 即可回到原配置。Release 版拒绝开发参数。
-
-## 首次发布二维码插件
-
-1. 在 Windows x64 上使用 PowerShell 7.2 或更新版本，以持有签名密钥的普通用户运行以下命令。首次发布已经打包时，直接使用同一批次的输出文件。
-
-   ```powershell
-   ./plugin-kit/Test-Plugins.ps1
-   ./plugin-kit/Build-Plugin.ps1
-   ```
-
-2. 在 `wannong719-ui/st-plugins` 的 `main` 分支创建一个初始提交。创建 Release，标签用 `qrcode-v1.0.0`，上传 `plugin-kit/out/qrcode-1.0.0.stplugin` 原文件后发布。
-3. 将同一批输出的 `.gitattributes`、`index.json`、`index.sig` 一起放到该仓库的 `catalog` 分支根目录并提交。不要让编辑器改写 JSON 的编码、空白或换行。签名针对原始字节。
-4. 在 ST 中打开「扩展管理」，等待目录自动更新后点击「下载安装」。如果目录和签名在 GitHub 上的缓存尚未同时更新，稍后重新进入页面即可重试。签名验证失败时保留原缓存。
-
-插件包地址由签名目录中的 ID 和版本推导。例如 `st.qrcode` 的版本 `1.0.0` 对应 `https://github.com/wannong719-ui/st-plugins/releases/download/qrcode-v1.0.0/qrcode-1.0.0.stplugin`。先发布附件，再更新目录。每个版本使用独立标签，避免覆盖已发布文件。
-
-## 发布新版本或其他图片插件
-
-常规发布请使用 [st-plugins 的发布流程](https://github.com/wannong719-ui/st-plugins#维护与发布)。在该仓库的 `release/plugins.json` 声明 `category`、`icon` 和 `default_enabled`，新包进入签名目录的 `plugins_v2`。下方脚本用于兼容旧格式，生成的包进入 `plugins`。
-
-保留 `plugin-kit/out` 中的目录和签名。如果换了工作目录，先从分发仓库复制当前的 `index.json` 和 `index.sig`。打包脚本会验证旧目录并保留其他插件。每次发布都应使用递增的三段版本号。
+## 签名包联调
 
 ```powershell
-./plugin-kit/Build-Plugin.ps1 -Version 1.0.1
-./plugin-kit/Build-Plugin.ps1 -Id st.example -Name '图片分析' -Description '分析所选图片并返回文字' -Version 1.0.0 -Executable ./path/to/example.exe
+.\plugin-kit\Test-Plugins.ps1
 ```
 
-只签署经过审核的程序。测试脚本使用 `target/plugin-tests` 下的临时目录，模拟目录下载、校验失败、更新、回退、卸载，并实际启动二维码插件。测试包仅供本地验证，不应发布。
+脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个插件和测试目录。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
+
+| 测试 | 验证范围 |
+| --- | --- |
+| `signed_plugin_lifecycle` | 二维码插件下载安装、执行、拒绝篡改、升级、回退和卸载 |
+| `offline_installed_plugins` | 无网络、缓存丢失或损坏时加载四个本地包，读取配置并运行 OCR 和二维码识别 |
+| `signed_ocr_translation` | 翻译设置、手动获取模型、测试连接、输入翻译和语种回传，使用本地模拟服务 |
+
+以上测试使用普通用户权限。管理员工作进程以及真实线上目录需要另行验证。核对旧包时，可将 `ST_OLD_PLUGIN_STORE` 指向仅含四份旧版官方签名包副本的测试目录，文件按 `st.<名称>.stplugin` 命名，再执行下面的只读检查。测试不会启动旧程序。
+
+```powershell
+cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_need_replacement
+```
+
+## API v3
+
+主程序当前接入 Windows x64 官方签名插件的单次任务（`mode: once`）。每次以 `plugin.exe --st-v3` 启动一个进程，单次限时 20 秒。没有无参探测、旧参数重试或旧消息解析。第三方导入、图片或文件等通用输出、长截图和录制会话仍处于协议设计阶段。
+
+| 插件 ID | 请求类型 | 主程序接收的结果 |
+| --- | --- | --- |
+| `st.qrcode` | `image` | 二维码文字，未识别到时为空 |
+| `st.textpick` | `image`、`layout` | 全文或原图坐标下的词框 |
+| `st.paddleocr` | `image`、`layout` | 本地 OCR 全文或词框，供 F7、取词或截图翻译使用 |
+| `st.translate` | `text`、`input`、`detect` | 普通译文、输入框译文或带可选 `detected_source` 的译文 |
+| `st.translate` 设置页 | `test`、`options` | 连接成功返回 `none`，请求 `field: model` 时返回模型列表 |
+
+ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正文写入标准输入，随后关闭写端。插件可先写入进度消息，最后写入一条结果并退出。标准输出只允许写协议消息，诊断信息写入标准错误并避开密钥和原文。主程序拒绝截断、重复终态、尾随数据及不符合当前请求的结果。
+
+- 消息头上限为 64 KiB，其中 `settings` 对象最多 32 KiB。图片输入使用 PNG 正文，最多 64 MiB。`layout` 响应的 JSON 正文最多 2 MiB。
+- `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
+- 截图翻译先在本机完成 OCR，只把文字和翻译插件自身的配置交给 `st.translate`。用户选择的引擎不可用时使用 Windows OCR。识别失败回退由「图文识别」中的选项控制，翻译请求失败不会触发第二次翻译。
+
+主程序的实现见[消息编解码](../src/plugins/protocol.rs)、[包校验](../src/plugins/package.rs)、[进程调用](../src/plugins/runtime.rs)和[普通权限工作进程](../src/plugins/worker.rs)。完整协议和示例在同级仓库的 `docs/v3/` 和 `examples/`。
 
 ## 本地文件和设置
 
-正式安装版的插件目录位于安装目录下的 `Data\plugins`，便携版位于 `%LOCALAPPDATA%\ST\plugins`。以二维码插件为例，三个文件分别是 `st.qrcode.stplugin`、`st.qrcode.backup` 和 `catalog.dat`。首次安装时没有备份，成功刷新目录后才会生成缓存。
+正式安装版使用安装目录下的 `Data\plugins`，便携版使用 `%LOCALAPPDATA%\ST\plugins`。以二维码插件为例，以下路径均相对于插件目录。
 
-启用和固定偏好保存在[本地数据](../README.md#本地数据)中 `settings.toml` 的 `[plugins."st.qrcode"]` 表内。手动编辑时请参考[设置保存与路径转义示例](../README.md#设置如何保存)。修改偏好不会安装插件。
+| 路径 | 用途 |
+| --- | --- |
+| `st.qrcode.stplugin` | 当前签名包。ST 启动时读取本地签名清单，运行前再次验证程序摘要 |
+| `st.qrcode.backup` | 通过验证的备份。首次安装时没有备份，旧协议包不能用于回退 |
+| `catalog-v3.dat` | 所有官方插件共用的签名目录缓存，刷新失败时保留上次有效内容 |
+| `settings\<来源>\<插件 ID>.dpapi` | Windows DPAPI 加密配置，按账户、渠道、来源和 ID 隔离。来源为 `local` 或 `installed` |
+
+启用、固定和排序偏好保存在 [settings.toml](../README.md#设置如何保存)。插件设置只传递当前清单声明并通过校验的字段。卸载会移除安装包和备份，保留插件设置。
+
+### 升级与离线加载
+
+- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3/index.json` 和 `v3/index.sig`。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
+- 新宿主只识别旧签名包的身份以提示「需要更新插件」。旧包不会出现在可运行列表中，也不会参与自动更新。用户从相应页面手动下载同 ID 的 v3 包即可，原有排序、开关和引擎选择保持不变。
+- 仓库不可用、插件下架或缓存损坏时，ST 仍从本地签名包加载兼容插件。AI 翻译仍需连接用户配置的服务。
+
+### 首次发布 v3
+
+1. 在 `st-plugins` 中为四个插件分配新版本，将 `release/plugins.json` 的 `min_st_version` 设置为首次支持 v3 的 ST 正式版版本号。保留已有正式版标签、附件和旧目录。
+2. 运行上述联调和插件仓库的 `release/Test-Release.ps1`，核对签名目录、清单、包摘要和兼容版本。发布流程见 [st-plugins 维护说明](https://github.com/wannong719-ui/st-plugins#维护与发布)。
+3. 在发布主程序前，用匹配版本的宿主验证四个包均可下载、安装和运行。分别检查普通与管理员模式、旧包替换、离线重启及 v3 包之间的回退。
 
 ## 信任和密钥
 
@@ -63,20 +98,6 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
 - 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。
 - ST 提权时以 UAC 配对的普通用户令牌核对桌面登录身份，使用普通权限读写插件目录。每次调用插件时，由 Windows 桌面启动一个普通权限的 ST 工作进程。主程序核对它的程序路径、登录标识、会话及权限后，才通过一次性本机管道传入插件包和任务数据。工作进程验证签名、清单和程序哈希，调用插件后退出。截图和配置不会写入命令行。无法确认普通用户身份时停止调用。未签名的本地开发模式仍要求 ST 以普通权限启动。
-
-## 接口 v1
-
-- 仅支持 Windows x64、自包含的单 EXE。插件 ID 形如 `st.qrcode`，后缀为 1 至 32 个小写字母、数字或连字符，首字符必须为字母。
-- `.stplugin` 是 ZIP 文件。根目录包含 `manifest.json`、`signature.sig` 和 `plugin.exe`。描述文件记录 ID、名称、描述、版本、最低主程序版本、平台、协议、动作和 EXE 的 SHA-256。新版签名包还包含分类、图标和首次安装启用偏好，已安装包可在没有目录缓存时独立加载。描述文件与目录均使用 RSA-3072、PKCS#1 v1.5 和 SHA-256，签名保存为原始字节。目录还记录包大小与整包 SHA-256。
-- 包和 EXE 各自上限 64 MiB，清单上限 8 KiB，目录上限 256 KiB。签名校验通过，且版本、平台兼容时才允许安装。更新保留一份已验证的旧包。卸载会移除已安装包和备份，保留用户的启停和固定偏好。
-- 每次调用已安装的 `image-to-text` 插件都会验证 EXE，启动一个独立进程，向标准输入写入一张 PNG 后关闭管道。插件仅向标准输出写入 UTF-8 JSON，例如 `{"text":"识别结果"}`，再以退出码 0 结束。空文本表示无结果。标准输出上限 64 KiB，执行超时 20 秒。插件不会在 ST 启动时执行。
-- 图片插件不处理录屏、长截图或常驻快捷键。这些功能需要独立的会话协议。
-
-## 可配置插件接口 v2
-
-在开发配置中增加 `configurable = true`，打包时加 `-Configurable`。ST 验证已安装插件后，通过 `--st-schema` 获取声明、绘制设置页。测试连接和获取选项使用当前输入，不自动保存。运行时通过标准输入传入配置和图片。详见[协议和字段说明](https://github.com/wannong719-ui/st-plugins#可配置插件接口-v2)。
-
-配置由 Windows DPAPI 保护，按用户、渠道、来源和插件 ID 分开保存。路径为插件目录下的 `settings\<来源>\<插件 ID>.dpapi`。来源为本地调试的 `local` 或安装的 `installed`。卸载时保留配置，如需清除可手动删除对应文件。插件运行时可以读取自己的配置，请仅使用可信插件。
 
 ## 主程序发布
 
@@ -89,7 +110,7 @@ cargo run --locked -- --dev-plugins ..\st-plugins\dev.toml
 | 手动选择分支，留空 `release_tag` | 所选分支和 `Cargo.toml` 版本 | 上传 Beta |
 | 在 `main` 手动运行，填写已有标签 | 该标签的源码与版本号，使用 `main` 上的工作流 | 自动生成带签名的 Release 草稿，手动确认发布 |
 
-工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。进入「扩展管理」时会自动刷新签名插件目录，本地插件调试模式只读取本地配置。
+工作流把已校验的标签传给 `ST_RELEASE_TAG`。只有 Release 构建且标签与包版本完全匹配时才生成正式版，标签不匹配会终止构建。Dev 和 Beta 均不接收主程序正式版更新。进入「扩展管理」或「图文识别」时会自动刷新签名插件目录，本地插件调试模式只读取本地配置。
 
 ### 发布新版本
 
@@ -133,12 +154,3 @@ Beta 的 `st-beta.exe` 和 `SHA256SUMS.txt` 在对应工作流运行页的 **Art
 脚本检查产品版本、SHA-256 和 `release.blob`，在指定目录生成 `st.exe.sig`。Actions 会自动执行同一套检查。
 
 客户端验证 RSA-3072 PKCS#1 v1.5 及 SHA-256 签名。签名内容为 UTF-8 字节 `ST Windows x64\n{tag}\n{sha256}  st.exe\n`，每个 `\n` 表示一个 LF，哈希为小写十六进制。此签名供 ST 校验更新使用，与 Windows Authenticode 独立。没有签名的 Release 仅提供「查看版本」。
-
-## 离线识别引擎
-
-ST 通过 `st.paddleocr` 调用独立的 PaddleOCR 插件。它使用现有 `image-to-text` 协议（API 1），不固定到截图工具栏。扩展管理中的设置按钮打开 ST 的「图文识别」页。引擎只接收 PNG，不接收翻译接口配置、密钥或其他插件的设置。
-
-- 无参数时，标准输出为 `{"text":"Hello"}`，最多 64 KiB。用于 F7、从图片运行和图片翻译。ST 通过 `--st-text` 把识别出的文字送入 AI 翻译插件，保留截图的原文显示偏好。
-- `--st-layout` 返回原图坐标，供 F6 选词。PaddleOCR 和截图取词的 Windows OCR 路径均支持此接口，返回不超过 2 MiB 的 UTF-8 JSON，例如 `{"lines":[[[10,20,80,42,false,"Hello"]]]}`。词条依次包含左、上、右、下边界（右下不含）、前置空格标志和文字。
-
-PaddleOCR 未安装或已停用时，调用方沿用各自的 Windows OCR 路径。失败回退只作用于识别阶段，翻译请求失败不会触发第二次翻译。截图取词、翻译和 PaddleOCR 可分别安装。

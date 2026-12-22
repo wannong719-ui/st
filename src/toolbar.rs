@@ -891,7 +891,7 @@ mod tests {
             .map(|id| crate::plugins::Shortcut {
                 id: id.into(),
                 name: id.into(),
-                icon: crate::plugins::Profile::legacy(id).icon,
+                icon: crate::plugins::Profile::fixture(id).icon,
                 pinned: true,
             })
             .to_vec();
@@ -921,13 +921,13 @@ mod tests {
     fn plugin_actions_keep_identity_across_pin_states() {
         let tools = vec![
             crate::plugins::Shortcut {
-                icon: crate::plugins::Profile::legacy("st.a").icon,
+                icon: crate::plugins::Profile::fixture("st.a").icon,
                 id: "st.a".into(),
                 name: "插件 A".into(),
                 pinned: false,
             },
             crate::plugins::Shortcut {
-                icon: crate::plugins::Profile::legacy("st.translate").icon,
+                icon: crate::plugins::Profile::fixture("st.translate").icon,
                 id: "st.translate".into(),
                 name: "插件 B".into(),
                 pinned: true,

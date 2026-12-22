@@ -1,21 +1,60 @@
-#requires -Version 7.2
+#requires -Version 7.4
+# Build a test-only host against a fresh public key, without touching any real publisher keys.
 $ErrorActionPreference = 'Stop'
-$previousDir = $env:ST_PLUGIN_TEST_DIR
-$previousQr = $env:ST_QR_FIXTURE
-Push-Location (Split-Path $PSScriptRoot -Parent)
+$PSNativeCommandUseErrorActionPreference = $true
+$project = Split-Path $PSScriptRoot -Parent
+$plugins = (Resolve-Path "$project/../st-plugins").Path
+$base = [IO.Directory]::CreateDirectory("$project/target/plugin-tests").FullName
+$root = [IO.Directory]::CreateDirectory("$base/$([guid]::NewGuid())").FullName
+$hostDir = [IO.Directory]::CreateDirectory("$root/host").FullName
+$store = [IO.Directory]::CreateDirectory("$root/plugins").FullName
+$pub = "$hostDir/plugin-kit/publisher.blob"
+$vars = @('ST_PLUGIN_TEST_DIR','ST_QR_FIXTURE','ST_OFFLINE_FIXTURE','ST_TEST_SIGNED_TRANSLATE')
+$old = @{}
+foreach ($name in $vars) { $old[$name] = [Environment]::GetEnvironmentVariable($name) }
+$rsa = [Security.Cryptography.RSACng]::new(3072)
 try {
-    $env:ST_PLUGIN_TEST_DIR = Join-Path $PWD "target\plugin-tests\$([guid]::NewGuid())"
-    [void][IO.Directory]::CreateDirectory($env:ST_PLUGIN_TEST_DIR)
-    $env:ST_QR_FIXTURE = Join-Path $env:ST_PLUGIN_TEST_DIR 'qr.png'
-    cargo test --release --locked --manifest-path ..\st-plugins\plugins\qrcode\Cargo.toml
-    if ($LASTEXITCODE) { throw '二维码测试失败' }
-    foreach ($version in '1.1.0', '1.0.0') {
-        & "$PSScriptRoot\Build-Plugin.ps1" -OutputDirectory $env:ST_PLUGIN_TEST_DIR -Version $version
+    . "$plugins/release/Plugin.ps1"
+    & "$plugins/Dev.ps1" -BuildOnly
+    foreach ($item in 'assets','src','README.md','build.rs','Cargo.toml','Cargo.lock') {
+        Copy-Item -LiteralPath "$project/$item" -Destination $hostDir -Recurse
     }
-    cargo test --release --locked signed_plugin_lifecycle -- --ignored --nocapture
-    if ($LASTEXITCODE) { throw '插件集成测试失败' }
+    $null = [IO.Directory]::CreateDirectory("$hostDir/plugin-kit")
+    Copy-Item -LiteralPath "$PSScriptRoot/release.blob" -Destination "$hostDir/plugin-kit"
+    [IO.File]::WriteAllBytes($pub, $rsa.Key.Export([Security.Cryptography.CngKeyBlobFormat]::GenericPublicBlob))
+    $env:ST_PLUGIN_TEST_DIR = $root
+    $env:ST_OFFLINE_FIXTURE = $root
+    $env:ST_TEST_SIGNED_TRANSLATE = "$store/st.translate.stplugin"
+    $env:ST_QR_FIXTURE = "$root/qr.png"
+    cargo test --locked --manifest-path "$plugins/plugins/qrcode/Cargo.toml" --quiet
+    Add-Type -AssemblyName System.Drawing
+    $bitmap = [System.Drawing.Bitmap]::new(360,90)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $font = [System.Drawing.Font]::new('Segoe UI',26)
+    try {
+        $graphics.Clear([System.Drawing.Color]::White)
+        $graphics.DrawString('Hello world',$font,[System.Drawing.Brushes]::Black,18,18)
+        $bitmap.Save("$root/worker-ocr.png",[System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $font.Dispose()
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+    foreach ($tag in 'qrcode-v1.0.0','translate-v1.0.0','textpick-v1.0.0','paddleocr-v1.0.0','qrcode-v1.1.0') {
+        $release = Get-PluginRelease $tag
+        $slug = $release.Slug
+        $file = New-PluginPackage $release "$plugins/plugins/$slug/target/debug/st-$slug.exe" $root $rsa
+        $item = Read-PluginPackage $release $file $pub
+        if ($tag -eq 'qrcode-v1.1.0') { continue }
+        Copy-Item -LiteralPath $file -Destination "$store/st.$slug.stplugin"
+        $null = Merge-PluginCatalog $item $root $rsa $pub
+    }
+    [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
+        [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
+    foreach ($test in 'signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+        cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
+    }
 } finally {
-    Pop-Location
-    $env:ST_PLUGIN_TEST_DIR = $previousDir
-    $env:ST_QR_FIXTURE = $previousQr
+    $rsa.Dispose()
+    foreach ($name in $vars) { [Environment]::SetEnvironmentVariable($name, $old[$name]) }
 }

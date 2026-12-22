@@ -232,7 +232,7 @@ fn copy_dir(src: &Path, dest: &Path, kind: &str) -> io::Result<()> {
             ("plugins", "settings") | ("settings", "installed") => {
                 copy_dir(&entry.path(), &to, name)?;
             }
-            ("history" | "pins", "index.toml") | ("plugins", "catalog.dat") => {
+            ("history" | "pins", "index.toml") | ("plugins", "catalog-v3.dat") => {
                 copy_file(&entry.path(), &to)?
             }
             ("history" | "pins", _) if name.ends_with(".png") => copy_file(&entry.path(), &to)?,
@@ -269,7 +269,7 @@ mod tests {
             "clipboard/1-2.clip",
             "plugins/st.translate.stplugin",
             "plugins/st.qrcode.backup",
-            "plugins/catalog.dat",
+            "plugins/catalog-v3.dat",
             "plugins/settings/installed/st.translate.dpapi",
             "errors.log",
         ];

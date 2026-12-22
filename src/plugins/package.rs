@@ -59,26 +59,73 @@ pub(super) fn validate_info(
     Ok(())
 }
 
-pub fn validate(manifest: &Manifest) -> Result<()> {
+pub(super) fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub(super) fn compatible(m: &Manifest) -> bool {
+    m.min_st_version <= semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
+}
+
+pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     validate_info(
         &manifest.id,
         &manifest.name,
         &manifest.description,
         &manifest.version,
     )?;
-    if manifest.executable_sha256.len() != 64 {
-        return Err(error("插件描述文件无效"));
-    }
-    if !cfg!(target_arch = "x86_64")
+    let translation = manifest.id == "st.translate";
+    if !valid_digest(&manifest.executable_sha256)
+        || manifest.author.trim().is_empty()
+        || manifest.author.contains(char::is_control)
+        || manifest.author.chars().count() > 48
+        || manifest.description.trim().is_empty()
+        || !manifest.min_st_version.pre.is_empty()
+        || !manifest.min_st_version.build.is_empty()
+        || !cfg!(target_arch = "x86_64")
         || manifest.platform != "windows-x86_64"
-        || !matches!(manifest.api_version, 1 | 2)
-        || (manifest.profile().category == super::Category::Ocr && manifest.api_version != 1)
-        || manifest.action != "image-to-text"
-        || manifest.min_st_version > semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
+        || manifest.api_version != 3
+        || manifest.mode != "once"
+        || manifest.output != "text"
+        || manifest.input != if translation { "text" } else { "image" }
+        || manifest.entrypoints
+            != if translation {
+                ["text-result"]
+            } else {
+                ["screenshot"]
+            }
+        || manifest.network != translation
+        || (translation && manifest.settings.is_none())
+        || (manifest.profile().category == super::Category::Ocr && manifest.settings.is_some())
     {
         return Err(error("插件与当前 ST 版本、系统架构或插件协议不兼容"));
     }
+    if let Some(value) = &manifest.settings {
+        super::configuration::Schema::parse(&serde_json::to_vec(value).map_err(error)?)?;
+    }
     Ok(())
+}
+
+// A verified ID is enough to offer a replacement. No old executable or settings are loaded.
+pub(super) fn needs_update(path: &Path, id: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: String,
+        api_version: u32,
+    }
+    let read = || -> Result<Identity> {
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() > MAX_PACKAGE as u64 {
+            return Err(error("插件包过大"));
+        }
+        let mut zip = zip::ZipArchive::new(file).map_err(error)?;
+        let raw = entry(&mut zip, "manifest.json", 8192)?;
+        verify(&raw, &entry(&mut zip, "signature.sig", SIGNATURE_BYTES)?)?;
+        serde_json::from_slice(&raw).map_err(error)
+    };
+    read().is_ok_and(|m| m.id == id && m.api_version < 3)
 }
 
 // Opening ST only needs signed metadata. The executable is verified on install and every run.
@@ -98,7 +145,10 @@ fn manifest(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Manifest> {
     let sig = entry(zip, "signature.sig", SIGNATURE_BYTES)?;
     verify(&raw, &sig)?;
     let entry: Manifest = serde_json::from_slice(&raw).map_err(error)?;
-    validate(&entry)?;
+    validate_manifest(&entry)?;
+    if !compatible(&entry) {
+        return Err(error("插件需要更高版本的 ST"));
+    }
     Ok(entry)
 }
 

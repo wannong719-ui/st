@@ -208,7 +208,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         user.files(|| {
             std::fs::create_dir_all(dir.path())?;
-            let cache = dir.path().join("catalog.dat");
+            let cache = dir.path().join("catalog-v3.dat");
             crate::output::write_image(&cache, b"cache")?;
             assert_eq!(std::fs::read(cache)?, b"cache");
             assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
@@ -246,30 +246,28 @@ mod tests {
             let bytes = user.files(|| {
                 package::read(&store.join(format!("{id}.stplugin")), package::MAX_PACKAGE)
             })?;
-            let call = |arg, data: &[u8]| {
+            let call = |data: &[u8]| {
                 worker::request(
                     &user,
                     user.token().unwrap(),
                     manifest,
-                    arg,
                     bytes.clone(),
-                    data.to_vec(),
+                    super::super::Request::Image(data.to_vec()).encode(&Default::default())?,
                 )
             };
             if id == crate::plugins::PADDLE {
                 if let Some(image) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
-                    let text = runtime::text(&call(None, &std::fs::read(image)?)?)?;
+                    let text = runtime::text(&call(&std::fs::read(image)?)?)?;
                     assert!(text.to_lowercase().contains("hello"));
                     println!("{id}: OCR OK");
                 }
             } else if manager.configurable(id) {
-                let reply = call(Some("--st-schema"), &[])?;
-                let schema: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+                let schema = manifest.settings.as_ref().unwrap();
                 assert!(!schema["fields"].as_array().unwrap().is_empty());
                 println!("{id}: settings OK");
                 configured += 1;
             } else if id == "st.qrcode" {
-                assert_eq!(runtime::text(&call(None, &png)?)?, "ST local plugin test");
+                assert_eq!(runtime::text(&call(&png)?)?, "ST local plugin test");
                 println!("{id}: image OK");
                 recognized = true;
                 let mut tampered = manifest.clone();
@@ -278,9 +276,8 @@ mod tests {
                     &user,
                     user.token().unwrap(),
                     &tampered,
-                    None,
                     bytes,
-                    png.clone(),
+                    super::super::Request::Image(png.clone()).encode(&Default::default())?,
                 )
                 .unwrap_err();
                 assert!(err.message().contains("插件已变更"));

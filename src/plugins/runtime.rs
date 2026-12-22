@@ -1,4 +1,4 @@
-use super::{Manifest, User, error, package};
+use super::{Manifest, User, error, package, protocol};
 
 use std::{
     fs,
@@ -19,26 +19,16 @@ use windows::{
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(20);
 
-pub fn installed(
-    path: &Path,
-    expected: &Manifest,
-    arg: Option<&str>,
-    data: Vec<u8>,
-) -> Result<Vec<u8>> {
+pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
     let user = User::current()?;
     let bytes = user.files(|| package::read(path, package::MAX_PACKAGE))?;
     if let Some(token) = user.token() {
-        return super::worker::request(&user, token, expected, arg, bytes, data);
+        return super::worker::request(&user, token, expected, bytes, data);
     }
-    run_signed(bytes, expected, arg, data)
+    run_signed(bytes, expected, data)
 }
 
-pub(super) fn run_signed(
-    bytes: Vec<u8>,
-    expected: &Manifest,
-    arg: Option<&str>,
-    data: Vec<u8>,
-) -> Result<Vec<u8>> {
+pub(super) fn run_signed(bytes: Vec<u8>, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
     if crate::admin::elevated() {
         return Err(error("无法以普通用户身份运行插件"));
     }
@@ -56,55 +46,30 @@ pub(super) fn run_signed(
         .current_dir(dir.path())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW.0);
-    invoke(command, arg, data)
+    invoke(command, data)
 }
 
 fn plugin_failure(buf: &[u8]) -> windows::core::Error {
-    #[derive(serde::Deserialize)]
-    struct Failure {
-        error: String,
-    }
-    if let Ok(reply) = serde_json::from_slice::<Failure>(buf)
-        && !reply.error.trim().is_empty()
-        && reply.error.chars().count() <= 100
-        && !reply.error.chars().any(char::is_control)
-    {
-        return error(reply.error);
+    if let Ok(protocol::Reply::Failure(message)) = protocol::parse(buf) {
+        return error(message);
     }
     error("插件运行失败")
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct TextReply {
-    pub text: String,
-    pub detected_source: Option<String>,
 }
 
 pub(super) fn text(buf: &[u8]) -> Result<String> {
     Ok(text_reply(buf)?.text)
 }
 
-pub(super) fn text_reply(buf: &[u8]) -> Result<TextReply> {
-    let reply: TextReply = serde_json::from_slice(buf).map_err(|_| error("插件返回了无效数据"))?;
-    if reply.text.contains('\0') {
-        return Err(error("插件输出包含无效字符"));
+pub(super) fn text_reply(buf: &[u8]) -> Result<protocol::TextReply> {
+    match protocol::parse(buf)? {
+        protocol::Reply::Text(reply) => Ok(reply),
+        _ => Err(error("插件未返回文字")),
     }
-    Ok(reply)
 }
 
-pub(super) fn invoke(mut cmd: Command, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
-    if let Some(arg) = arg {
-        cmd.arg(arg);
-    }
-    communicate(cmd, data, TIMEOUT, output_limit(arg))
-}
-
-pub(super) fn output_limit(arg: Option<&str>) -> usize {
-    if arg == Some("--st-layout") {
-        2 * 1024 * 1024
-    } else {
-        65536
-    }
+pub(super) fn invoke(mut cmd: Command, data: Vec<u8>) -> Result<Vec<u8>> {
+    cmd.arg("--st-v3");
+    communicate(cmd, data, TIMEOUT, protocol::MAX_OUTPUT)
 }
 
 fn terminate(process: HANDLE) {
@@ -191,17 +156,16 @@ mod tests {
 
     #[test]
     fn plugin_failures_accept_only_short_single_line_messages() {
+        let failure = |message: &str| {
+            let header = serde_json::to_vec(&serde_json::json!({"type":"error","message":message,"code":"INVALID_CONFIG","retryable":false,"bytes":0})).unwrap();
+            plugin_failure(&[&(header.len() as u32).to_le_bytes()[..], &header].concat()).message()
+        };
+        assert_eq!(failure("Check API key"), "Check API key");
+        assert_eq!(failure("line\nbreak"), "插件运行失败");
         assert_eq!(
-            plugin_failure(br#"{"error":"Check API key"}"#).message(),
-            "Check API key"
+            plugin_failure(br#"{"error":"legacy"}"#).message(),
+            "插件运行失败"
         );
-        for reply in [
-            b"".as_slice(),
-            br#"{"error":"line\nbreak"}"#,
-            br#"{"text":"ok"}"#,
-        ] {
-            assert_eq!(plugin_failure(reply).message(), "插件运行失败");
-        }
     }
 
     #[test]

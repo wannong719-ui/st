@@ -2,6 +2,8 @@ pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
 mod package;
+mod protocol;
+use protocol::{Request, Translation};
 mod recognition;
 mod runtime;
 mod user;
@@ -110,8 +112,8 @@ pub struct Profile {
 }
 
 impl Profile {
-    // Only packages predating signed presentation fields need ID-based defaults.
-    pub fn legacy(id: &str) -> Self {
+    #[cfg(test)]
+    pub fn fixture(id: &str) -> Self {
         let icon = match id {
             PADDLE => Icon::Ocr,
             "st.translate" => Icon::Translate,
@@ -148,39 +150,36 @@ pub struct Manifest {
     min_st_version: Version,
     api_version: u32,
     platform: String,
-    action: String,
+    author: String,
+    mode: String,
+    input: String,
+    output: String,
+    entrypoints: Vec<String>,
+    network: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<serde_json::Value>,
     executable_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<Category>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "builtin_icon")]
     icon: Option<Icon>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_enabled: Option<bool>,
 }
 
 impl Manifest {
-    // Old signed packages keep their original metadata, even offline.
-    // Only replace the obsolete usage hint in the UI, never in signed data.
-    fn display_description(&self) -> &str {
-        if self.id == PADDLE && self.description == "离线识别中英文，为取词、图片翻译和 F7 提供文字"
-        {
-            "离线识别横排中文和英文，无需安装系统语言包"
-        } else {
-            &self.description
-        }
-    }
-
     fn profile(&self) -> Profile {
-        let legacy = Profile::legacy(&self.id);
         Profile {
-            category: self.category.unwrap_or(legacy.category),
-            icon: self.icon.unwrap_or(legacy.icon),
+            category: self.category.unwrap_or(Category::Extension),
+            icon: self.icon.unwrap_or(Icon::Extension),
             default_enabled: self.default_enabled.unwrap_or(true),
         }
     }
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Release {
     manifest: Manifest,
     sha256: String,
@@ -204,39 +203,28 @@ fn catalog(bytes: &[u8]) -> Result<BTreeMap<String, Release>> {
 
 fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Index {
         schema_version: u32,
         plugins: Vec<Release>,
-        // Older clients reject unknown manifest fields, but ignore additional arrays.
-        #[serde(default)]
-        plugins_v2: Vec<serde_json::Value>,
     }
     let index: Index = serde_json::from_slice(data).map_err(error)?;
-    if index.schema_version != 1 {
-        return Err(error("插件目录需要新版 ST"));
+    if index.schema_version != 3 {
+        return Err(error("需要 v3 插件目录"));
     }
     let mut items = BTreeMap::new();
-    let modern = index
-        .plugins_v2
-        .into_iter()
-        .filter_map(|value| serde_json::from_value::<Release>(value).ok());
-    for group in [index.plugins, modern.collect()] {
-        let mut seen = std::collections::BTreeSet::new();
-        for r in group {
-            let id = &r.manifest.id;
-            if !valid_id(id) || r.sha256.len() != 64 || r.size > package::MAX_PACKAGE {
-                return Err(error("插件目录条目无效"));
-            }
-            if !seen.insert(id.clone()) {
-                return Err(error("插件目录存在重复 ID"));
-            }
-            if package::validate(&r.manifest).is_ok()
-                && items
-                    .get(id)
-                    .is_none_or(|old: &Release| old.manifest.version < r.manifest.version)
-            {
-                items.insert(id.clone(), r);
-            }
+    let mut seen = std::collections::BTreeSet::new();
+    for r in index.plugins {
+        let id = &r.manifest.id;
+        package::validate_manifest(&r.manifest)?;
+        if !package::valid_digest(&r.sha256)
+            || !(1..=package::MAX_PACKAGE).contains(&r.size)
+            || !seen.insert(id.clone())
+        {
+            return Err(error("插件目录条目无效或 ID 重复"));
+        }
+        if package::compatible(&r.manifest) {
+            items.insert(id.clone(), r);
         }
     }
     Ok(items)
@@ -247,6 +235,7 @@ pub struct Manager {
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
+    incompatible: std::collections::BTreeSet<String>,
     catalog: BTreeMap<String, Release>,
     // A backup newer than the active version records a deliberate rollback.
     backups: BTreeMap<String, Version>,
@@ -302,14 +291,14 @@ fn fetch_catalog(
     let fetch = |name: &str, limit| {
         get(
             "raw.githubusercontent.com",
-            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{name}"),
+            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3/{name}"),
             limit,
         )
     };
     let mut bytes = fetch("index.sig", package::SIGNATURE_BYTES)?;
     bytes.extend(fetch("index.json", package::MAX_INDEX)?);
     let entries = catalog(&bytes)?;
-    output::write_image(&dir.join("catalog.dat"), &bytes)?;
+    output::write_image(&dir.join("catalog-v3.dat"), &bytes)?;
     Ok(Catalog(entries))
 }
 
@@ -391,6 +380,9 @@ impl Manager {
             .values()
             .find(|m| !previous.installed.contains_key(&m.id))
         {
+            if previous.incompatible.contains(&m.id) {
+                return None;
+            }
             let profile = m.profile();
             next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
             if profile.category == Category::Extension {
@@ -486,7 +478,7 @@ impl Manager {
             Err(err) => return Err(err.into()),
         };
         if let Ok(cache) = package::read(
-            &dir.join("catalog.dat"),
+            &dir.join("catalog-v3.dat"),
             package::MAX_INDEX + package::SIGNATURE_BYTES,
         ) && let Ok(entries) = catalog(&cache)
         {
@@ -515,9 +507,28 @@ impl Manager {
                     state.backups.insert(id.into(), old.version);
                 }
                 state.installed.insert(manifest.id.clone(), manifest);
+            } else if package::needs_update(&path, id) {
+                state.incompatible.insert(id.into());
             }
         }
         Ok(state)
+    }
+
+    pub fn migration_notice(&self) -> Option<String> {
+        if self.incompatible.is_empty() {
+            return None;
+        }
+        let names = self
+            .incompatible
+            .iter()
+            .map(|id| {
+                self.catalog
+                    .get(id)
+                    .map_or(id.as_str(), |r| &r.manifest.name)
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!("需要更新插件，请下载 v3 版本：{names}"))
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {
@@ -537,10 +548,10 @@ impl Manager {
                 profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
-                description: m.display_description().into(),
+                description: m.description.clone(),
                 version: m.version.clone(),
                 installed: self.installed.contains_key(&m.id),
-                configurable: m.api_version == 2,
+                configurable: m.settings.is_some(),
                 update: self.catalog.get(&m.id).is_some_and(|r| {
                     r.manifest.version > m.version
                         && r.manifest.profile().category == m.profile().category
@@ -562,7 +573,7 @@ impl Manager {
             profile: m.profile(),
             id: m.id.clone(),
             name: m.name.clone(),
-            description: m.display_description().into(),
+            description: m.description.clone(),
             version: m.version.clone(),
             current,
             size: candidate.size,
@@ -629,9 +640,9 @@ impl Manager {
     pub fn configurable(&self, id: &str) -> bool {
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return local.plugins.get(id).is_some_and(|p| p.configurable);
+            return local.plugins.get(id).is_some_and(|p| p.schema.is_some());
         }
-        self.installed.get(id).is_some_and(|m| m.api_version == 2)
+        self.installed.get(id).is_some_and(|m| m.settings.is_some())
     }
 
     pub fn plugin_name(&self, id: &str) -> Result<String> {
@@ -649,18 +660,13 @@ impl Manager {
             .ok_or_else(|| error("插件未安装"))
     }
 
-    fn invoke(&self, id: &str, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
+    fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return local.invoke(id, arg, data);
+            return local.invoke(id, data);
         }
         let m = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
-        runtime::installed(
-            &Self::directory()?.join(format!("{id}.stplugin")),
-            m,
-            arg,
-            data,
-        )
+        runtime::installed(&Self::directory()?.join(format!("{id}.stplugin")), m, data)
     }
 
     pub fn can_translate(&self, settings: &Settings) -> bool {
@@ -677,8 +683,16 @@ impl Manager {
             .is_none_or(|value| value == "true");
         request
             .translate(replace, |text, editable| {
-                self.translate_text(&values, text, editable)
-                    .map(|reply| reply.text)
+                self.translate_text(
+                    &values,
+                    text,
+                    if editable {
+                        Translation::Input
+                    } else {
+                        Translation::Read
+                    },
+                )
+                .map(|reply| reply.text)
             })
             .map(Outcome::Selection)
     }
@@ -687,29 +701,28 @@ impl Manager {
         &self,
         values: &configuration::Values,
         text: &str,
-        editable: bool,
-    ) -> Result<runtime::TextReply> {
+        mode: Translation,
+    ) -> Result<protocol::TextReply> {
         if text.len() > 48 * 1024 || text.trim().is_empty() {
             return Err(error("请选择有效文字，最多 48 KiB"));
         }
-        let mut data = configuration::encode(values)?;
-        data.push(b'\n');
-        data.extend_from_slice(text.as_bytes());
-        let mode = if editable { "--st-input" } else { "--st-text" };
-        runtime::text_reply(&self.invoke("st.translate", Some(mode), data)?)
+        let values = self.schema("st.translate")?.prepare(values)?;
+        let data = Request::Text(text, mode).encode(&values)?;
+        runtime::text_reply(&self.invoke("st.translate", data)?)
     }
 
     pub fn translate_ocr(&self, text: &str, source: String, target: String) -> Result<Outcome> {
         let mut values = configuration::load("st.translate")?
             .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
         // Only this invocation uses the window's language choices.
-        if source == "自动检测" {
-            // Older translation plugins ignore this request and return plain text.
-            values.insert("report_source".into(), "true".into());
-        }
+        let mode = if source == "自动检测" {
+            Translation::Detect
+        } else {
+            Translation::Read
+        };
         values.insert("source".into(), source);
         values.insert("target".into(), target);
-        let translated = self.translate_text(&values, text, false)?;
+        let translated = self.translate_text(&values, text, mode)?;
         Ok(Outcome::Translation {
             text: translated.text,
             detected_source: translated.detected_source,
@@ -719,13 +732,13 @@ impl Manager {
     pub fn translate_picked(&self, text: &str) -> Result<Outcome> {
         let values = configuration::load("st.translate")?
             .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
-        let translated = self.translate_text(&values, text, false)?;
+        let translated = self.translate_text(&values, text, Translation::Read)?;
         Ok(Outcome::Text("取词翻译".into(), translated.text))
     }
 
     pub fn run(&self, id: &str, frame: &Frame, engine: Recognition) -> Result<Outcome> {
         let name = self.plugin_name(id)?;
-        let (mut data, arg) = if self.configurable(id) {
+        let values = if self.configurable(id) {
             let values = match configuration::load(id)? {
                 Some(values) => values,
                 None if matches!(id, "st.textpick" | "st.translate") => {
@@ -756,22 +769,12 @@ impl Manager {
             {
                 return Ok(Outcome::Text(name, original));
             }
-            let mut line = configuration::encode(&values)?;
-            line.push(b'\n');
-            (line, Some("--st-run"))
+            self.schema(id)?.prepare(&values)?
         } else {
-            (vec![], None)
+            configuration::Values::new()
         };
-        let png = output::png_bytes(frame)?;
-        if data.is_empty() {
-            data = png;
-        } else {
-            data.extend_from_slice(&png);
-        }
-        Ok(Outcome::Text(
-            name,
-            runtime::text(&self.invoke(id, arg, data)?)?,
-        ))
+        let data = Request::Image(output::png_bytes(frame)?).encode(&values)?;
+        Ok(Outcome::Text(name, runtime::text(&self.invoke(id, data)?)?))
     }
 
     pub fn execute(self, cmd: Command) -> Result<Outcome> {
@@ -865,6 +868,7 @@ impl Manager {
         }
         output::write_image(&path, &data)?;
         let msg = format!("已安装 {} v{}", m.name, m.version);
+        self.incompatible.remove(&m.id);
         self.installed.insert(m.id.clone(), m);
         Ok(msg)
     }

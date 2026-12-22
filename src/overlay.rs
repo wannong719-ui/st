@@ -3319,7 +3319,7 @@ mod tests {
         overlay.set_extensions(
             &Default::default(),
             vec![crate::plugins::Shortcut {
-                icon: crate::plugins::Profile::legacy("st.textpick").icon,
+                icon: crate::plugins::Profile::fixture("st.textpick").icon,
                 id: "st.textpick".into(),
                 name: "截图取词".into(),
                 pinned: true,
@@ -3441,7 +3441,7 @@ mod tests {
             &Default::default(),
             ["st.qrcode", "st.translate", "st.textpick"]
                 .map(|id| crate::plugins::Shortcut {
-                    icon: crate::plugins::Profile::legacy(id).icon,
+                    icon: crate::plugins::Profile::fixture(id).icon,
                     id: id.into(),
                     name: id.into(),
                     pinned: true,

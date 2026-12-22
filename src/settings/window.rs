@@ -1933,7 +1933,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, name, description)| crate::plugins::Row {
-            profile: crate::plugins::Profile::legacy(id),
+            profile: crate::plugins::Profile::fixture(id),
             id: id.into(),
             name: name.into(),
             description: description.into(),
@@ -3003,15 +3003,14 @@ mod tests {
                 );
                 assert!(panel.plugin_values(ConfigAction::Fetch(2)).is_some());
                 SetWindowTextW(panel.0.control(INPUT + 2), w!("example-model"))?;
-                panel.0.command(FIELD + 5, 0)?;
+                panel.0.command(FIELD + 6, 0)?;
                 panel.0.command(SAVE, 0)?;
                 assert!(!topmost());
                 assert!(!visible(INPUT) && visible(PLUGIN));
                 assert!(control_text(panel.0.control(INPUT + 1)).is_empty());
                 let values = configuration::load("st.translate")?.unwrap();
-                assert_eq!(values["show_original"], "true");
                 assert_eq!(values["input_target"], "英语");
-                assert_eq!(values["auto_replace"], "true");
+                assert_eq!(values["auto_replace"], "false");
                 assert_eq!(values["model"], "example-model");
                 let crate::plugins::Outcome::Editor(editor) =
                     manager.open_editor("st.translate")?
@@ -3532,7 +3531,7 @@ mod tests {
             panel.0.command(TOGGLE, 0)?;
             assert!(panel.next_request().is_none());
             let row = crate::plugins::Row {
-                profile: crate::plugins::Profile::legacy("st.qrcode"),
+                profile: crate::plugins::Profile::fixture("st.qrcode"),
                 id: "st.qrcode".into(),
                 configurable: false,
                 name: "二维码识别".into(),
@@ -3605,7 +3604,7 @@ mod tests {
                     ("st.translate", "AI 翻译", "翻译截图或选中的文字"),
                 ] {
                     plugins.push(crate::plugins::Row {
-                        profile: crate::plugins::Profile::legacy(id),
+                        profile: crate::plugins::Profile::fixture(id),
                         id: id.into(),
                         name: name.into(),
                         description: description.into(),
