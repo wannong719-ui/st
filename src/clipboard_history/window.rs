@@ -33,6 +33,7 @@ pub struct Window {
     search: HWND,
     list: HWND,
     indices: Vec<usize>,
+    loading: Arc<()>,
     ui: Rc<Ui>,
 }
 
@@ -84,6 +85,7 @@ impl Window {
                 search: HWND::default(),
                 list: HWND::default(),
                 indices: Vec::new(),
+                loading: Arc::new(()),
                 ui: Rc::new(Ui {
                     style: RefCell::new(style),
                     empty: Cell::new(None),
@@ -127,6 +129,7 @@ impl Window {
                 popup::track_button(create(w!("BUTTON"), title, BS_OWNERDRAW as u32, id)?);
             }
             window.ui.apply(hwnd)?;
+            window.load_entries(owner, history)?;
             window.refresh(history)?;
             #[cfg(not(test))]
             {
@@ -162,7 +165,57 @@ impl Window {
         self.hwnd
     }
 
+    fn load_entries(&self, owner: HWND, history: &History) -> Result<()> {
+        let pending: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|entry| entry.summary.get().is_none())
+            .map(Arc::downgrade)
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let window = Arc::downgrade(&self.loading);
+        let owner = owner.0 as isize;
+        let id = self.hwnd.0 as isize;
+        std::thread::Builder::new()
+            .name("clipboard-index".into())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                let notify = || unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(owner as _)),
+                        WM_HISTORY_COMMAND,
+                        WPARAM(LOADED),
+                        LPARAM(id),
+                    );
+                };
+                for entry in pending {
+                    if window.upgrade().is_none() {
+                        return;
+                    }
+                    if let Some(entry) = entry.upgrade() {
+                        entry.load_summary();
+                    }
+                    if last.elapsed().as_millis() >= 150 {
+                        notify();
+                        last = std::time::Instant::now();
+                    }
+                }
+                notify();
+            })?;
+        Ok(())
+    }
+
     pub fn refresh(&mut self, history: &History) -> Result<()> {
+        self.populate(history, None)
+    }
+
+    pub fn loaded(&mut self, history: &History) -> Result<()> {
+        self.populate(history, self.selected())
+    }
+
+    fn populate(&mut self, history: &History, selected: Option<usize>) -> Result<()> {
         unsafe {
             let len = GetWindowTextLengthW(self.search).max(0) as usize;
             let mut buffer = vec![0; len + 1];
@@ -170,19 +223,15 @@ impl Window {
             let query = String::from_utf16_lossy(&buffer[..len])
                 .trim()
                 .to_lowercase();
+            let top = SendMessageW(self.list, LB_GETTOPINDEX, None, None);
             self.indices.clear();
             SendMessageW(self.list, WM_SETREDRAW, None, None);
             SendMessageW(self.list, LB_RESETCONTENT, None, None);
             for (index, entry) in history.entries.iter().enumerate() {
-                if !entry.content.matches(&query) {
+                let Some(label) = entry.matching_label(&query) else {
                     continue;
-                }
-                let label: Vec<_> = entry
-                    .content
-                    .label()
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
+                };
+                let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
                 let inserted = SendMessageW(
                     self.list,
                     LB_ADDSTRING,
@@ -194,16 +243,38 @@ impl Window {
                 }
             }
             if !self.indices.is_empty() {
-                SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(0)), None);
+                let row = selected.and_then(|index| self.indices.iter().position(|&i| i == index));
+                SendMessageW(
+                    self.list,
+                    LB_SETCURSEL,
+                    Some(WPARAM(row.unwrap_or(0))),
+                    None,
+                );
+                if row.is_some() && top.0 > 0 {
+                    SendMessageW(
+                        self.list,
+                        LB_SETTOPINDEX,
+                        Some(WPARAM(top.0 as usize)),
+                        None,
+                    );
+                }
             }
             SendMessageW(self.list, WM_SETREDRAW, Some(WPARAM(1)), None);
-            self.ui
-                .empty
-                .set(self.indices.is_empty().then_some(if query.is_empty() {
-                    "暂无剪贴板记录"
-                } else {
-                    "没有找到匹配的记录"
-                }));
+            self.ui.empty.set(
+                self.indices.is_empty().then_some(
+                    if history
+                        .entries
+                        .iter()
+                        .any(|entry| entry.summary.get().is_none())
+                    {
+                        "正在加载剪贴板记录…"
+                    } else if query.is_empty() {
+                        "暂无剪贴板记录"
+                    } else {
+                        "没有找到匹配的记录"
+                    },
+                ),
+            );
             let _ = ShowWindow(
                 self.list,
                 if self.indices.is_empty() {
@@ -220,8 +291,11 @@ impl Window {
     }
 
     pub fn update_actions(&self, history: &History) {
-        let content = self.selected().and_then(|index| history.get(index));
-        let image = matches!(content, Some(Content::Image(_)));
+        let content = self
+            .selected()
+            .and_then(|index| history.entries.get(index))
+            .and_then(|entry| entry.summary.get()?.as_ref());
+        let image = content.is_some_and(|summary| summary.image);
         for (id, enabled) in [
             (COPY, content.is_some()),
             (DELETE, content.is_some()),
@@ -541,11 +615,13 @@ mod tests {
                 Content::Files(vec!["界面设计.png".into(), "项目说明.txt".into()]),
             ]
             .into_iter()
-            .map(|content| Entry {
-                path: PathBuf::new(),
-                stamp: UNIX_EPOCH,
-                size: 0,
-                content,
+            .map(|content| {
+                Arc::new(Entry {
+                    path: PathBuf::new(),
+                    stamp: UNIX_EPOCH,
+                    size: 0,
+                    summary: OnceLock::from(Some(Summary::new(content, String::new(), 0))),
+                })
             })
             .collect(),
         };
@@ -559,6 +635,8 @@ mod tests {
             for i in 0..3 {
                 SendMessageW(window.list, LB_SETCURSEL, Some(WPARAM(i)), None);
                 window.update_actions(&history);
+                window.loaded(&history)?;
+                assert_eq!(window.selected(), Some(i));
                 assert_eq!(enabled(PIN), i == 1);
                 assert_eq!(enabled(OCR), i == 1);
                 assert!(enabled(COPY) && enabled(DELETE) && enabled(CLEAR));
@@ -589,6 +667,35 @@ mod tests {
                     && !enabled(PIN)
                     && !enabled(OCR)
             );
+
+            // Load an encrypted record through the real background worker and owner message.
+            let dir = tempfile::tempdir()?;
+            let settings = Settings::default();
+            let mut stored = History::at(dir.path().to_owned(), &settings)?;
+            stored.insert(Content::Text("synthetic".into()), &settings)?;
+            let reopened = History::at(dir.path().to_owned(), &settings)?;
+            let mut lazy = Window::show(instance, hwnd, &reopened)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut msg = MSG::default();
+                if PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    WM_HISTORY_COMMAND,
+                    WM_HISTORY_COMMAND,
+                    PM_REMOVE,
+                )
+                .as_bool()
+                    && msg.wParam.0 == LOADED
+                    && msg.lParam.0 == lazy.hwnd.0 as isize
+                {
+                    lazy.loaded(&reopened)?;
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(lazy.selected(), Some(0));
         }
         Ok(())
     }

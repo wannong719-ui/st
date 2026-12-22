@@ -5,6 +5,7 @@ use crate::popup::{
 use crate::{capture::Frame, clipboard, output, report_error, settings::Settings};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     fs,
     path::PathBuf,
@@ -1000,19 +1001,27 @@ struct Renderer {
     surface: RefCell<Option<(Surface, SurfaceStyle)>>,
 }
 
+fn premultiply(pixels: &[u8]) -> Cow<'_, [u8]> {
+    let Some(first) = pixels.as_chunks::<4>().0.iter().position(|p| p[3] != 255) else {
+        return Cow::Borrowed(pixels);
+    };
+    let mut result = pixels.to_vec();
+    for pixel in &mut result.as_chunks_mut::<4>().0[first..] {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    Cow::Owned(result)
+}
+
 impl Renderer {
     fn new(frame: &Frame) -> Result<Self> {
         let format = D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
         };
-        let mut premultiplied = frame.pixels.clone();
-        for pixel in premultiplied.as_chunks_mut::<4>().0 {
-            let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-            }
-        }
+        let premultiplied = premultiply(&frame.pixels);
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -1263,6 +1272,17 @@ pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
 mod tests {
     use super::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    #[test]
+    fn opaque_pins_borrow_pixels_and_alpha_pins_keep_source_intact() {
+        let pixels = [4, 5, 6, 255, 255, 100, 1, 128, 10, 20, 30, 0];
+        assert!(matches!(premultiply(&pixels[..4]), Cow::Borrowed(_)));
+        assert_eq!(
+            &*premultiply(&pixels),
+            &[4, 5, 6, 255, 128, 50, 1, 128, 0, 0, 0, 0]
+        );
+        assert_eq!(pixels[4], 255);
+    }
 
     #[test]
     fn scales_about_the_cursor_and_preserves_image_proportions() {

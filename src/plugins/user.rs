@@ -247,7 +247,14 @@ mod tests {
                 package::read(&store.join(format!("{id}.stplugin")), package::MAX_PACKAGE)
             })?;
             let call = |arg, data: &[u8]| {
-                worker::request(&user, user.token().unwrap(), manifest, arg, &bytes, data)
+                worker::request(
+                    &user,
+                    user.token().unwrap(),
+                    manifest,
+                    arg,
+                    bytes.clone(),
+                    data.to_vec(),
+                )
             };
             if id == crate::plugins::PADDLE {
                 if let Some(image) = std::env::var_os("ST_IMAGE_TRANSLATION_FIXTURE") {
@@ -267,9 +274,15 @@ mod tests {
                 recognized = true;
                 let mut tampered = manifest.clone();
                 tampered.name.push('!');
-                let err =
-                    worker::request(&user, user.token().unwrap(), &tampered, None, &bytes, &png)
-                        .unwrap_err();
+                let err = worker::request(
+                    &user,
+                    user.token().unwrap(),
+                    &tampered,
+                    None,
+                    bytes,
+                    png.clone(),
+                )
+                .unwrap_err();
                 assert!(err.message().contains("插件已变更"));
             }
         }

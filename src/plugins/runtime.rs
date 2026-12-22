@@ -28,13 +28,13 @@ pub fn installed(
     let user = User::current()?;
     let bytes = user.files(|| package::read(path, package::MAX_PACKAGE))?;
     if let Some(token) = user.token() {
-        return super::worker::request(&user, token, expected, arg, &bytes, &data);
+        return super::worker::request(&user, token, expected, arg, bytes, data);
     }
-    run_signed(&bytes, expected, arg, data)
+    run_signed(bytes, expected, arg, data)
 }
 
 pub(super) fn run_signed(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     expected: &Manifest,
     arg: Option<&str>,
     data: Vec<u8>,
@@ -42,13 +42,15 @@ pub(super) fn run_signed(
     if crate::admin::elevated() {
         return Err(error("无法以普通用户身份运行插件"));
     }
-    let (manifest, exe) = package::inspect(bytes, None)?;
+    let (manifest, exe) = package::inspect(&bytes, None)?;
+    drop(bytes);
     if &manifest != expected {
         return Err(error("插件已变更，请重新打开 ST"));
     }
     let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
     let program = dir.path().join("plugin.exe");
     fs::File::create_new(&program)?.write_all(&exe)?;
+    drop(exe);
     let mut command = Command::new(&program);
     command
         .current_dir(dir.path())

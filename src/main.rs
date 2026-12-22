@@ -1494,6 +1494,10 @@ impl App {
             window.update_actions(history);
             return;
         }
+        if action == clipboard_history::LOADED {
+            let _ = window.loaded(history);
+            return;
+        }
         let result = (|| {
             if action == CLEAR {
                 if popup::dialog::confirm(
@@ -1508,20 +1512,8 @@ impl App {
             } else if let Some(index) = window.selected() {
                 match action {
                     DELETE => history.delete(index)?,
-                    COPY => {
-                        if let Some(content) = history.get(index) {
-                            content.copy(hwnd)?;
-                        }
-                    }
-                    PIN | OCR => {
-                        return history
-                            .get(index)
-                            .filter(|content| {
-                                matches!(content, clipboard_history::Content::Image(_))
-                            })
-                            .map(|content| content.image())
-                            .transpose();
-                    }
+                    COPY => history.get(index)?.copy(hwnd)?,
+                    PIN | OCR => return history.get(index)?.image().map(Some),
                     _ => {}
                 }
             }

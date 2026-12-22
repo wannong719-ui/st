@@ -484,6 +484,7 @@ dependencies = [
  "ico",
  "image",
  "kurbo",
+ "png",
  "rqrr",
  "semver",
  "serde",
