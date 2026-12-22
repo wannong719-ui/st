@@ -79,6 +79,7 @@ const RELOAD_LOCAL: usize = 52;
 const PREVIOUS: usize = 53;
 const NEXT: usize = 54;
 const CHECK_APP: usize = 55;
+const CHANGELOG: usize = 56;
 const REPOSITORY: usize = 57;
 const DOWNLOAD_APP: usize = 58;
 const OCR_ENGINE: usize = 170;
@@ -583,6 +584,7 @@ impl Window {
                 DEFAULTS,
                 PREVIOUS,
                 NEXT,
+                CHANGELOG,
                 REPOSITORY,
                 CHECK_APP,
                 DOWNLOAD_APP,
@@ -1598,6 +1600,10 @@ impl State {
                 return Ok(());
             }
             CHECK_APP => return self.check_update(UpdateTask::Check),
+            CHANGELOG => {
+                crate::popup::dialog::changelog(self.hwnd);
+                return Ok(());
+            }
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
                 return Ok(());
@@ -3426,6 +3432,7 @@ mod tests {
                 control_text(control(REPOSITORY)),
                 "在 GitHub 上查看 ST 源码"
             );
+            assert_eq!(control_text(control(CHANGELOG)), "更新日志");
             click(REPOSITORY);
             assert_eq!(
                 OPENED_URL.take().as_deref(),
@@ -3555,7 +3562,12 @@ mod tests {
                 assert!(panel.0.update_pending.borrow().is_none());
             }
             click(NAV);
-            assert!(visible(DIRECTORY) && !visible(SEARCH) && !visible(REPOSITORY));
+            assert!(
+                visible(DIRECTORY)
+                    && !visible(SEARCH)
+                    && !visible(REPOSITORY)
+                    && !visible(CHANGELOG)
+            );
             click(RESTART_ADMIN);
             assert_eq!(panel.next_request(), Some(Request::RestartAdmin));
             click(ALWAYS_ADMIN);

@@ -295,7 +295,7 @@ fn fetch_catalog(
     let fetch = |name: &str, limit| {
         get(
             "raw.githubusercontent.com",
-            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3/{name}"),
+            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/{name}"),
             limit,
         )
     };

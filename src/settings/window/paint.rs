@@ -1990,6 +1990,26 @@ impl Canvas {
             530.,
             t.text,
         );
+        let x = GITHUB_X - 50.;
+        let hover = self.hovered == Some(CHANGELOG);
+        self.fill(
+            x,
+            GITHUB_Y,
+            40.,
+            40.,
+            10.,
+            if hover { t.tint } else { t.hover },
+        );
+        self.text(
+            "\u{e81c}",
+            5,
+            x,
+            GITHUB_Y + 20.,
+            40.,
+            if hover { t.accent } else { t.text },
+        );
+        self.button(CHANGELOG, "更新日志", x, GITHUB_Y, 40., 40.);
+        self.tips.push(Tip::button(CHANGELOG, "更新日志"));
         self.fill(GITHUB_X, GITHUB_Y, 40., 40., 10., t.hover);
         self.vector(
             &self.github,

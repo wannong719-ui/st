@@ -180,6 +180,13 @@ impl Overlay {
         unsafe { self.state.as_ref().presentation.is_some() }
     }
 
+    pub fn pin_selection(&self) {
+        let state = unsafe { self.state.as_ref() };
+        if !state.picking() && state.text_pick.borrow().is_none() {
+            state.activate(Action::Pin);
+        }
+    }
+
     pub fn take_plugin(&self) -> Option<String> {
         unsafe { self.state.as_ref() }.plugin.take()
     }
@@ -3291,6 +3298,43 @@ mod tests {
         assert_eq!(toolbar::choose_opacity(hwnd, true, 128)?, None);
         unsafe {
             let _ = KillTimer(Some(hwnd), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pin_hotkey_locks_hover_or_manual_selection() -> Result<()> {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        let control = RECT {
+            left: 40,
+            top: 40,
+            right: 400,
+            bottom: 320,
+        };
+        for manual in [false, true] {
+            let overlay = test_overlay(screen, screen, control)?;
+            send_mouse(&overlay, WM_MOUSEMOVE, 100, 100);
+            if manual {
+                send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+                send_mouse(&overlay, WM_MOUSEMOVE, 800, 300);
+                send_mouse(&overlay, WM_LBUTTONUP, 800, 300);
+            }
+            let state = unsafe { overlay.state.as_ref() };
+            let bounds = state.selection.borrow().selected().unwrap().bounds;
+            assert_eq!(bounds == control, !manual);
+            overlay.pin_selection();
+            assert_eq!(state.selection.borrow().locked().unwrap().bounds, bounds);
+            let mut event = MSG::default();
+            assert!(
+                unsafe { PeekMessageW(&mut event, None, WM_SNIP_DONE, WM_SNIP_DONE, PM_REMOVE) }
+                    .as_bool()
+            );
+            assert_eq!(event.wParam.0, PIN_SELECTION);
         }
         Ok(())
     }

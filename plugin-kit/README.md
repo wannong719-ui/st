@@ -32,7 +32,7 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 .\plugin-kit\Test-Plugins.ps1
 ```
 
-脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个已发布插件、对应的测试目录和一份独立水印测试包。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
+脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个文本输出插件、对应的测试目录和一份独立水印测试包。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
 
 | 测试 | 验证范围 |
 | --- | --- |
@@ -53,7 +53,7 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 
 | 插件 ID | 请求类型 | 主程序接收的结果 |
 | --- | --- | --- |
-| `st.watermark`（本地开发） | `image` | 支持明水印或隐藏水印、自动输出、手动编辑和从原图提取黑白图案 |
+| `st.watermark`（ST v0.6.1 起） | `image` | 支持明水印或隐藏水印、自动输出、手动编辑和从原图提取黑白图案 |
 | `st.qrcode` | `image` | 二维码文字，未识别到时为空 |
 | `st.textpick` | `image`、`layout` | 全文或原图坐标下的词框 |
 | `st.paddleocr` | `image`、`layout` | 本地 OCR 全文或词框，供 F7、取词或截图翻译使用 |
@@ -63,7 +63,7 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正文写入标准输入，随后关闭写端。插件可先写入进度消息，最后写入一条结果并退出。标准输出只允许写协议消息，诊断信息写入标准错误并避开密钥和原文。主程序拒绝截断、重复终态、尾随数据及不符合当前请求的结果。
 
 - 消息头上限为 64 KiB，其中 `settings` 对象最多 32 KiB。图片输入使用 PNG 正文，最多 64 MiB。`layout` 响应的 JSON 正文最多 2 MiB。
-- 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，开发版水印尚未列入线上目录。
+- 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，因此图片插件要求 ST v0.6.1 或以上版本。
 - 所有扩展共用同一套设置表单。按顺序在 `settings.json` 声明字段，ST 自动处理分组、开关并排、菜单、色块、点位网格和条件显示。`max_length`、`integer_range` 和 `require_one` 分别限制文本长度、整数范围和一组开关中至少开启一项。参考 `st-plugins/docs/v3/manifest.md` 和 `st-plugins/plugins/watermark/settings.json`，使用现有控件无需为插件编写新的设置窗口。
 - 本地图片处理插件可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
 - `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
@@ -86,7 +86,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 ### 升级与离线加载
 
-- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3/index.json` 和 `v3/index.sig`。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
+- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.1/index.json` 和 `v3.1/index.sig`（v0.6.0 继续使用只含文本输出插件的 `v3/`）。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
 - 新宿主只识别旧签名包的身份以提示「需要更新插件」。旧包不会出现在可运行列表中，也不会参与自动更新。用户从相应页面手动下载同 ID 的 v3 包即可，原有排序、开关和引擎选择保持不变。
 - 仓库不可用、插件下架或缓存损坏时，ST 仍从本地签名包加载兼容插件。AI 翻译仍需连接用户配置的服务。
 

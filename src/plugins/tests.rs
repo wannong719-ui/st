@@ -205,11 +205,11 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
         requests.into_inner(),
         [
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3/index.sig".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/index.sig".to_owned(),
                 package::SIGNATURE_BYTES,
             ),
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3/index.json".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/index.json".to_owned(),
                 package::MAX_INDEX,
             ),
         ]

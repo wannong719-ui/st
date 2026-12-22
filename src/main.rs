@@ -134,6 +134,7 @@ enum CaptureMode {
 enum HostEvent {
     StartCapture,
     PastePin,
+    PinHotkey,
     TranslateSelection,
     CaptureMode(CaptureMode),
     ShowSettings,
@@ -729,6 +730,17 @@ impl App {
                     match event {
                         HostEvent::StartCapture => self.start_capture(),
                         HostEvent::PastePin => self.pin_from_clipboard(),
+                        HostEvent::PinHotkey => {
+                            if let Some(overlay) = &self.overlay
+                                && !overlay.is_canvas()
+                            {
+                                if self.auto_output.is_none() {
+                                    overlay.pin_selection();
+                                }
+                            } else if self.pending.is_none() {
+                                self.pin_from_clipboard();
+                            }
+                        }
                         HostEvent::TranslateSelection => self.translate_selection(),
                         HostEvent::CaptureMode(mode) => self.start_capture_with(mode),
                         HostEvent::ShowSettings => self.show_settings(settings::Page::General),
@@ -1610,10 +1622,10 @@ impl App {
     }
 
     fn pin_from_clipboard(&self) {
-        match clipboard::read_image(self.hwnd) {
-            Ok(Some(frame)) => self.pin_image(frame),
-            Ok(None) => self.notify("剪贴板中没有可贴出的图片"),
-            Err(error) => report_error(Some(self.hwnd), "无法读取剪贴板图片", &error),
+        match pin::paste(self.instance, self.hwnd, self.options.clone()) {
+            Ok(true) => self.raise_overlay(),
+            Ok(false) => self.notify("剪贴板中没有可贴出的图片"),
+            Err(error) => report_error(Some(self.hwnd), "贴图失败", &error),
         }
     }
 
@@ -1800,7 +1812,13 @@ impl App {
     fn pin_image(&self, frame: Frame) {
         if let Err(error) = pin::show(self.instance, self.hwnd, frame, true, self.options.clone()) {
             report_error(Some(self.hwnd), "贴图失败", &error);
-        } else if let Some(overlay) = &self.overlay {
+        } else {
+            self.raise_overlay();
+        }
+    }
+
+    fn raise_overlay(&self) {
+        if let Some(overlay) = &self.overlay {
             unsafe {
                 let _ = SetWindowPos(
                     overlay.hwnd(),
@@ -3055,7 +3073,7 @@ unsafe extern "system" fn host_proc(
                 }
                 HostEvent::StartCapture
             }
-            WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PastePin,
+            WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PinHotkey,
             WM_HOTKEY if wparam.0 == HOTKEY_HISTORY as usize => HostEvent::ShowHistory,
             WM_HOTKEY if wparam.0 == HOTKEY_SELECTION as usize => HostEvent::TranslateSelection,
             WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,
