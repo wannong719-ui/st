@@ -2267,6 +2267,7 @@ impl App {
             .plugin_updates
             .status()
             .filter(|_| !window.editing_plugin());
+        let notice = self.plugins.migration_notice();
         if let Err(e) = window.sync_with_plugins(
             &self.options.borrow(),
             self.history.as_ref().map(history::History::usage),
@@ -2274,7 +2275,7 @@ impl App {
             if let Some(status) = &progress {
                 status
             } else if self.plugin_status.is_empty() {
-                &self.catalog_status
+                notice.as_deref().unwrap_or(&self.catalog_status)
             } else {
                 &self.plugin_status
             },

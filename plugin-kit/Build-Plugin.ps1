@@ -5,7 +5,6 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'out'),
     [string]$KeyFile = (Join-Path $env:LOCALAPPDATA 'ST-Publisher\plugin-rsa.dpapi'),
     [string]$Executable,
-    [switch]$Configurable,
     [string]$Id = 'st.qrcode',
     [string]$Name = '二维码识别',
     [string]$Description = '在本机读取截图中的二维码',
@@ -16,7 +15,7 @@ Set-StrictMode -Version Latest
 $publicFile = Join-Path $PSScriptRoot 'publisher.blob'
 $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
 $rsa = [Security.Cryptography.RSACng]::new(3072)
-function Get-PluginSignature([byte[]]$Data) {
+function Get-LocalSignature([byte[]]$Data) {
     $rsa.SignData($Data, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
 }
 function Get-PluginHash([byte[]]$Data) {
@@ -53,11 +52,13 @@ try {
         $Executable = Join-Path $project 'target\release\st-qrcode.exe'
     }
     $exe = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Executable).Path)
-    $manifest = [ordered]@{
-        id=$Id; name=$Name; description=$Description; version=$Version
-        api_version=$(if ($Configurable) { 2 } else { 1 }); min_st_version='0.1.0'; platform='windows-x86_64'
-        action='image-to-text'; executable_sha256=(Get-PluginHash $exe)
-    }
+    # Keep the official manifest (including static settings) identical to CI.
+    . "$PSScriptRoot/../../st-plugins/release/Plugin.ps1"
+    $release = Get-PluginRelease "$($Id.Substring(3))-v$Version"
+    $manifest = $release.Manifest
+    if ($PSBoundParameters.ContainsKey('Name')) { $manifest.name = $Name }
+    if ($PSBoundParameters.ContainsKey('Description')) { $manifest.description = $Description }
+    $manifest.executable_sha256 = Get-PluginHash $exe
     [byte[]]$json = ConvertTo-PluginJson $manifest
     [void][IO.Directory]::CreateDirectory($OutputDirectory)
     $baseName = $Id.Substring(3)
@@ -65,7 +66,7 @@ try {
     $zipBytes = [IO.MemoryStream]::new()
     $zip = [IO.Compression.ZipArchive]::new($zipBytes, 'Create', $true)
     try {
-        $files = [ordered]@{'manifest.json'=$json;'signature.sig'=[byte[]](Get-PluginSignature $json);'plugin.exe'=$exe}
+        $files = [ordered]@{'manifest.json'=$json;'signature.sig'=[byte[]](Get-LocalSignature $json);'plugin.exe'=$exe}
         foreach ($key in $files.Keys) {
             $entry = $zip.CreateEntry($key)
             $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
@@ -75,25 +76,26 @@ try {
     } finally { $zip.Dispose() }
     $bytes = $zipBytes.ToArray()
     $zipBytes.Dispose()
-    $indexPath = Join-Path $OutputDirectory 'index.json'
-    $sigPath = Join-Path $OutputDirectory 'index.sig'
+    $directory = Join-Path $OutputDirectory 'v3'
+    $null = [IO.Directory]::CreateDirectory($directory)
+    $indexPath = Join-Path $directory 'index.json'
+    $sigPath = Join-Path $directory 'index.sig'
     $plugins = @()
-    $index = [ordered]@{schema_version=1}
+    $index = [ordered]@{schema_version=3}
     if (Test-Path -LiteralPath $indexPath) {
         $old = [IO.File]::ReadAllBytes($indexPath)
         if (!$rsa.VerifyData($old,[IO.File]::ReadAllBytes($sigPath),'SHA256',[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw '原目录签名无效' }
         $index = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($old)) -AsHashtable
-        if ($index.schema_version -ne 1) { throw '目录版本不兼容' }
+        if ($index.schema_version -ne 3 -or $index.Count -ne 2 -or @($index.plugins | Where-Object { $_.manifest.api_version -ne 3 }).Count) { throw '目录版本不兼容' }
         $plugins = @($index.plugins | Where-Object { $_.manifest.id -ne $Id })
     }
     $plugins += [ordered]@{manifest=$manifest;sha256=(Get-PluginHash $bytes);size=$bytes.Length}
-    # Preserve newer signed entries when building a legacy package.
     $index.plugins = $plugins
     [byte[]]$catalog = ConvertTo-PluginJson $index
     if ($catalog.Length -gt 256KB) { throw '插件目录超过 256 KiB' }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory '.gitattributes'), "index.json -text`nindex.sig binary`n*.stplugin binary`n")
     [IO.File]::WriteAllBytes((Join-Path $OutputDirectory $file), $bytes)
     [IO.File]::WriteAllBytes($indexPath, $catalog)
-    [IO.File]::WriteAllBytes($sigPath, [byte[]](Get-PluginSignature $catalog))
+    [IO.File]::WriteAllBytes($sigPath, [byte[]](Get-LocalSignature $catalog))
     Write-Output "Release tag: $baseName-v$Version    Asset: $file    Output: $OutputDirectory"
 } finally { $rsa.Dispose() }

@@ -347,7 +347,7 @@ mod tests {
             id: id.to_owned(),
             name: id.to_owned(),
             description: String::new(),
-            profile: plugins::Profile::legacy(id),
+            profile: plugins::Profile::fixture(id),
             current: Some(semver::Version::new(1, 0, 0)),
             version: semver::Version::new(1, 1, 0),
             size: 1024,

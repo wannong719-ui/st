@@ -26,8 +26,10 @@ pub(super) struct Plugin {
     category: Option<super::Category>,
     icon: Option<super::Icon>,
     default_enabled: Option<bool>,
-    #[serde(default)]
-    pub(super) configurable: bool,
+    api_version: u32,
+    settings: Option<PathBuf>,
+    #[serde(skip)]
+    pub(super) schema: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -46,10 +48,26 @@ impl Manager {
         let config: Config =
             toml::from_str(std::str::from_utf8(&bytes).map_err(error)?).map_err(error)?;
         let mut plugins = BTreeMap::new();
-        for p in config.plugins {
+        for mut p in config.plugins {
             package::validate_info(&p.id, &p.name, &p.description, &p.version)?;
-            if p.configurable && p.profile().category == super::Category::Ocr {
-                return Err(error("OCR 引擎需要使用 API 1"));
+            if p.api_version != 3 {
+                return Err(error("开发插件必须声明 api_version = 3"));
+            }
+            if let Some(path) = &p.settings {
+                let root = file.parent().unwrap();
+                let full = root.join(path).canonicalize()?;
+                if !full.starts_with(root)
+                    || path.is_absolute()
+                    || p.profile().category == super::Category::Ocr
+                {
+                    return Err(error("开发插件配置文件无效"));
+                }
+                let bytes = package::read(&full, 8192)?;
+                super::configuration::Schema::parse(&bytes)?;
+                p.schema = Some(bytes);
+            }
+            if p.id == "st.translate" && p.schema.is_none() {
+                return Err(error("翻译插件缺少配置清单"));
             }
             if plugins.contains_key(&p.id) {
                 return Err(error(format!("重复的本地插件 ID：{}", p.id)));
@@ -71,10 +89,9 @@ impl Manager {
 
 impl Plugin {
     pub(super) fn profile(&self) -> super::Profile {
-        let legacy = super::Profile::legacy(&self.id);
         super::Profile {
-            category: self.category.unwrap_or(legacy.category),
-            icon: self.icon.unwrap_or(legacy.icon),
+            category: self.category.unwrap_or(super::Category::Extension),
+            icon: self.icon.unwrap_or(super::Icon::Extension),
             default_enabled: self.default_enabled.unwrap_or(true),
         }
     }
@@ -119,7 +136,7 @@ impl Catalog {
                 description: p.description.clone(),
                 version: p.version.clone(),
                 installed: true,
-                configurable: p.configurable,
+                configurable: p.schema.is_some(),
                 update: false,
                 rollback: false,
                 tool: p.profile().tool(settings, &p.id),
@@ -127,7 +144,7 @@ impl Catalog {
             .collect()
     }
 
-    pub(super) fn invoke(&self, id: &str, arg: Option<&str>, data: Vec<u8>) -> Result<Vec<u8>> {
+    pub(super) fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         require_normal_user()?;
         let plugin = self
             .plugins
@@ -140,6 +157,6 @@ impl Catalog {
         command
             .current_dir(program.parent().unwrap())
             .stderr(Stdio::inherit());
-        runtime::invoke(command, arg, data)
+        runtime::invoke(command, data)
     }
 }

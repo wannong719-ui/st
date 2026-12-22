@@ -1,4 +1,8 @@
-use super::{Manager, Settings, error, output, runtime};
+use super::{
+    Manager, Settings, error, output,
+    protocol::{self, Request},
+    runtime,
+};
 use crate::capture::Frame;
 use windows::core::Result;
 
@@ -27,8 +31,14 @@ impl Manager {
 
     pub fn text_layout(&self, frame: Frame, engine: Recognition) -> Result<LayoutReply> {
         let layout = |id: &str| {
-            let bytes = self.invoke(id, Some("--st-layout"), output::png_bytes(&frame)?)?;
-            LayoutReply::parse(&bytes, frame.width as i32, frame.height as i32)
+            let raw = self.invoke(
+                id,
+                Request::Layout(output::png_bytes(&frame)?).encode(&Default::default())?,
+            )?;
+            let protocol::Reply::Layout(bytes) = protocol::parse(&raw)? else {
+                return Err(error("插件未返回文字位置"));
+            };
+            LayoutReply::parse(bytes, frame.width as i32, frame.height as i32)
         };
         if let Some(reply) = engine.attempt(|id| {
             let result = layout(id)?;
@@ -57,7 +67,10 @@ impl Recognition {
 
     pub fn text(&self, manager: &Manager, frame: &Frame) -> Result<Option<String>> {
         self.attempt(|id| {
-            let text = runtime::text(&manager.invoke(id, None, output::png_bytes(frame)?)?)?;
+            let text = runtime::text(&manager.invoke(
+                id,
+                Request::Image(output::png_bytes(frame)?).encode(&Default::default())?,
+            )?)?;
             let found = !text.trim().is_empty();
             Ok((text, found))
         })

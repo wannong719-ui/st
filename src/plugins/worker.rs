@@ -34,7 +34,7 @@ use windows::{
 pub(crate) const FLAG: &str = "--st-plugin-worker";
 const CONNECT: Duration = Duration::from_secs(8);
 const TRANSFER: Duration = Duration::from_secs(10);
-const MAX_INPUT: usize = 256 * 1024 * 1024;
+use super::protocol::{MAX_INPUT, MAX_OUTPUT};
 const MAX_HEADER: usize = 16384;
 const MAX_ERROR: usize = 1024;
 // A nonblocking write larger than the pipe quota can succeed with zero bytes.
@@ -204,7 +204,6 @@ pub(super) fn request(
     user: &User,
     token: HANDLE,
     expected: &Manifest,
-    arg: Option<&str>,
     package: Vec<u8>,
     data: Vec<u8>,
 ) -> Result<Vec<u8>> {
@@ -224,7 +223,7 @@ pub(super) fn request(
         crate::log_error("连接或核对插件进程失败", &err);
         error("无法连接同一账户的普通权限插件进程，请以普通用户身份重启 ST")
     })?;
-    let header = serde_json::to_vec(&(expected, arg)).map_err(error)?;
+    let header = serde_json::to_vec(expected).map_err(error)?;
     pipe.send(&header)?;
     pipe.send(&package)?;
     drop(package);
@@ -232,19 +231,10 @@ pub(super) fn request(
     drop(data);
     pipe.deadline = Instant::now() + runtime::TIMEOUT + TRANSFER;
     match pipe.receive(1)?.as_slice() {
-        [0] => pipe.receive(runtime::output_limit(arg)),
+        [0] => pipe.receive(MAX_OUTPUT),
         [1] => Err(error(String::from_utf8_lossy(&pipe.receive(MAX_ERROR)?))),
         _ => Err(error("插件进程返回了无效数据")),
     }
-}
-
-fn valid_arg(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--st-schema" | "--st-test" | "--st-layout" | "--st-run" | "--st-text" | "--st-input"
-    ) || arg.strip_prefix("--st-options=").is_some_and(|key| {
-        (1..=48).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
 }
 
 pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -256,14 +246,10 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Err(error("插件进程必须以普通用户身份启动"));
     }
     let mut pipe = Pipe::open(&id)?;
-    let (expected, arg): (Manifest, Option<String>) =
-        serde_json::from_slice(&pipe.receive(MAX_HEADER)?).map_err(error)?;
-    if arg.as_deref().is_some_and(|s| !valid_arg(s)) {
-        return Err(error("插件参数无效"));
-    }
+    let expected: Manifest = serde_json::from_slice(&pipe.receive(MAX_HEADER)?).map_err(error)?;
     let bytes = pipe.receive(package::MAX_PACKAGE)?;
     let data = pipe.receive(MAX_INPUT)?;
-    let result = runtime::run_signed(bytes, &expected, arg.as_deref(), data);
+    let result = runtime::run_signed(bytes, &expected, data);
     pipe.deadline = Instant::now() + TRANSFER;
     match result {
         Ok(reply) => {
@@ -294,13 +280,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_paths_and_unknown_actions() {
+    fn rejects_paths() {
         assert!(pipe_name(r"..\unsafe").is_err());
-        assert!(!valid_arg("--st-options="));
-        assert!(!valid_arg("--st-run other.exe"));
-        assert!(!valid_arg("--dev-plugins"));
-        assert!(valid_arg("--st-schema"));
-        assert!(valid_arg("--st-options=model"));
     }
 
     #[test]
