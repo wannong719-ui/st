@@ -37,6 +37,14 @@ mod tests;
 use image::Zoom;
 
 const CLASS: PCWSTR = w!("StOcrResult");
+thread_local! {
+    static OPEN_RESULTS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn has_results() -> bool {
+    OPEN_RESULTS.get() != 0
+}
+
 const EDIT: usize = 10;
 const COPY: usize = 11;
 const SAVE: usize = 12;
@@ -554,6 +562,7 @@ fn create(
             None,
         )?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state.clone()) as isize);
+        OPEN_RESULTS.set(OPEN_RESULTS.get() + 1);
         popup::frame(hwnd, popup::Theme::new(state.view.light));
         let setup = || -> Result<()> {
             for (id, label) in [
@@ -1115,6 +1124,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         if msg == WM_NCDESTROY {
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const State;
             if !ptr.is_null() {
+                OPEN_RESULTS.set(OPEN_RESULTS.get() - 1);
                 let closing = Rc::from_raw(ptr);
                 closing.translation.invalidate();
             }

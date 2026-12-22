@@ -141,7 +141,7 @@ pub enum Request {
     Restore,
     RestartAdmin,
     RestartForUpdate,
-    InstallUpdate,
+    UpdateNotice(&'static str),
     AlwaysAdmin,
     AutoStart(bool),
     History,
@@ -229,8 +229,8 @@ impl Request {
             }
             Self::Close
             | Self::ClearHistory
-            | Self::InstallUpdate
             | Self::RestartForUpdate
+            | Self::UpdateNotice(_)
             | Self::RestartAdmin
             | Self::AutoStart(_) => {
                 unreachable!()
@@ -680,11 +680,33 @@ impl Window {
         self.sync_with_plugins(s, usage, vec![], "")
     }
 
-    pub fn install_update(&self) -> Result<Option<updates::Installed>> {
-        if let updates::Status::Ready(bytes) = &*self.0.update.borrow() {
-            return updates::Installed::start(bytes).map(Some);
+    pub fn ready_to_install(&self) -> bool {
+        matches!(*self.0.update.borrow(), updates::Status::Ready(_))
+    }
+
+    pub fn wait_to_install(&self, reason: &'static str) -> bool {
+        if *self.0.update.borrow() == updates::Status::Ready(reason) {
+            return false;
         }
-        Ok(None)
+        self.0.update.replace(updates::Status::Ready(reason));
+        if self.0.page.get() == Page::About {
+            let _ = self.0.refresh();
+        }
+        true
+    }
+
+    pub fn updating_app(&self) -> bool {
+        matches!(
+            *self.0.update.borrow(),
+            updates::Status::Downloading(_) | updates::Status::Ready(_)
+        )
+    }
+
+    pub fn update_failed(&self) {
+        self.0
+            .update
+            .replace(updates::Status::Failed("安装未完成，请重试或手动安装"));
+        let _ = self.0.refresh();
     }
 
     pub fn resume_update(&self) -> Result<()> {
@@ -733,9 +755,7 @@ impl Window {
     }
 
     pub fn busy_for_setup(&self) -> bool {
-        self.editing_plugin()
-            || self.0.update_pending.borrow().is_some()
-            || matches!(*self.0.update.borrow(), updates::Status::Ready(_))
+        self.editing_plugin() || self.0.update_pending.borrow().is_some() || self.ready_to_install()
     }
 
     pub fn input_feedback(&self, text: Option<String>) {
@@ -1278,12 +1298,11 @@ impl State {
         if self.update_pending.borrow().is_some() {
             return Ok(());
         }
-        self.update
-            .replace(if matches!(task, UpdateTask::Download(..)) {
-                updates::Status::Downloading(0)
-            } else {
-                updates::Status::Idle
-            });
+        self.update.replace(if !matches!(task, UpdateTask::Check) {
+            updates::Status::Downloading(0)
+        } else {
+            updates::Status::Idle
+        });
         let (tx, rx) = channel();
         let window = self.hwnd.0 as usize;
         let worker = std::thread::Builder::new()
@@ -1338,6 +1357,12 @@ impl State {
         };
         if !matches!(status, updates::Status::Downloading(_)) {
             self.update_pending.take();
+        }
+        if let updates::Status::Failed(reason) | updates::Status::Unavailable(reason) = &status
+            && matches!(*self.update.borrow(), updates::Status::Downloading(_))
+            && (self.page.get() != Page::About || !unsafe { IsWindowVisible(self.hwnd).as_bool() })
+        {
+            let _ = self.send(Request::UpdateNotice(reason));
         }
         self.update.replace(status);
         if self.page.get() == Page::About {
@@ -1553,6 +1578,9 @@ impl State {
             }
             AUTO_START if self.startup.get().is_none() => return Ok(()),
             RELOAD_LOCAL => Request::Plugin(Command::ReloadLocal),
+            CHECK_APP if matches!(*self.update.borrow(), updates::Status::Ready(_)) => {
+                return Ok(());
+            }
             CHECK_APP => return self.check_update(UpdateTask::Check),
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
@@ -1567,17 +1595,14 @@ impl State {
                     if self.elevated {
                         return self.send(Request::RestartForUpdate);
                     }
-                    match &*status {
-                        updates::Status::Available {
-                            tag,
-                            package: Some(package),
-                        } => {
-                            let task = UpdateTask::Download(tag.clone(), package.clone());
-                            drop(status);
-                            return self.check_update(task);
-                        }
-                        updates::Status::Ready(_) => return self.send(Request::InstallUpdate),
-                        _ => {}
+                    if let updates::Status::Available {
+                        tag,
+                        package: Some(package),
+                    } = &*status
+                    {
+                        let task = UpdateTask::Download(tag.clone(), package.clone());
+                        drop(status);
+                        return self.check_update(task);
                     }
                 }
                 let action = status.action();
@@ -1705,6 +1730,7 @@ impl State {
         for id in [DIRECTORY, LIMIT, DAYS, CAPACITY] {
             self.commit(id)?;
         }
+        self.discard_editor()?;
         self.send(Request::Close)
     }
 
@@ -1919,6 +1945,37 @@ mod tests {
             tool: Default::default(),
         })
         .collect()
+    }
+
+    #[test]
+    fn update_completion_needs_no_second_click_and_preserves_errors() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let (tx, rx) = channel();
+        state.update_pending.replace(Some(rx));
+        tx.send(updates::Status::Downloading(75)).unwrap();
+        state.update_ready()?;
+        assert!(panel.updating_app() && !panel.ready_to_install());
+        tx.send(updates::Status::Ready("正在准备重启")).unwrap();
+        state.update_ready()?;
+        assert!(panel.ready_to_install() && panel.busy_for_setup());
+        assert!(panel.wait_to_install("等待识别完成"));
+        assert!(!panel.wait_to_install("等待识别完成"));
+        state.command(CHECK_APP, 0)?;
+        assert!(panel.ready_to_install() && state.update_pending.borrow().is_none());
+        panel.update_failed();
+        assert!(!panel.busy_for_setup() && !panel.updating_app());
+        let (tx, rx) = channel();
+        state.update_pending.replace(Some(rx));
+        state.update.replace(updates::Status::Downloading(95));
+        tx.send(updates::Status::Failed("校验失败")).unwrap();
+        state.update_ready()?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::UpdateNotice("校验失败"))
+        );
+        assert!(!panel.ready_to_install());
+        Ok(())
     }
 
     #[test]
@@ -3265,7 +3322,11 @@ mod tests {
                         },
                         Some("立即更新"),
                     ),
-                    ("ready", updates::Status::Ready(vec![]), Some("重启更新")),
+                    (
+                        "ready",
+                        updates::Status::Ready("更新已就绪，正在准备重启"),
+                        None,
+                    ),
                     (
                         "available",
                         updates::Status::Available {
@@ -3307,7 +3368,7 @@ mod tests {
                     tx.send(status).unwrap();
                     SendMessageW(hwnd, WM_UPDATE_READY, None, None);
                     assert_eq!(panel.busy_for_setup(), name == "ready");
-                    assert!(visible(CHECK_APP));
+                    assert_eq!(visible(CHECK_APP), name != "ready");
                     assert_eq!(visible(DOWNLOAD_APP), action.is_some());
                     if let Some(label) = action {
                         assert_eq!(control_text(control(DOWNLOAD_APP)), label)
@@ -3321,8 +3382,8 @@ mod tests {
                         );
                     }
                     if name == "ready" {
-                        click(DOWNLOAD_APP);
-                        assert_eq!(panel.next_request(), Some(Request::InstallUpdate));
+                        assert!(panel.ready_to_install());
+                        assert!(panel.next_request().is_none());
                     }
                 }
                 assert_eq!(control_text(control(CHECK_APP)), "重试");

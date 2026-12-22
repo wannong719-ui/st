@@ -6,8 +6,10 @@ use std::time::Duration;
 use windows::core::Result;
 
 mod install;
+mod pending;
 pub(crate) use install::install_dir;
 pub use install::{Installed, UPDATED, cleanup};
+pub use pending::resume;
 const MAX_EXE: usize = 64 * 1024 * 1024;
 const RELEASE_KEY: &[u8] = include_bytes!("../plugin-kit/release.blob");
 
@@ -27,14 +29,15 @@ const MAX_MANIFEST: usize = 16 * 1024;
 #[derive(Debug, PartialEq, Clone)]
 pub struct Package {
     size: usize,
-    verified_hash: Option<String>,
+    // Preserve the proof so an interrupted install can be verified offline.
+    verified: Option<(String, Vec<u8>)>,
 }
 
 impl Package {
     pub(crate) fn detached(size: usize) -> Self {
         Self {
             size,
-            verified_hash: None,
+            verified: None,
         }
     }
 }
@@ -50,7 +53,7 @@ pub enum Status {
         package: Option<Package>,
     },
     Downloading(u8),
-    Ready(Vec<u8>),
+    Ready(&'static str),
     Unavailable(&'static str),
     Failed(&'static str),
 }
@@ -62,8 +65,9 @@ impl Status {
             Self::Unpublished => "暂无可用的正式版本".into(),
             Self::Current => "当前已是最新版本".into(),
             Self::Available { tag, .. } => format!("发现新版本 {tag}"),
-            Self::Downloading(n) => format!("正在下载新版… {n}%"),
-            Self::Ready(_) => "已验证发布签名和文件，重启后生效".into(),
+            Self::Downloading(100) => "正在验证并保存更新…".into(),
+            Self::Downloading(n) => format!("正在下载新版… {n}%，完成后自动重启"),
+            Self::Ready(message) => (*message).into(),
             Self::Unavailable(text) | Self::Failed(text) => (*text).into(),
         }
     }
@@ -142,7 +146,7 @@ fn manifest_status(body: &[u8], current: &Version) -> Option<Status> {
             tag,
             package: Some(Package {
                 size: manifest.size,
-                verified_hash: Some(hash),
+                verified: Some((hash, manifest.signature)),
             }),
         }),
     }
@@ -216,7 +220,7 @@ impl Status {
                 Self::Available {
                     package: Some(_),
                     ..
-                } | Self::Ready(_)
+                }
             )
     }
 }
@@ -266,7 +270,15 @@ pub fn download(tag: &str, package: Package, notify: impl FnMut(Status)) -> Stat
     download_package(tag, package, notify, |path, limit, progress| {
         network::get_with_progress("github.com", path, limit, progress)
     })
-    .map(Status::Ready)
+    .map(
+        |(bytes, signature)| match pending::save(tag, &signature, &bytes) {
+            Ok(()) => Status::Ready("更新已就绪，正在准备重启"),
+            Err(e) => {
+                crate::log_error("保存 ST 更新失败", &e);
+                Status::Failed("无法保存更新，请检查磁盘空间和目录权限")
+            }
+        },
+    )
     .unwrap_or_else(|status| status)
 }
 
@@ -275,7 +287,7 @@ fn download_package(
     package: Package,
     mut notify: impl FnMut(Status),
     mut request: impl FnMut(&str, usize, &mut dyn FnMut(usize)) -> Result<Response>,
-) -> std::result::Result<Vec<u8>, Status> {
+) -> std::result::Result<(Vec<u8>, Vec<u8>), Status> {
     let size = package.size;
     if !(1..=MAX_EXE).contains(&size) || stable_version(tag).is_none() {
         return Err(Status::Failed("版本信息无效，已停止更新"));
@@ -284,12 +296,14 @@ fn download_package(
         let path = format!("/wannong719-ui/st/releases/download/{tag}/{file}");
         retry(|| request(&path, max, progress), Duration::from_millis(600))
     };
-    let expected = if let Some(hash) = package.verified_hash {
-        hash
+    let (expected, signature) = if let Some(proof) = package.verified {
+        proof
     } else {
         let sums = fetch("SHA256SUMS.txt", 256, &mut |_| {})?;
         let sig = fetch("st.exe.sig", SIGNATURE_BYTES, &mut |_| {})?;
-        signed_hash(tag, &sums, &sig).ok_or(Status::Failed("发布签名无效，已停止更新"))?
+        let hash =
+            signed_hash(tag, &sums, &sig).ok_or(Status::Failed("发布签名无效，已停止更新"))?;
+        (hash, sig)
     };
     let mut last = 0;
     let bytes = fetch("st.exe", size, &mut |n| {
@@ -302,7 +316,7 @@ fn download_package(
     if bytes.len() != size || !digest(&bytes).is_ok_and(|h| h == expected) {
         return Err(Status::Failed("文件校验失败，已停止更新"));
     }
-    Ok(bytes)
+    Ok((bytes, signature))
 }
 
 #[cfg(test)]
@@ -325,7 +339,7 @@ mod tests {
             download("v0.1.0", Package::detached(1), |_| panic!()),
             Status::Failed("此渠道未启用正式版更新")
         );
-        assert!(!Status::Ready(vec![]).in_app_update());
+        assert!(!Status::Ready("").in_app_update());
     }
 
     #[test]
@@ -347,6 +361,23 @@ mod tests {
         let mut sums = std::fs::read(dir.join("SHA256SUMS.txt")).unwrap();
         let mut sig = std::fs::read(dir.join("st.exe.sig")).unwrap();
         assert_eq!(signed_hash(&tag, &sums, &sig), Some(digest(&exe).unwrap()));
+        let cache = tempfile::tempdir().unwrap();
+        let path = cache.path().join("pending");
+        let old = Version::new(0, 0, 0);
+        pending::write(&path, &tag, &sig, &exe).unwrap();
+        assert_eq!(pending::take(&path, &old).unwrap().unwrap(), exe);
+        assert!(pending::take(&path, &old).unwrap().is_none());
+        pending::write(&path, &tag, &sig, &exe).unwrap();
+        assert!(
+            pending::take(&path, &stable_version(&tag).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let mut modified = exe.clone();
+        modified[0] ^= 1;
+        pending::write(&path, &tag, &sig, &modified).unwrap();
+        assert!(pending::take(&path, &old).is_err());
+        assert!(!path.exists());
         assert!(signed_hash(&format!("{tag}0"), &sums, &sig).is_none());
         sums[0] ^= 1;
         assert!(signed_hash(&tag, &sums, &sig).is_none());
@@ -372,7 +403,7 @@ mod tests {
                 Ok(Response::Body(SAMPLE.to_vec()))
             });
             assert!(
-                matches!(result,Status::Available {tag,package:Some(Package{verified_hash:Some(_),..})} if tag=="v0.5.1")
+                matches!(result,Status::Available {tag,package:Some(Package{verified:Some(_),..})} if tag=="v0.5.1")
             );
             let mut expected = vec!["wannong719-ui.github.io/st/latest.json"];
             if failed {
@@ -494,7 +525,7 @@ mod tests {
             "v0.5.1",
             Package {
                 size: 3,
-                verified_hash: Some(digest(&bytes).unwrap()),
+                verified: Some((digest(&bytes).unwrap(), vec![])),
             },
             |_| {},
             |path, limit, progress| {
@@ -534,7 +565,7 @@ mod tests {
                 panic!("{}: {found:?}", first.0)
             };
             println!("{} -> {tag} ({} bytes)", first.0, package.size);
-            assert_eq!(package.verified_hash.is_some(), first != API);
+            assert_eq!(package.verified.is_some(), first != API);
             releases.push((tag, package));
         }
         assert!(
@@ -544,9 +575,9 @@ mod tests {
         );
         assert_eq!(releases[0], releases[1]);
         let mut hashes = Vec::new();
-        // Download into memory only. Never replace, install or start ST here.
+        // Exercise the disk cache in a temporary directory without starting ST.
         for (tag, package) in releases.into_iter().step_by(2) {
-            let bytes = download_package(
+            let (bytes, signature) = download_package(
                 &tag,
                 package,
                 |_| {},
@@ -555,6 +586,14 @@ mod tests {
                 },
             )
             .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pending");
+            pending::write(&path, &tag, &signature, &bytes).unwrap();
+            assert_eq!(
+                pending::take(&path, &previous).unwrap(),
+                Some(bytes.clone())
+            );
+            assert!(!path.exists());
             hashes.push(digest(&bytes).unwrap());
         }
         assert_eq!(hashes[0], hashes[1]);

@@ -144,7 +144,7 @@ fn restore(backup: &Path, exe: &Path) -> Result<()> {
 }
 
 impl Installed {
-    pub fn start(bytes: &[u8]) -> Result<Self> {
+    pub(super) fn start(bytes: &[u8]) -> Result<Self> {
         if crate::admin::elevated() || !crate::channel::STABLE {
             return Err(Error::new(E_FAIL, "请使用普通权限运行正式版后更新"));
         }
@@ -160,14 +160,24 @@ impl Installed {
     }
 
     // Only monitor the child after dropping the single-instance lease.
-    pub fn monitor(mut self) -> Result<()> {
+    pub fn monitor(self) -> Result<()> {
+        self.monitor_with(|exe| {
+            if let Err(err) = sync_version(UNINSTALL, exe, env!("CARGO_PKG_VERSION")) {
+                crate::log_error("回退已安装应用版本号失败", &err);
+            }
+            Command::new(exe)
+                .args([crate::admin::RESTART, "--settings"])
+                .spawn()?;
+            Ok(())
+        })
+    }
+
+    fn monitor_with(mut self, restart: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         for _ in 0..100 {
             if let Some(status) = self.child.try_wait()? {
                 if !status.success() {
                     restore(&self.backup, &self.exe)?;
-                    Command::new(&self.exe)
-                        .args([crate::admin::RESTART, "--settings"])
-                        .spawn()?;
+                    restart(&self.exe)?;
                     return Err(Error::new(E_FAIL, "新版启动失败，已恢复原版本"));
                 }
                 break;
@@ -195,13 +205,14 @@ pub fn cleanup(args: &[String]) -> bool {
     };
     let backup = backup_path(&exe, hash);
     let hash = hash.to_owned();
+    // An immediate user exit must not leave Windows showing the old version.
+    if let Err(err) = sync_version(UNINSTALL, &exe, env!("CARGO_PKG_VERSION")) {
+        crate::log_error("更新已安装应用版本号失败", &err);
+    }
     let _ = std::thread::Builder::new()
         .name("st-update-cleanup".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(6));
-            if let Err(err) = sync_version(UNINSTALL, &exe, env!("CARGO_PKG_VERSION")) {
-                crate::log_error("更新已安装应用版本号失败", &err);
-            }
             if file_hash(&backup).is_ok_and(|actual| actual == hash) {
                 let _ = fs::remove_file(backup);
             }
@@ -304,6 +315,29 @@ mod tests {
         result?;
         assert_eq!(fs::read(&path)?, b"replacement");
         assert_eq!(file_hash(&backup)?, file_hash(&std::env::current_exe()?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_child_restores_original_before_restarting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("st.exe");
+        let backup = backup_path(&exe, "test");
+        fs::write(&exe, b"previous")?;
+        let child = replace(&exe, &backup, b"new", || {
+            // A rejected test-harness argument simulates an early nonzero exit.
+            Command::new(std::env::current_exe()?)
+                .arg("--invalid-test-argument")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        })?;
+        let mut restarted = false;
+        let result = Installed { child, exe, backup }.monitor_with(|restored| {
+            assert_eq!(fs::read(restored)?, b"previous");
+            restarted = true;
+            Ok(())
+        });
+        assert!(restarted && result.is_err());
         Ok(())
     }
 

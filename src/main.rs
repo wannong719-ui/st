@@ -352,6 +352,18 @@ fn run() -> Result<()> {
     }
     let _apartment = ComApartment;
     data::initialize()?;
+    // Resume only an ordinary launch, before the user's optional UAC prompt.
+    // Explicit capture actions and restart/rollback children keep their own mode.
+    if startup == 0 && !restarting && channel::STABLE && !admin::elevated() {
+        match updates::resume() {
+            Ok(Some(update)) => {
+                drop(_instance);
+                return update.monitor();
+            }
+            Ok(None) => {}
+            Err(error) => report_error(None, "继续安装更新失败", &error),
+        }
+    }
     let options = settings::Settings::load().unwrap_or_else(|error| {
         report_error(None, "读取设置失败，已使用默认设置", &error);
         settings::Settings::default()
@@ -833,6 +845,9 @@ impl App {
                 }
                 self.advance_ocr_translation();
                 self.advance_plugin_updates();
+                if self.advance_app_update() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -2276,6 +2291,62 @@ impl App {
         }
     }
 
+    // Keep the transfer alive even if Settings is hidden. Revisit a verified
+    // download after each host event, including the end of a capture or edit.
+    fn advance_app_update(&mut self) -> bool {
+        let Some(window) = self
+            .settings_window
+            .as_ref()
+            .filter(|w| w.ready_to_install())
+        else {
+            return false;
+        };
+        let pins = pin::has_open_pins(self.hwnd);
+        let wait = if self.capture_busy()
+            || self.pending_ocr.is_some()
+            || self.pending_plugin.is_some()
+            || self.plugin_updates.busy()
+            || !self.translation_queue.is_empty()
+        {
+            Some("更新已就绪，当前任务结束后自动重启")
+        } else if ocr::has_results() {
+            Some("更新已就绪，关闭识别和翻译窗口后自动重启")
+        } else if window.editing_plugin() {
+            Some("更新已就绪，完成插件设置后自动重启")
+        } else if pins && (!self.options.borrow().restore_pins || !self.pin_backup_ready) {
+            Some("更新已就绪，请保存并关闭贴图，随后将自动重启")
+        } else {
+            None
+        };
+        if let Some(reason) = wait {
+            if window.wait_to_install(reason) {
+                self.notify(reason);
+            }
+            return false;
+        }
+        let install = || -> Result<updates::Installed> {
+            if pins {
+                pin::backup_all(self.hwnd, true)?;
+            }
+            updates::resume()?
+                .ok_or_else(|| Error::new(E_FAIL, "没有可用的更新文件，请重新检查更新"))
+        };
+        match install() {
+            Ok(update) => {
+                if pins {
+                    self.pin_backup_ready = false;
+                }
+                self.installed = Some(update);
+                true
+            }
+            Err(err) => {
+                window.update_failed();
+                report_error(Some(self.hwnd), "安装更新失败", &err);
+                false
+            }
+        }
+    }
+
     fn settings_request(&mut self, id: isize) {
         use settings::Request;
         let Some(window) = &self.settings_window else {
@@ -2298,8 +2369,19 @@ impl App {
         );
         window.input_feedback(None);
         let result = match change {
+            Request::UpdateNotice(reason) => {
+                self.notify(reason);
+                return;
+            }
             Request::Close => {
-                self.settings_window = None;
+                if window.updating_app() {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    self.notify("ST 将在后台继续更新，完成后自动重启");
+                } else {
+                    self.settings_window = None;
+                }
                 return;
             }
             Request::RefreshCatalog => {
@@ -2413,12 +2495,16 @@ impl App {
                 }
                 return;
             }
-            Request::RestartAdmin | Request::RestartForUpdate | Request::InstallUpdate => {
+            Request::RestartAdmin | Request::RestartForUpdate => {
                 if self.capture_busy()
                     || self.pending_ocr.is_some()
                     || self.pending_plugin.is_some()
+                    || self.plugin_updates.busy()
+                    || ocr::has_results()
+                    || window.editing_plugin()
+                    || window.updating_app()
                 {
-                    self.notify("请先结束截图、画布、插件或识别任务，再重新启动 ST");
+                    self.notify("请先结束当前任务并关闭识别或翻译窗口，再重新启动 ST");
                 } else {
                     if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
                         && pin::has_open_pins(self.hwnd)
@@ -2430,22 +2516,6 @@ impl App {
                             true,
                         )
                     {
-                        return;
-                    }
-                    if change == Request::InstallUpdate {
-                        match window.install_update() {
-                            Ok(Some(update)) => {
-                                self.installed = Some(update);
-                                HOST_EVENTS
-                                    .with_borrow_mut(|events| events.push_front(HostEvent::Quit));
-                            }
-                            Ok(None) => {}
-                            Err(err) => report_error(
-                                Some(hwnd),
-                                "更新失败，请检查目录写入权限或手动下载",
-                                &err,
-                            ),
-                        }
                         return;
                     }
                     let result = if admin::elevated() {
