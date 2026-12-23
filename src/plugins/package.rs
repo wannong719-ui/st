@@ -89,6 +89,32 @@ pub(super) fn valid_output(id: &str, category: super::Category, output: &str) ->
             ))
 }
 
+pub(super) fn valid_contract(
+    id: &str,
+    category: super::Category,
+    mode: &str,
+    input: &str,
+    output: &str,
+    permissions: &[String],
+) -> bool {
+    if super::interactive::supports(id) {
+        return mode == "interactive"
+            && category == super::Category::Extension
+            && input == "region"
+            && output == "file"
+            && permissions == ["screen_capture", "own_window", "save_file"];
+    }
+    mode == "once"
+        && permissions.is_empty()
+        && valid_output(id, category, output)
+        && input
+            == if id == "st.translate" {
+                "text"
+            } else {
+                "image"
+            }
+}
+
 pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     validate_info(
         &manifest.id,
@@ -114,9 +140,17 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         || !cfg!(target_arch = "x86_64")
         || manifest.platform != "windows-x86_64"
         || manifest.api_version != 3
-        || manifest.mode != "once"
-        || !valid_output(&manifest.id, manifest.profile().category, &manifest.output)
-        || manifest.input != if translation { "text" } else { "image" }
+        || (manifest.mode == "interactive"
+            && (manifest.category != Some(super::Category::Extension)
+                || manifest.min_st_version < semver::Version::new(0, 6, 5)))
+        || !valid_contract(
+            &manifest.id,
+            manifest.profile().category,
+            &manifest.mode,
+            &manifest.input,
+            &manifest.output,
+            &manifest.permissions,
+        )
         || manifest.entrypoints
             != if translation {
                 ["text-result"]
@@ -130,10 +164,11 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         return Err(error("插件与当前 ST 版本、系统架构或插件协议不兼容"));
     }
     if let Some(value) = &manifest.settings {
-        super::configuration::Schema::parse(
+        let schema = super::configuration::Schema::parse(
             &serde_json::to_vec(value).map_err(error)?,
             manifest.output == "image",
         )?;
+        super::interactive::check_settings(&manifest.id, &schema)?;
     }
     Ok(())
 }

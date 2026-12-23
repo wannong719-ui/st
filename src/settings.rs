@@ -356,12 +356,10 @@ mod tests {
         assert_eq!(history.unwrap().key, u32::from(b'H'));
         assert_eq!(capture.unwrap().modifiers, keys | MOD_NOREPEAT);
         assert_eq!(pin.unwrap().modifiers, keys | MOD_NOREPEAT);
-        for key in [ID.clipboard, ID.translation] {
-            assert_eq!(
-                parse_hotkey(key)?.unwrap().modifiers,
-                crate::channel::extension_modifiers()
-            );
-        }
+        assert_eq!(
+            parse_hotkey(ID.clipboard)?.unwrap().modifiers,
+            crate::channel::extension_modifiers()
+        );
         Ok(())
     }
 

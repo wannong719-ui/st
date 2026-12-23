@@ -1,11 +1,21 @@
 use super::*;
 use crate::popup::menu::{self, Item};
 
-pub(super) fn show(hwnd: HWND, options: &settings::Settings) -> Result<usize> {
+pub(super) fn show(hwnd: HWND, options: &settings::Settings, active: bool) -> Result<usize> {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
     }
-    menu::at_cursor(hwnd, options.appearance.light(), items(options))
+    let mut menu = items(options);
+    if active {
+        menu.splice(
+            ..1,
+            [
+                Item::new(MENU_STOP, "\u{e71a}", "停止采集并预览"),
+                Item::new(MENU_CANCEL, "\u{e711}", "取消屏幕采集"),
+            ],
+        );
+    }
+    menu::at_cursor(hwnd, options.appearance.light(), menu)
 }
 
 pub(super) fn items(options: &settings::Settings) -> Vec<Item> {
@@ -70,15 +80,6 @@ pub(super) fn items(options: &settings::Settings) -> Vec<Item> {
     if options.extensions.ocr.enabled {
         items.push(Item::new(MENU_OCR_IMAGE, "\u{e8d2}", "图片文字识别…"));
     }
-    #[cfg(feature = "legacy-tools")]
-    if options.extensions.translation {
-        items.push(key(
-            MENU_TRANSLATION,
-            "\u{e775}",
-            "翻译剪贴板文字",
-            crate::channel::ID.translation,
-        ));
-    }
     items.extend([
         Item::separator(),
         Item::new(MENU_EXTENSIONS, "\u{e74c}", "扩展管理"),
@@ -102,7 +103,6 @@ mod tests {
             ..Default::default()
         };
         options.extensions.ocr.enabled = false;
-        options.extensions.translation = false;
         let menu = menu::Menu::new(items(&options), 1., true)?;
         let root = menu.handle();
         assert_eq!(menu.shortcut(0), "Ctrl+Shift+A");

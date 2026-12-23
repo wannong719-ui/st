@@ -246,10 +246,8 @@ impl Request {
         }
         for key in settings.hotkeys()?.into_iter().flatten() {
             if key.modifiers == crate::channel::extension_modifiers()
-                && ((key.key == u32::from(b'V') && settings.clipboard_history)
-                    || (key.key == u32::from(b'C')
-                        && cfg!(feature = "legacy-tools")
-                        && settings.extensions.translation))
+                && key.key == u32::from(b'V')
+                && settings.clipboard_history
             {
                 return Err(Error::new(
                     E_FAIL,
@@ -340,7 +338,10 @@ impl PluginPrompt {
 
 fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     let mut items = Vec::new();
-    if p.tool.enabled && p.profile.category == Category::Extension {
+    if p.tool.enabled
+        && p.profile.category == Category::Extension
+        && !crate::plugins::interactive::supports(&p.id)
+    {
         items.push(Item::new(1, "\u{eb9f}", "从图片运行…"));
         if let Some(tools) = crate::plugins::image_tools(&p.id) {
             items.push(Item::new(5, "\u{e721}", tools.menu));
@@ -1443,7 +1444,10 @@ impl State {
     fn plugin_choice(&self, p: crate::plugins::Row, choice: usize, dev: bool) -> Result<()> {
         use crate::plugins::Command;
         let request = match choice {
-            1 if p.tool.enabled && p.profile.category == Category::Extension => {
+            1 if p.tool.enabled
+                && p.profile.category == Category::Extension
+                && !crate::plugins::interactive::supports(&p.id) =>
+            {
                 Request::PluginImage(p.id)
             }
             5 if p.tool.enabled && crate::plugins::image_tools(&p.id).is_some() => {
@@ -1683,7 +1687,11 @@ impl State {
                     }
                     0 if p.installed => {
                         let dev = crate::plugins::development();
-                        if dev && (!p.tool.enabled || p.profile.category == Category::Ocr) {
+                        if dev
+                            && (!p.tool.enabled
+                                || p.profile.category == Category::Ocr
+                                || crate::plugins::interactive::supports(&p.id))
+                        {
                             return Ok(());
                         }
                         let choice = menu::below(
@@ -2329,7 +2337,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "legacy-tools"))]
     fn drag_toolbar_extensions_and_keep_order_across_updates() -> Result<()> {
         let panel = plugin_panel()?;
         let state = &panel.0;
@@ -3984,7 +3991,6 @@ mod tests {
             assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
             SetWindowTextW(control(SEARCH), w!(""))?;
             // Fill the first page before testing the next page.
-            #[cfg(not(feature = "legacy-tools"))]
             {
                 let mut plugins = vec![row.clone()];
                 for (id, name, description) in [

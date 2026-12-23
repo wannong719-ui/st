@@ -32,7 +32,7 @@ pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<
     let user = User::current()?;
     let bytes = user.files(|| package::read(path, package::limit(&expected.id)))?;
     if let Some(token) = user.token() {
-        return super::worker::request(&user, token, expected, bytes, data);
+        return super::worker::request(&user, token, expected, bytes, data, None);
     }
     run_signed(bytes, expected, data)
 }

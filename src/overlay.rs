@@ -46,10 +46,7 @@ pub const COPY_SELECTION: usize = 1;
 pub const SAVE_SELECTION: usize = 2;
 pub const PIN_SELECTION: usize = 3;
 pub const OCR_SELECTION: usize = 4;
-pub const LONG_SELECTION: usize = 5;
-pub const RECORD_SELECTION: usize = 6;
 pub const THROUGH_CANVAS: usize = 7;
-pub const TRANSLATE_SELECTION: usize = 8;
 pub const PLUGIN_SELECTION: usize = 9;
 pub const TEXT_PICK: usize = 10;
 pub const TRANSLATE_PICKED: usize = 11;
@@ -344,6 +341,21 @@ impl Overlay {
         true
     }
 
+    pub fn desktop_selection(&self) -> Option<RECT> {
+        let state = unsafe { self.state.as_ref() };
+        if state.presentation.is_some() {
+            return None;
+        }
+        let region = state.selection.borrow().selected()?.bounds;
+        let origin = state.frame.bounds;
+        Some(RECT {
+            left: origin.left.checked_add(region.left)?,
+            top: origin.top.checked_add(region.top)?,
+            right: origin.left.checked_add(region.right)?,
+            bottom: origin.top.checked_add(region.bottom)?,
+        })
+    }
+
     pub fn image(&self) -> Result<Option<Frame>> {
         // The state remains allocated until this Overlay is dropped on the UI thread.
         let state = unsafe { self.state.as_ref() };
@@ -358,17 +370,6 @@ impl Overlay {
                     state.presentation == Some(true),
                 )
             })
-            .transpose()
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    pub fn raw_image(&self) -> Result<Option<Frame>> {
-        let state = unsafe { self.state.as_ref() };
-        state
-            .selection
-            .borrow()
-            .selected()
-            .map(|region| output::compose(&state.frame, region.bounds, &[]))
             .transpose()
     }
 
@@ -915,9 +916,6 @@ impl OverlayState {
                             PLUGIN_SELECTION
                         }
                         Action::Recognize => OCR_SELECTION,
-                        Action::Translate => TRANSLATE_SELECTION,
-                        Action::LongCapture => LONG_SELECTION,
-                        Action::Record => RECORD_SELECTION,
                         _ => COPY_SELECTION,
                     });
                 }
@@ -1895,10 +1893,21 @@ unsafe extern "system" fn window_proc(
                     overlay.finish(TEXT_PICK);
                 } else if key == VK_F7.0 && !text_active {
                     overlay.activate(Action::Recognize);
-                } else if key == VK_F8.0 && !text_active && overlay.presentation.is_none() {
-                    overlay.activate(Action::LongCapture);
-                } else if key == VK_F9.0 && !text_active && overlay.presentation.is_none() {
-                    overlay.activate(Action::Record);
+                } else if (key == VK_F8.0 || key == VK_F9.0)
+                    && !text_active
+                    && !repeat
+                    && overlay.presentation.is_none()
+                    && GetCapture() != hwnd
+                {
+                    let id = if key == VK_F9.0 {
+                        "st.recording"
+                    } else {
+                        "st.scroll"
+                    };
+                    let action = overlay.actions.borrow().plugin_action(id);
+                    if let Some(action) = action {
+                        overlay.activate(action);
+                    }
                 } else if key == u16::from(b'B')
                     && control
                     && !text_active
@@ -3335,6 +3344,51 @@ mod tests {
                     .as_bool()
             );
             assert_eq!(event.wParam.0, PIN_SELECTION);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_shortcuts_require_plugins_and_use_desktop_pixels() -> Result<()> {
+        let screen = RECT {
+            left: -1200,
+            top: -300,
+            right: -200,
+            bottom: 300,
+        };
+        for (vk, id) in [(VK_F9, "st.recording"), (VK_F8, "st.scroll")] {
+            let overlay = test_overlay(screen, screen, screen)?;
+            send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+            send_mouse(&overlay, WM_MOUSEMOVE, 800, 300);
+            send_mouse(&overlay, WM_LBUTTONUP, 800, 300);
+            let key = || unsafe {
+                SendMessageW(overlay.hwnd(), WM_KEYDOWN, Some(WPARAM(vk.0.into())), None);
+                let mut event = MSG::default();
+                PeekMessageW(&mut event, None, WM_SNIP_DONE, WM_SNIP_DONE, PM_REMOVE)
+                    .as_bool()
+                    .then_some(event.wParam.0)
+            };
+            assert_eq!(key(), None);
+            overlay.set_extensions(
+                &Default::default(),
+                vec![crate::plugins::Shortcut {
+                    icon: crate::plugins::Icon::Extension,
+                    id: id.into(),
+                    name: id.into(),
+                    pinned: false,
+                }],
+            );
+            assert_eq!(key(), Some(PLUGIN_SELECTION));
+            assert_eq!(overlay.take_plugin().as_deref(), Some(id));
+            assert_eq!(
+                overlay.desktop_selection(),
+                Some(RECT {
+                    left: -1100,
+                    top: -200,
+                    right: -400,
+                    bottom: 0,
+                })
+            );
         }
         Ok(())
     }

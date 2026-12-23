@@ -253,6 +253,7 @@ mod tests {
                     manifest,
                     bytes.clone(),
                     super::super::Request::Image(data.to_vec()).encode(&Default::default())?,
+                    None,
                 )
             };
             if id == crate::plugins::PADDLE {
@@ -278,6 +279,7 @@ mod tests {
                     &tampered,
                     bytes,
                     super::super::Request::Image(png.clone()).encode(&Default::default())?,
+                    None,
                 )
                 .unwrap_err();
                 assert!(err.message().contains("插件已变更"));

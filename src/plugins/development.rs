@@ -28,6 +28,10 @@ pub(super) struct Plugin {
     icon: Option<super::Icon>,
     default_enabled: Option<bool>,
     api_version: u32,
+    mode: Option<String>,
+    input: Option<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
     settings: Option<PathBuf>,
     pub(super) output: Option<String>,
     #[serde(skip)]
@@ -55,10 +59,17 @@ impl Manager {
             if p.api_version != 3 {
                 return Err(error("开发插件必须声明 api_version = 3"));
             }
-            if !package::valid_output(
+            if !package::valid_contract(
                 &p.id,
                 p.profile().category,
+                p.mode.as_deref().unwrap_or("once"),
+                p.input.as_deref().unwrap_or(if p.id == "st.translate" {
+                    "text"
+                } else {
+                    "image"
+                }),
                 p.output.as_deref().unwrap_or("text"),
+                &p.permissions,
             ) {
                 return Err(error("开发插件输出类型无效"));
             }
@@ -72,7 +83,11 @@ impl Manager {
                     return Err(error("开发插件配置文件无效"));
                 }
                 let bytes = package::read(&full, 8192)?;
-                super::configuration::Schema::parse(&bytes, p.output.as_deref() == Some("image"))?;
+                let schema = super::configuration::Schema::parse(
+                    &bytes,
+                    p.output.as_deref() == Some("image"),
+                )?;
+                super::interactive::check_settings(&p.id, &schema)?;
                 p.schema = Some(bytes);
             }
             if p.id == "st.translate" && p.schema.is_none() {

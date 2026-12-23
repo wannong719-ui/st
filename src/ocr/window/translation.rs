@@ -213,14 +213,6 @@ impl TranslationRequest {
         self.owner().is_some()
     }
 
-    #[cfg(feature = "legacy-tools")]
-    pub fn legacy_text(self) -> Result<String> {
-        if let Some(state) = self.owner() {
-            state.back_to_ocr(self.hwnd)?;
-        }
-        result_text(self.hwnd)
-    }
-
     pub fn work(&self) -> Result<impl FnOnce(Manager) -> Result<Outcome> + Send + 'static + use<>> {
         let state = self
             .owner()

@@ -203,7 +203,7 @@ pub fn surface_target(width: u32, height: u32) -> Result<(IWICBitmap, ID2D1Rende
     }
 }
 
-#[cfg(any(test, feature = "legacy-tools"))]
+#[cfg(test)]
 pub fn compose(frame: &Frame, region: RECT, marks: &[Mark]) -> Result<Frame> {
     compose_on(frame, region, marks, false)
 }
@@ -397,18 +397,6 @@ pub fn save_text(owner: HWND, text: &str) -> Result<bool> {
         "OCR-result.txt",
         "文本文件 (*.txt)\0*.txt\0\0",
         w!("txt"),
-    )
-}
-
-#[cfg(feature = "legacy-tools")]
-pub fn save_recording(owner: HWND, bytes: &[u8]) -> Result<bool> {
-    save_bytes(
-        owner,
-        bytes,
-        w!("保存录屏"),
-        "Recording.gif",
-        "GIF (*.gif)\0*.gif\0\0",
-        w!("gif"),
     )
 }
 

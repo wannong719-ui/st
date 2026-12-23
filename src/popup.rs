@@ -1,8 +1,6 @@
 pub(crate) mod controls;
 pub(crate) mod dialog;
 pub(crate) mod hint;
-#[cfg(feature = "legacy-tools")]
-pub(crate) mod legacy;
 pub(crate) mod menu;
 pub(crate) mod rounded;
 

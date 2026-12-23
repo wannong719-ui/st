@@ -99,15 +99,6 @@ pub struct OutputCapture {
 }
 
 impl OutputCapture {
-    #[cfg(feature = "legacy-tools")]
-    pub fn at(point: POINT) -> Result<Self> {
-        desktop_outputs(Some(point))?
-            .1
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::new(E_FAIL, "无法找到用于录屏的显示器"))
-    }
-
     pub fn next(&self, deadline: Instant) -> Result<Frame> {
         capture_output(
             &self.duplication,

@@ -1,6 +1,7 @@
 pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
+pub(crate) mod interactive;
 mod layers;
 mod package;
 mod reusable;
@@ -159,6 +160,8 @@ pub struct Manifest {
     output: String,
     entrypoints: Vec<String>,
     network: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permissions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<serde_json::Value>,
     executable_sha256: String,
@@ -305,11 +308,19 @@ fn fetch_catalog(
     // Fall back only while the new catalog has not been published. Never
     // combine files from different channels or retry a failed signature.
     let signature = |channel| fetch(channel, "index.sig", package::SIGNATURE_BYTES);
-    let (channel, mut bytes) = match signature("v3.2") {
-        Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => {
-            ("v3.1", signature("v3.1")?)
+    let mut channels = ["v3.3", "v3.2", "v3.1"].into_iter();
+    let (channel, mut bytes) = loop {
+        let channel = channels.next().unwrap();
+        match signature(channel) {
+            Err(e)
+                if channels.len() > 0
+                    && e.code()
+                        == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() =>
+            {
+                continue;
+            }
+            result => break (channel, result?),
         }
-        result => ("v3.2", result?),
     };
     bytes.extend(fetch(channel, "index.json", package::MAX_INDEX)?);
     let entries = catalog(&bytes)?;
@@ -706,6 +717,9 @@ impl Manager {
     }
 
     fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        if interactive::supports(id) {
+            return Err(error("请先截图框选屏幕区域"));
+        }
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
             return local.invoke(id, data);
@@ -785,6 +799,9 @@ impl Manager {
         engine: Recognition,
         index: u32,
     ) -> Result<Outcome> {
+        if interactive::supports(id) {
+            return Err(error("请先截图框选屏幕区域"));
+        }
         let name = self.plugin_name(id)?;
         let image = self.outputs_image(id);
         let mut variation = None;
