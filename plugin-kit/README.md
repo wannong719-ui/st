@@ -6,13 +6,13 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 
 ## 本地调试
 
-使用普通用户权限打开 PowerShell 7.4 或更新版本。先退出同渠道的 ST Dev，已安装的正式版可以继续运行。首次编译 PaddleOCR 需要联网下载 PP-OCRv5 Mobile 模型和 ONNX Runtime。
+使用普通用户权限打开 PowerShell 7.4 或更新版本。先退出同渠道的 ST Dev，已安装的正式版可以继续运行。首次编译 PaddleOCR 需要联网下载 PP-OCRv6 三档模型和 ONNX Runtime。
 
 ```powershell
 ..\st-plugins\Dev.ps1
 ```
 
-脚本编译五个本地插件和 `dist\dev\st-dev.exe`，启动后可在「扩展管理」看到「本地开发」。按 `Ctrl+Shift+F1` 截图，或从「⋯ → 从图片运行…」选择本地图片。OCR 引擎在「图文识别」管理。
+脚本编译七个本地插件和 `dist\dev\st-dev.exe`，启动后可在「扩展管理」看到「本地开发」。按 `Ctrl+Shift+F1` 截图，或从「⋯ → 从图片运行…」选择本地图片。OCR 引擎在「图文识别」管理。
 
 | 目的 | 命令或操作 |
 | --- | --- |
@@ -32,12 +32,13 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 .\plugin-kit\Test-Plugins.ps1
 ```
 
-脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署四个文本输出插件、对应的测试目录和一份独立水印测试包。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
+脚本在 `target\plugin-tests` 下编译隔离的测试宿主，用临时密钥签署六个文本输出插件、对应的测试目录和一份独立水印测试包。私钥只存在于测试进程中。测试不会读取正式发布私钥、修改已安装的 ST 或发布附件。
 
 | 测试 | 验证范围 |
 | --- | --- |
 | `signed_watermark_offline` | 无目录时验证水印包签名、默认五点分布、保存设置、四角署名、自动添加开关、单开关模式迁移、临时预览与隐藏图案提取 |
 | `signed_plugin_lifecycle` | 二维码插件下载安装、执行、拒绝篡改、升级、回退和卸载 |
+| `signed_ocr_tiers` | 从本地签名目录逐一安装三个 OCR 包，检查默认引擎、离线全文和取词坐标 |
 | `offline_installed_plugins` | 无网络、缓存丢失或损坏时加载四个本地包，读取配置并运行 OCR 和二维码识别 |
 | `signed_ocr_translation` | 翻译设置、手动获取模型、测试连接、输入翻译和语种回传，使用本地模拟服务 |
 
@@ -49,14 +50,14 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 
 ## API v3
 
-主程序当前接入 Windows x64 官方签名插件的单次任务（`mode: once`）。每次以 `plugin.exe --st-v3` 启动一个进程，单次限时 20 秒。没有无参探测、旧参数重试或旧消息解析。开发版支持图片结果，第三方导入、文件输出、长截图和录制会话仍处于协议设计阶段。
+主程序当前接入 Windows x64 官方签名插件的单次任务（`mode: once`）。每次以 `plugin.exe --st-v3` 启动一个进程，单次限时 20 秒，高精度 OCR 为 60 秒。没有无参探测、旧参数重试或旧消息解析。开发版支持图片结果，第三方导入、文件输出、长截图和录制会话仍处于协议设计阶段。
 
 | 插件 ID | 请求类型 | 主程序接收的结果 |
 | --- | --- | --- |
 | `st.watermark`（ST v0.6.1 起） | `image` | 支持明水印或隐藏水印、自动输出、手动编辑和从原图提取黑白图案 |
 | `st.qrcode` | `image` | 二维码文字，未识别到时为空 |
 | `st.textpick` | `image`、`layout` | 全文或原图坐标下的词框 |
-| `st.paddleocr` | `image`、`layout` | 本地 OCR 全文或词框，供 F7、取词或截图翻译使用 |
+| `st.paddleocr-tiny`、`st.paddleocr`、`st.paddleocr-medium` | `image`、`layout` | 本地 OCR 全文或词框，供 F7、取词或截图翻译使用 |
 | `st.translate` | `text`、`input`、`detect` | 普通译文、输入框译文或带可选 `detected_source` 的译文 |
 | `st.translate` 设置页 | `test`、`options` | 连接成功返回 `none`，请求 `field: model` 时返回模型列表 |
 
@@ -87,7 +88,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 ### 升级与离线加载
 
-- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.1/index.json` 和 `v3.1/index.sig`（v0.6.0 继续使用只含文本输出插件的 `v3/`）。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
+- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.2/index.json` 和 `v3.2/index.sig`。若新版签名文件尚未发布（HTTP 404），继续使用 `v3.1/`。高精度 OCR 的签名包和 EXE 上限为 192 MiB，其余插件仍为 64 MiB。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
 - 宿主只读取旧签名包的清单，不运行旧代码。同 ID、同类别且版本更高的兼容包可通过单项更新、全部更新或已开启的自动更新安装。保留原有排序、开关和引擎选择。
 - 仓库不可用、插件下架或缓存损坏时，ST 仍从本地签名包加载兼容插件。AI 翻译仍需连接用户配置的服务。
 

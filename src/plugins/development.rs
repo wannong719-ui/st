@@ -172,6 +172,7 @@ impl Catalog {
     pub(super) fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         let command = self.command(id)?;
         runtime::invoke(
+            id,
             command,
             data,
             self.plugins[id].output.as_deref() == Some("image"),

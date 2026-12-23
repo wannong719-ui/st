@@ -6,11 +6,69 @@ use crate::plugins::{
 use std::rc::Weak;
 use windows::Win32::Foundation::E_FAIL;
 
+// The result can outlive the snip. Only track the text-pick window, never
+// other OCR results, and don't keep a dismissed window or its text alive.
+#[derive(Default)]
+pub(crate) struct PickedTranslation {
+    hwnd: HWND,
+    window: Weak<State>,
+}
+
+impl PickedTranslation {
+    pub fn show(
+        &mut self,
+        instance: HINSTANCE,
+        owner: HWND,
+        text: &str,
+        light: bool,
+    ) -> Result<HWND> {
+        if text.trim().is_empty() {
+            return Err(Error::new(E_FAIL, "请选择有效文字"));
+        }
+        let hwnd = self.hwnd;
+        if let Some(s) = self.window.upgrade()
+            && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == Rc::as_ptr(&s) as isize
+        {
+            if !matches!(s.translation.status.get(), Status::Ready | Status::Pending)
+                || result_text(hwnd)? != text
+            {
+                set_text(hwnd, &s, text, Phase::Ready)?;
+                s.start_translation(hwnd)?;
+            }
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return Ok(hwnd);
+        }
+        let view = View {
+            translate: true,
+            ..View::plain(light)
+        };
+        let hwnd = create(
+            instance,
+            owner,
+            "AI 翻译",
+            text,
+            view,
+            Phase::Ready,
+            cfg!(test),
+        )?;
+        let s = unsafe { state(hwnd) }.ok_or_else(Error::from_thread)?;
+        self.hwnd = hwnd;
+        self.window = Rc::downgrade(&s);
+        Ok(hwnd)
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Status {
     #[default]
     Off,
     Pending,
+    Setup,
     Ready,
     Edited,
     Failed,
@@ -66,6 +124,9 @@ pub(super) struct Translation {
 impl Translation {
     pub fn active(&self) -> bool {
         self.status.get() != Status::Off
+    }
+    pub fn needs_setup(&self) -> bool {
+        self.status.get() == Status::Setup
     }
     pub fn edited(&self) -> bool {
         self.status.get() == Status::Edited
@@ -189,6 +250,18 @@ impl TranslationRequest {
                         "无法读取 AI 翻译配置，请在扩展管理中重新保存。",
                     ));
                 }
+                if editor.schema.fields.iter().any(|field| {
+                    field.required
+                        && editor
+                            .values
+                            .get(&field.key)
+                            .is_none_or(|v| v.trim().is_empty())
+                }) {
+                    state
+                        .translation
+                        .display(self.hwnd, Status::Setup, SETUP_MESSAGE);
+                    return state.position(self.hwnd);
+                }
                 state.translation.languages.replace(Some(Languages {
                     source: Language::from_editor(&editor, "source")?,
                     target: Language::from_editor(&editor, "target")?,
@@ -244,6 +317,7 @@ impl State {
         }
         let (label, color) = match self.translation.status.get() {
             Status::Pending => ("翻译中…".into(), t.accent),
+            Status::Setup => ("待配置".into(), t.accent),
             Status::Failed => ("翻译失败".into(), t.danger),
             Status::Edited => ("待翻译".into(), t.muted),
             _ => (format!("{} 字", self.translation.count.get()), t.muted),
@@ -335,11 +409,11 @@ impl State {
     }
 
     pub(super) fn start_translation(self: &Rc<Self>, hwnd: HWND) -> Result<()> {
-        if self.count.get() == 0 || self.view.image.is_none() {
+        if self.count.get() == 0 || !self.view.translate {
             return Ok(());
         }
         let t = &self.translation;
-        let opening = !t.active();
+        let opening = !t.active() || t.needs_setup();
         t.invalidate();
         let resume = t.preview.replace(false);
         if resume {

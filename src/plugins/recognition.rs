@@ -6,7 +6,10 @@ use super::{
 use crate::capture::Frame;
 use windows::core::Result;
 
+pub(crate) const PADDLE_TINY: &str = "st.paddleocr-tiny";
+// Small inherits the original ID so updates and saved engine choices still work.
 pub(crate) const PADDLE: &str = "st.paddleocr";
+pub(crate) const PADDLE_MEDIUM: &str = "st.paddleocr-medium";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Recognition {

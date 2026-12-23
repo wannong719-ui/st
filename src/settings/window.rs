@@ -615,6 +615,7 @@ impl Window {
                         (ES_AUTOHSCROLL | if numeric { ES_NUMBER | ES_CENTER } else { 0 }) as u32,
                         id,
                     )?;
+                    crate::popup::controls::edit(edit)?;
                     if !numeric {
                         SetWindowSubclass(edit, Some(hint_proc), 1, 0).ok()?;
                     }
@@ -807,7 +808,13 @@ impl Window {
         let (mut engines, plugins): (Vec<_>, _) = plugins
             .into_iter()
             .partition(|p| p.profile.category == Category::Ocr);
-        engines.sort_by_key(|p| (!p.installed, !p.update));
+        // Keep the three sizes in the same positions across downloads and updates.
+        engines.sort_by_key(|p| match p.id.as_str() {
+            crate::plugins::PADDLE_TINY => (0, false, false),
+            crate::plugins::PADDLE => (1, false, false),
+            crate::plugins::PADDLE_MEDIUM => (2, false, false),
+            _ => (3, !p.installed, !p.update),
+        });
         self.0.engines.replace(engines);
         extensions::add_plugins(&mut items, plugins);
         extensions::sort_entries(&mut items, &s.toolbar_order);
@@ -2144,6 +2151,91 @@ mod tests {
         rows[0].description.clear();
         panel.sync_with_plugins(&settings, None, rows, "")?;
         assert!(bounds(OCR_ENGINE + 1)?.top < initial.top);
+        Ok(())
+    }
+
+    #[test]
+    fn three_ocr_tiers_fit_and_keep_downloads_in_order() -> Result<()> {
+        use crate::plugins::{PADDLE, PADDLE_MEDIUM, PADDLE_TINY};
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        state.page.set(Page::Ocr);
+        panel.set_update_state(false, true, None);
+        let template = catalog_rows().remove(0);
+        let mut rows: Vec<_> = [
+            (
+                PADDLE_MEDIUM,
+                "PaddleOCR 高精度版",
+                "适合密集文字和复杂图片，识别耗时较长",
+            ),
+            (
+                PADDLE,
+                "PaddleOCR 标准版（推荐）",
+                "兼顾速度和准确率，适合日常截图，支持 50 种语言",
+            ),
+            (
+                PADDLE_TINY,
+                "PaddleOCR 极速版",
+                "适合短句和快速取词，占用内存较少",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, name, description)| crate::plugins::Row {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            installed: id == PADDLE,
+            version: semver::Version::new(0, 3, 0),
+            ..template.clone()
+        })
+        .collect();
+        let mut s = Settings::default();
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            s.appearance = appearance;
+            panel.sync_with_plugins(&s, None, rows.clone(), "")?;
+            assert!(
+                state
+                    .plugin_rows
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .map(|r| r.id.as_str())
+                    .eq([PADDLE_TINY, PADDLE, PADDLE_MEDIUM])
+            );
+            assert_eq!(
+                control_text(state.control(OCR_ENGINE + 1)),
+                "PaddleOCR 标准版（推荐），已选中"
+            );
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                let file = if appearance.light() {
+                    "ocr-tiers.png"
+                } else {
+                    "ocr-tiers-dark.png"
+                };
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir).join(file).into_os_string(),
+                );
+            }
+        }
+        for (index, id) in [(0, PADDLE_TINY), (2, PADDLE_MEDIUM)] {
+            state.command(PLUGIN + 3 * index, 0)?;
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Plugin(crate::plugins::Command::Download(
+                    id.into()
+                )))
+            );
+        }
+        for row in &mut rows {
+            row.installed = true;
+        }
+        panel.sync_with_plugins(&s, None, rows, "")?;
+        for (index, id) in [PADDLE_TINY, PADDLE, PADDLE_MEDIUM].into_iter().enumerate() {
+            state.command(OCR_ENGINE + index, 0)?;
+            panel.next_request().unwrap().update(&mut s)?;
+            assert_eq!(s.ocr_engine.id(), Some(id));
+        }
         Ok(())
     }
 

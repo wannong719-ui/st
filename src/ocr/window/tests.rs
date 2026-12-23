@@ -54,7 +54,7 @@ fn render_image_result() -> Result<()> {
             let s = state(hwnd).unwrap();
             let edit = GetDlgItem(Some(hwnd), EDIT as i32)?;
             let cmd = |id| SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(id)), None);
-            assert!(GetDlgItem(Some(hwnd), CLOSE as i32).is_err());
+            assert_ne!(GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0, 0);
             let export = |suffix: &str| export_result(hwnd, "recognition", light, suffix);
             assert!(!IsWindowEnabled(GetDlgItem(Some(hwnd), TRANSLATE as i32)?).as_bool());
             pending.complete(&text, true)?;
@@ -170,44 +170,17 @@ fn compact_close_handles_pending_and_ready_results() -> Result<()> {
                 view,
             )?;
             let hwnd = pending.0;
-            let close = GetDlgItem(Some(hwnd), CLOSE as i32)?;
-            let pin = GetDlgItem(Some(hwnd), PIN as i32)?;
-            let mut r = RECT::default();
-            let mut pin_rect = RECT::default();
-            GetWindowRect(close, &mut r)?;
-            GetWindowRect(pin, &mut pin_rect)?;
-            assert!(r.left > pin_rect.right && r.top == pin_rect.top && r.right - r.left >= 32);
-            assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0, 0);
-            let hit = |p: POINT| {
-                SendMessageW(
-                    hwnd,
-                    WM_NCHITTEST,
-                    None,
-                    Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-                )
-                .0
-            };
-            let mut title = POINT { x: 60, y: 24 };
-            ClientToScreen(hwnd, &mut title).ok()?;
-            assert_eq!(hit(title), HTCAPTION as isize);
-            assert_eq!(
-                hit(POINT {
-                    x: r.left + 8,
-                    y: r.top + 8
-                }),
-                HTCLIENT as isize
-            );
-            assert!(IsWindowEnabled(close).as_bool());
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            assert_eq!(style & WS_OVERLAPPEDWINDOW.0, WS_OVERLAPPEDWINDOW.0);
+            let close = || SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
             export_result(hwnd, "translate", light, "")?;
-            SendMessageW(close, WM_MOUSEMOVE, None, None);
-            export_result(hwnd, "translate", light, "-hover")?;
             if light {
-                SendMessageW(close, BM_CLICK, None, None);
+                close();
                 assert!(!IsWindowVisible(hwnd).as_bool());
                 pending.complete("不应重新显示", true)?;
             } else {
                 pending.complete("翻译已完成", true)?;
-                SendMessageW(close, BM_CLICK, None, None);
+                close();
             }
             assert!(!IsWindow(Some(hwnd)).as_bool());
         }
@@ -354,6 +327,88 @@ fn translation_editor() -> crate::plugins::configuration::Editor {
             }
 }
 
+fn next_translation() -> TranslationRequest {
+    match crate::HOST_EVENTS.with_borrow_mut(|q| q.pop_front()) {
+        Some(crate::HostEvent::TranslateOcr(request)) => request,
+        _ => panic!("expected a translation request"),
+    }
+}
+
+#[test]
+fn picked_translation_reuses_one_window_and_discards_closed_or_superseded_replies() -> Result<()> {
+    use crate::plugins::Outcome;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+    register(instance)?;
+    let mut picked = PickedTranslation::default();
+    let mut show = |text: &str| picked.show(instance, HWND::default(), text, true);
+    let configured = || next_translation().complete(Ok(Outcome::Editor(translation_editor())));
+    let reply = |text: &str| {
+        Ok(Outcome::Translation {
+            text: text.into(),
+            detected_source: Some("英语".into()),
+        })
+    };
+    let close = |hwnd| unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+    let first = show("Hello")?;
+    configured();
+    let closed = next_translation();
+    let old_state = unsafe { state(first) }.unwrap();
+    close(first);
+    assert!(!closed.current() && !has_results());
+
+    let hwnd = show("Hello")?;
+    let s = unsafe { state(hwnd) }.unwrap();
+    assert!(!Rc::ptr_eq(&s, &old_state));
+    assert!(s.view.image.is_none() && s.translation.active());
+    assert!(unsafe { GetDlgItem(Some(hwnd), BACK as i32) }.is_err());
+    configured();
+    let stale = next_translation();
+    assert_eq!(show("Hello")?, hwnd);
+    assert!(crate::HOST_EVENTS.with_borrow(|q| q.is_empty()));
+    assert_eq!(show("Please select the text you want to translate.")?, hwnd);
+    let current = next_translation();
+    assert!(current.current() && !stale.current());
+    assert_eq!(OPEN_RESULTS.get(), 1);
+    current.complete(reply("请选择要翻译的文字。"));
+    stale.complete(reply("过时的译文"));
+    closed.complete(reply("已关闭窗口的译文"));
+    assert_eq!(s.translation.label(SOURCE), "自动检测（英语）");
+    assert_eq!(s.translation.label(TARGET), "简体中文");
+    assert_eq!(
+        result_text(hwnd)?,
+        "Please select the text you want to translate."
+    );
+    assert_eq!(s.export_text(hwnd)?, "请选择要翻译的文字。");
+    export_result(hwnd, "picked-translation", true, "")?;
+    assert_eq!(show("Please select the text you want to translate.")?, hwnd);
+    assert!(crate::HOST_EVENTS.with_borrow(|q| q.is_empty()));
+    close(hwnd);
+    assert!(!has_results());
+
+    let reopened = show("Hello")?;
+    assert_eq!(OPEN_RESULTS.get(), 1);
+    let mut missing = translation_editor();
+    missing.schema.fields[0].required = true;
+    missing.values.remove("source");
+    next_translation().complete(Ok(Outcome::Editor(missing)));
+    let s = unsafe { state(reopened) }.unwrap();
+    assert!(s.translation.needs_setup());
+    assert_eq!(result_text(reopened)?, "Hello");
+    s.command(reopened, CONFIGURE, 0)?;
+    assert!(
+        matches!(crate::HOST_EVENTS.with_borrow_mut(|q| q.pop_front()),
+        Some(crate::HostEvent::ConfigurePlugin(id)) if id == "st.translate")
+    );
+    s.command(reopened, TRANSLATE, 0)?;
+    configured();
+    next_translation().complete(reply("你好"));
+    assert_eq!(s.export_text(reopened)?, "你好");
+    close(reopened);
+    assert!(!has_results());
+    Ok(())
+}
+
 #[test]
 fn translate_in_place_tracks_languages_edits_and_late_replies() -> Result<()> {
     use crate::plugins::Outcome;
@@ -362,10 +417,7 @@ fn translate_in_place_tracks_languages_edits_and_late_replies() -> Result<()> {
     register(instance)?;
     let original = "Release notes\r\n\r\nYou can now update all installed extensions with one click. Your settings and pinned tools stay in place.\r\n\r\nTurn on automatic updates to check for new versions every day.";
     let translated = "版本说明\r\n\r\n现在可以一键更新所有已安装的扩展。你的设置和固定的工具都会保留。\r\n\r\n开启自动更新后，软件每天会检查一次新版本。";
-    let next = || match crate::HOST_EVENTS.with_borrow_mut(|q| q.pop_front()) {
-        Some(crate::HostEvent::TranslateOcr(request)) => request,
-        _ => panic!("expected a translation request"),
-    };
+    let next = next_translation;
     let reply = |v: &str| {
         Ok(Outcome::Translation {
             text: v.into(),

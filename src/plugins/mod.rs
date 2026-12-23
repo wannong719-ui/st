@@ -11,7 +11,7 @@ mod recognition;
 mod runtime;
 mod user;
 pub(crate) mod worker;
-pub(crate) use recognition::{LayoutReply, PADDLE, Recognition};
+pub(crate) use recognition::{LayoutReply, PADDLE, PADDLE_MEDIUM, PADDLE_TINY, Recognition};
 use user::User;
 pub(crate) use user::can_replace_in;
 
@@ -118,14 +118,14 @@ impl Profile {
     #[cfg(test)]
     pub fn fixture(id: &str) -> Self {
         let icon = match id {
-            PADDLE => Icon::Ocr,
+            PADDLE_TINY | PADDLE | PADDLE_MEDIUM => Icon::Ocr,
             "st.translate" => Icon::Translate,
             "st.textpick" => Icon::Textpick,
             "st.qrcode" => Icon::Qrcode,
             _ => Icon::Extension,
         };
         Self {
-            category: if id == PADDLE {
+            category: if icon == Icon::Ocr {
                 Category::Ocr
             } else {
                 Category::Extension
@@ -221,7 +221,7 @@ fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
         let id = &r.manifest.id;
         package::validate_manifest(&r.manifest)?;
         if !package::valid_digest(&r.sha256)
-            || !(1..=package::MAX_PACKAGE).contains(&r.size)
+            || !(1..=package::limit(id)).contains(&r.size)
             || !seen.insert(id.clone())
         {
             return Err(error("插件目录条目无效或 ID 重复"));
@@ -275,7 +275,10 @@ impl DownloadPrompt {
 fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
     match network::get(host, path, limit)? {
         network::Response::Body(body) => Ok(body),
-        network::Response::Status(404) => Err(error("GitHub 上暂时找不到该文件，请稍后重试")),
+        network::Response::Status(404) => Err(Error::new(
+            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+            "GitHub 上暂时找不到该文件，请稍后重试",
+        )),
         network::Response::Status(status) => Err(error(format!("GitHub 返回 HTTP {status}"))),
     }
 }
@@ -292,15 +295,23 @@ fn fetch_catalog(
     dir: &Path,
     get: impl Fn(&str, &str, usize) -> Result<Vec<u8>>,
 ) -> Result<Catalog> {
-    let fetch = |name: &str, limit| {
+    let fetch = |channel: &str, name: &str, limit| {
         get(
             "raw.githubusercontent.com",
-            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/{name}"),
+            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{channel}/{name}"),
             limit,
         )
     };
-    let mut bytes = fetch("index.sig", package::SIGNATURE_BYTES)?;
-    bytes.extend(fetch("index.json", package::MAX_INDEX)?);
+    // Fall back only while the new catalog has not been published. Never
+    // combine files from different channels or retry a failed signature.
+    let signature = |channel| fetch(channel, "index.sig", package::SIGNATURE_BYTES);
+    let (channel, mut bytes) = match signature("v3.2") {
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => {
+            ("v3.1", signature("v3.1")?)
+        }
+        result => ("v3.2", result?),
+    };
+    bytes.extend(fetch(channel, "index.json", package::MAX_INDEX)?);
     let entries = catalog(&bytes)?;
     output::write_image(&dir.join("catalog-v3.dat"), &bytes)?;
     Ok(Catalog(entries))
@@ -763,13 +774,6 @@ impl Manager {
         })
     }
 
-    pub fn translate_picked(&self, text: &str) -> Result<Outcome> {
-        let values = configuration::load("st.translate")?
-            .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
-        let translated = self.translate_text(&values, text, Translation::Read)?;
-        Ok(Outcome::Text("取词翻译".into(), translated.text))
-    }
-
     pub fn run(&self, id: &str, frame: &Frame, engine: Recognition) -> Result<Outcome> {
         self.run_variant(id, frame, engine, 0)
     }
@@ -914,7 +918,7 @@ impl Manager {
                 if !self.backups.contains_key(&id) {
                     return Err(error("没有可用的旧版本"));
                 }
-                let bytes = package::read(&dir.join(format!("{id}.backup")), package::MAX_PACKAGE)?;
+                let bytes = package::read(&dir.join(format!("{id}.backup")), package::limit(&id))?;
                 let (m, _) = package::inspect(&bytes, None)?;
                 if m.id != id {
                     return Err(error("备份插件 ID 不匹配"));
@@ -943,7 +947,7 @@ impl Manager {
             if !rollback && previous.version > m.version {
                 return Err(error("已安装更高版本"));
             }
-            let old = package::read(&path, package::MAX_PACKAGE)?;
+            let old = package::read(&path, package::limit(&m.id))?;
             if let Ok((verified, _)) = package::inspect(&old, None) {
                 if verified != *previous {
                     return Err(error("本地插件发生变化，请重启 ST"));

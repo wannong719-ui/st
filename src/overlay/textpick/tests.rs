@@ -334,6 +334,42 @@ fn bar_moves_and_translation_only_gets_selected_text() -> Result<()> {
 }
 
 #[test]
+fn closing_translation_then_reentering_pick_only_opens_one_result() -> Result<()> {
+    use crate::{HOST_EVENTS, HostEvent, ocr};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+    ocr::register(instance)?;
+    let mut picked = ocr::PickedTranslation::default();
+    let overlay = enabled_overlay(true)?;
+    let state = unsafe { overlay.state.as_ref() };
+    for _ in 0..2 {
+        let (id, _) = overlay.start_text_pick_with(|| Ok(None))?;
+        let words = br#"{"lines":[[[70,10,120,30,false,"world"]]]}"#;
+        overlay.text_pick_ready(id, LayoutReply::parse(words, 1000, 600));
+        send_mouse(&overlay, WM_LBUTTONDOWN, 72, 20);
+        send_mouse(&overlay, WM_LBUTTONUP, 72, 20);
+        state.pick_action(Button::Translate, |_| unreachable!());
+        assert_eq!(event(), Some(TRANSLATE_PICKED));
+        let text = overlay.take_picked_translation().unwrap();
+        assert_eq!(text, "world");
+        let hwnd = picked.show(instance, HWND::default(), &text, true)?;
+        let Some(HostEvent::TranslateOcr(request)) = HOST_EVENTS.with_borrow_mut(|q| q.pop_front())
+        else {
+            panic!("expected the shared translation window");
+        };
+        assert!(request.current() && ocr::has_results());
+        assert!(HOST_EVENTS.with_borrow(|q| q.is_empty()));
+        unsafe {
+            SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
+        }
+        state.pick_action(Button::Back, |_| unreachable!());
+        assert!(!request.current() && !ocr::has_results());
+        assert!(event().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn scan_moves_inside_the_region_and_leaves_the_border_after_ocr() -> Result<()> {
     use std::time::Duration;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};

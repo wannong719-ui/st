@@ -1,3 +1,4 @@
+pub(crate) mod controls;
 pub(crate) mod dialog;
 pub(crate) mod hint;
 #[cfg(feature = "legacy-tools")]
@@ -358,6 +359,7 @@ pub(crate) fn frame(hwnd: HWND, theme: Theme) {
 }
 
 pub(crate) fn control_theme(hwnd: HWND, light: bool) {
+    controls::scrollbar(hwnd, light);
     let name = if light {
         w!("Explorer")
     } else {

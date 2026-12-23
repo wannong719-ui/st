@@ -19,9 +19,18 @@ use windows::{
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(20);
 
+pub(super) fn timeout(id: &str) -> Duration {
+    // Medium processes dense screenshots line by line on the CPU.
+    if id == super::PADDLE_MEDIUM {
+        Duration::from_secs(60)
+    } else {
+        TIMEOUT
+    }
+}
+
 pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
     let user = User::current()?;
-    let bytes = user.files(|| package::read(path, package::MAX_PACKAGE))?;
+    let bytes = user.files(|| package::read(path, package::limit(&expected.id)))?;
     if let Some(token) = user.token() {
         return super::worker::request(&user, token, expected, bytes, data);
     }
@@ -30,7 +39,7 @@ pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<
 
 pub(super) fn run_signed(bytes: Vec<u8>, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
     let (command, _dir) = signed_command(bytes, expected)?;
-    invoke(command, data, expected.output == "image")
+    invoke(&expected.id, command, data, expected.output == "image")
 }
 
 pub(super) fn signed_command(
@@ -75,9 +84,9 @@ pub(super) fn text_reply(buf: &[u8]) -> Result<protocol::TextReply> {
     }
 }
 
-pub(super) fn invoke(mut cmd: Command, data: Vec<u8>, image: bool) -> Result<Vec<u8>> {
+pub(super) fn invoke(id: &str, mut cmd: Command, data: Vec<u8>, image: bool) -> Result<Vec<u8>> {
     cmd.arg("--st-v3");
-    communicate(cmd, data, TIMEOUT, protocol::max_output(image))
+    communicate(cmd, data, timeout(id), protocol::max_output(image))
 }
 
 fn terminate(process: HANDLE) {

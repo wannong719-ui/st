@@ -244,7 +244,7 @@ mod tests {
         let mut recognized = false;
         for (id, manifest) in &manager.installed {
             let bytes = user.files(|| {
-                package::read(&store.join(format!("{id}.stplugin")), package::MAX_PACKAGE)
+                package::read(&store.join(format!("{id}.stplugin")), package::limit(id))
             })?;
             let call = |data: &[u8]| {
                 worker::request(
