@@ -252,7 +252,7 @@ impl App {
             return;
         }
         if let Some(transfer) = &self.plugin_updates.transfer {
-            let Ok(result) = transfer.receiver.try_recv() else {
+            let Some(result) = transfer.take_result() else {
                 return;
             };
             self.plugin_updates.transfer = None;

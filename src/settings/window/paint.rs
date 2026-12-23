@@ -71,6 +71,12 @@ enum Action {
     More(bool),
 }
 
+struct ReleaseNotes {
+    version: &'static str,
+    top: f32,
+    items: Vec<(IDWriteTextLayout, f32)>,
+}
+
 struct EngineRow {
     description: Option<IDWriteTextLayout>,
     height: f32,
@@ -89,6 +95,7 @@ pub(super) struct Canvas {
     pub(super) tips: Vec<Tip>,
     target: ID2D1DCRenderTarget,
     drag_list: Option<ID2D1BitmapBrush>,
+    notes: Option<(Vec<ReleaseNotes>, f32)>,
     brush: ID2D1SolidColorBrush,
     formats: [IDWriteTextFormat; 12],
     scale: f32,
@@ -376,6 +383,31 @@ impl Canvas {
         ));
     }
 
+    fn package_action(&mut self, id: usize, p: &crate::plugins::Row, y: f32, enabled: bool) -> f32 {
+        if !p.update {
+            self.action(id, &p.name, END_X, y, Action::Download, enabled);
+            return END_X - 16.;
+        }
+        let x = END_X - 40.;
+        if enabled {
+            self.fill(x, y - 15., 60., 30., 7., self.theme.tint);
+            self.button(id, &format!("更新 {}", p.name), x, y - 15., 60., 30.);
+        }
+        self.text(
+            "更新",
+            4,
+            x,
+            y,
+            60.,
+            if enabled {
+                self.theme.accent
+            } else {
+                self.theme.muted
+            },
+        );
+        x
+    }
+
     fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
         let width = first_action - 288. - 12.;
         self.name_with_meta(&p.name, &format!("v{}", p.version), 288., y - 10., width);
@@ -408,15 +440,7 @@ impl Canvas {
             let first_action = if progress.is_some() {
                 705.
             } else if !p.installed {
-                self.action(
-                    base,
-                    &p.name,
-                    END_X,
-                    y,
-                    Action::Download,
-                    activity.is_none(),
-                );
-                END_X - 16.
+                self.package_action(base, p, y, activity.is_none())
             } else {
                 // Pack visible actions from the switch leftwards. Use the same
                 // positions for drawing, native hit targets and text clipping.
@@ -1012,14 +1036,7 @@ impl Canvas {
                     active && s.ocr_engine.id() == Some(&p.id),
                 );
             } else {
-                self.action(
-                    action,
-                    &p.name,
-                    END_X,
-                    y,
-                    Action::Download,
-                    activity.is_none(),
-                );
+                self.package_action(action, p, y, activity.is_none());
             }
         }
         let note_y = if active {
@@ -1301,11 +1318,15 @@ impl Canvas {
         }
     }
 
+    fn subpage_title(&mut self, title: &str, back: &str) {
+        self.text("\u{e72b}", 5, 204., 44., 32., self.theme.accent);
+        self.button(BACK, back, 201., 24., 40., 40.);
+        self.text(title, 2, 249., 44., 400., self.theme.text);
+    }
+
     fn plugin_editor(&mut self, state: &State, e: &Editor) {
         let t = self.theme;
-        self.text("\u{e72b}", 5, 204., 44., 32., t.accent);
-        self.button(BACK, "返回扩展管理", 201., 24., 40., 40.);
-        self.text(&format!("{}设置", e.name), 2, 249., 44., 400., t.text);
+        self.subpage_title(&format!("{}设置", e.name), "返回扩展管理");
         self.text("\u{e72e}", 5, 678., 44., 24., t.muted);
         self.text("本机加密保存", 0, 707., 44., 110., t.muted);
         self.standard_fields(state, e);
@@ -1521,8 +1542,12 @@ impl Canvas {
         };
         let t = self.theme;
         let on = state.settings.borrow().plugin_updates.enabled(category);
-        self.text("自动更新", 0, 554., 44., 64., t.text);
-        self.switch_at(AUTO_UPDATE, "自动更新", 622., 44., on);
+        // Keep the switch stationary while the status changes length.
+        let switch_x = 660.;
+        let caption = "自动更新";
+        let width = self.width(caption, 0);
+        self.text(caption, 0, switch_x - 10. - width, 44., width + 2., t.text);
+        self.switch_at(AUTO_UPDATE, caption, switch_x, 44., on);
         self.tips.push(Tip::button(
             AUTO_UPDATE,
             if category == Category::Ocr {
@@ -1545,10 +1570,18 @@ impl Canvas {
         } else {
             format!("全部更新 ({count})")
         };
+        let left = switch_x + 40. + 16.;
+        let width = 818. - left;
         if count > 0 && state.catalog_fresh.get() && !state.plugin_busy() {
-            self.link(UPDATE_ALL, &label, 687., 44., 131.);
+            self.link(
+                UPDATE_ALL,
+                &label,
+                left,
+                44.,
+                (self.width(&label, 4) + 26.).min(width),
+            );
         } else {
-            self.text(&label, 4, 687., 44., 131., t.muted);
+            self.text(&label, 0, left, 44., width, t.muted);
         }
     }
 
@@ -1970,6 +2003,110 @@ impl Canvas {
         Ok(())
     }
 
+    // The release workflow prepends new versions to the same offline file.
+    // Keep the measured layouts only while the subpage is open.
+    fn layout_notes(&self) -> Result<(Vec<ReleaseNotes>, f32)> {
+        let mut releases = Vec::new();
+        let mut y = 24.;
+        for line in include_str!("../../changelog.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if line.starts_with('v') {
+                if !releases.is_empty() {
+                    y += 44.;
+                }
+                releases.push(ReleaseNotes {
+                    version: line,
+                    top: y,
+                    items: Vec::new(),
+                });
+                y += 22.;
+            } else if let Some(release) = releases.last_mut() {
+                let text = line.trim_start_matches('•').trim_start();
+                let (layout, height) = self.paragraph(text, 512., 22.)?;
+                if height > 160. {
+                    unsafe {
+                        layout.SetMaxHeight(height)?;
+                    }
+                }
+                release.items.push((layout, y));
+                y += height + 5.;
+            }
+        }
+        Ok((releases, y + 10.))
+    }
+
+    fn changelog(&mut self, state: &State, mut scroll: changelog::Scroll) -> Result<()> {
+        use changelog::{HEIGHT, TOP, TRACK};
+        self.subpage_title("更新日志", "返回关于");
+        self.card(84., 486.);
+        if self.notes.is_none() {
+            self.notes = Some(self.layout_notes()?);
+        }
+        let (releases, height) = self.notes.as_ref().unwrap();
+        scroll.limit = (height - HEIGHT).max(0.);
+        scroll.offset = scroll.offset.min(scroll.limit);
+        state.changelog.set(Some(scroll));
+        let t = self.theme;
+        let base = TOP - scroll.offset.round();
+        let clip = D2D_RECT_F {
+            left: 220.,
+            top: TOP,
+            right: 799.,
+            bottom: TOP + HEIGHT,
+        };
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        if let (Some(first), Some(last)) = (releases.first(), releases.last()) {
+            self.fill(237., base + first.top, 2., last.top - first.top, 1., t.line);
+        }
+        // The preceding release can still have wrapped lines in the viewport.
+        let start = releases
+            .partition_point(|r| base + r.top <= TOP)
+            .saturating_sub(1);
+        for (i, release) in releases.iter().enumerate().skip(start) {
+            let y = base + release.top;
+            if y > TOP + HEIGHT + 28. {
+                break;
+            }
+            if i > 0 {
+                self.fill(260., y - 28., 526., 1., 0., t.line);
+            }
+            let current = release.version == concat!("v", env!("CARGO_PKG_VERSION"));
+            if current {
+                self.fill(229., y - 9., 18., 18., 9., t.tint);
+                self.fill(233., y - 5., 10., 10., 5., t.accent);
+                let x = 272. + self.width(release.version, 11);
+                self.fill(x, y - 11., 70., 22., 6., t.tint);
+                self.text("当前版本", 4, x, y, 70., t.accent);
+            } else {
+                self.fill(233., y - 5., 10., 10., 5., t.tone(0xb2bdd1, 0x788397));
+                self.fill(235., y - 3., 6., 6., 3., t.bg);
+            }
+            self.text(release.version, 11, 260., y, 400., t.text);
+            for (item, position) in &release.items {
+                let top = base + position;
+                if top >= TOP + HEIGHT {
+                    break;
+                }
+                self.fill(262., top + 9., 4., 4., 2., t.muted);
+                self.draw_paragraph(item, 276., top, t.tone(0x38445b, 0xd2d8e6));
+            }
+        }
+        unsafe {
+            self.target.PopAxisAlignedClip();
+        }
+        if scroll.limit > 0. {
+            let (top, height) = scroll.thumb();
+            self.fill(TRACK - 2., top, 4., height, 2., t.tone(0xc0cadc, 0x616b7d));
+        }
+        Ok(())
+    }
+
     fn about(&mut self, state: &State) {
         let t = self.theme;
         self.card(84., 170.);
@@ -2235,6 +2372,10 @@ impl Canvas {
             self.plugin_editor(state, e);
             return Ok(());
         }
+        if let Some(scroll) = state.changelog.get() {
+            return self.changelog(state, scroll);
+        }
+        self.notes = None;
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
         self.update_actions(state);
         if let Some(message) = state
@@ -2375,6 +2516,7 @@ impl Canvas {
                 write,
                 hovered: None,
                 drag_list: None,
+                notes: None,
                 tips: Vec::new(),
                 target,
                 brush,

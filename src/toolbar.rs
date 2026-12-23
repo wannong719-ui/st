@@ -483,13 +483,15 @@ pub fn draw(
             _ => color(199, 199, 203),
         };
         unsafe { brush.SetColor(&icon_color) };
-        let icon = Icon {
+        let icon = Icon::new(
             target,
             brush,
-            scale: scale * 0.875,
-            x: (button.left + button.right) * 0.5,
-            y: (button.top + button.bottom) * 0.5,
-        };
+            Vector2 {
+                X: (button.left + button.right) * 0.5,
+                Y: (button.top + button.bottom) * 0.5,
+            },
+            scale,
+        );
         if let Action::Plugin(i) = action
             && layout
                 .actions
@@ -624,7 +626,7 @@ pub const fn color(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     }
 }
 
-struct Icon<'a> {
+pub(crate) struct Icon<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     x: f32,
@@ -632,7 +634,22 @@ struct Icon<'a> {
     scale: f32,
 }
 
-impl Icon<'_> {
+impl<'a> Icon<'a> {
+    pub(crate) fn new(
+        target: &'a ID2D1RenderTarget,
+        brush: &'a ID2D1SolidColorBrush,
+        center: Vector2,
+        scale: f32,
+    ) -> Self {
+        Self {
+            target,
+            brush,
+            x: center.X,
+            y: center.Y,
+            scale: scale * 0.875,
+        }
+    }
+
     fn point(&self, (x, y): (f32, f32)) -> Vector2 {
         Vector2 {
             X: self.x + x * self.scale,
@@ -640,7 +657,7 @@ impl Icon<'_> {
         }
     }
 
-    fn path(&self, points: &[(f32, f32)]) {
+    pub(crate) fn path(&self, points: &[(f32, f32)]) {
         for vertices in points.windows(2) {
             unsafe {
                 self.target.DrawLine(
@@ -664,7 +681,7 @@ impl Icon<'_> {
         ]);
     }
 
-    fn draw(&self, action: Action) {
+    pub(crate) fn draw(&self, action: Action) {
         match action {
             Action::Draw(Tool::Rectangle) => self.outline(),
             Action::Draw(Tool::Ellipse) => unsafe {

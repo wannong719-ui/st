@@ -121,14 +121,25 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-// A verified ID is enough to offer a replacement. No old executable or settings are loaded.
-pub(super) fn needs_update(path: &Path, id: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Identity {
-        id: String,
-        api_version: u32,
+// Old packages supply signed identity and preferences only. Never load their code.
+#[derive(Clone, PartialEq, serde::Deserialize)]
+pub(super) struct Legacy {
+    pub id: String,
+    pub name: String,
+    pub version: semver::Version,
+    pub api_version: u32,
+    pub category: Option<super::Category>,
+    pub default_enabled: Option<bool>,
+}
+
+impl Legacy {
+    pub fn category(&self) -> super::Category {
+        self.category.unwrap_or(super::Category::Extension)
     }
-    let read = || -> Result<Identity> {
+}
+
+pub(super) fn legacy(path: &Path, id: &str) -> Option<Legacy> {
+    let read = || -> Result<Legacy> {
         let file = std::fs::File::open(path)?;
         if file.metadata()?.len() > MAX_PACKAGE as u64 {
             return Err(error("插件包过大"));
@@ -138,7 +149,9 @@ pub(super) fn needs_update(path: &Path, id: &str) -> bool {
         verify(&raw, &entry(&mut zip, "signature.sig", SIGNATURE_BYTES)?)?;
         serde_json::from_slice(&raw).map_err(error)
     };
-    read().is_ok_and(|m| m.id == id && m.api_version < 3)
+    read()
+        .ok()
+        .filter(|m| m.id == id && matches!(m.api_version, 1 | 2))
 }
 
 // Opening ST only needs signed metadata. The executable is verified on install and every run.

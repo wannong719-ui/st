@@ -1,10 +1,11 @@
 //! Per-image draft. Only an explicit save changes plugin defaults.
 use super::*;
+use crate::Pending;
 use crate::plugins::{
-    Manager, WATERMARK,
+    Manager,
     configuration::{self, ChoiceDisplay, Editor, Kind, MAX_FIELDS, Values},
+    image_tools,
 };
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use windows::Win32::Foundation::E_FAIL;
 
 pub(super) const WIDTH: i32 = 292;
@@ -26,11 +27,11 @@ struct Rendered {
 }
 
 struct Render {
-    rx: Receiver<Result<Rendered>>,
+    task: Pending<Rendered>,
     revision: u64,
 }
 pub(super) struct ImageEditor {
-    manager: Manager,
+    manager: Arc<Manager>,
     editor: Editor,
     values: RefCell<Values>,
     revision: Cell<u64>,
@@ -75,7 +76,7 @@ impl ImageEditor {
             options,
         });
         view.editor = Some(Box::new(Self {
-            manager,
+            manager: Arc::new(manager),
             values: RefCell::new(editor.values.clone()),
             editor,
             revision: Cell::default(),
@@ -95,13 +96,8 @@ impl ImageEditor {
         self.result.borrow().as_ref().map(|r| r.output.clone())
     }
 
-    fn hidden(&self) -> bool {
-        self.editor.id == WATERMARK
-            && self
-                .values
-                .borrow()
-                .get("hidden")
-                .is_some_and(|v| v == "true")
+    fn can_reveal(&self) -> bool {
+        image_tools(&self.editor.id).is_some_and(|tools| tools.can_reveal(&self.values.borrow()))
     }
 
     pub(super) fn controls(&self) -> Vec<(usize, &str)> {
@@ -123,9 +119,9 @@ impl ImageEditor {
             controls.push((BASE + i, f.label.as_str()));
         }
         controls.push((DEFAULT, "设为默认"));
-        if self.editor.id == WATERMARK {
-            controls.push((EXTRACT, "提取原图水印"));
-            controls.push((REVEAL, "显示水印"));
+        if let Some(tools) = image_tools(&self.editor.id) {
+            controls.push((EXTRACT, tools.extract));
+            controls.push((REVEAL, tools.reveal));
         }
         controls
     }
@@ -176,8 +172,16 @@ impl ImageEditor {
     ) -> Result<()> {
         let left = w - WIDTH;
         place(DEFAULT, 16, h - 55, 112, 38)?;
-        place(EXTRACT, 138, h - 55, 144, 38)?;
-        place(REVEAL, w - 398, 11, 106, if self.hidden() { 34 } else { 0 })?;
+        if image_tools(&self.editor.id).is_some() {
+            place(EXTRACT, 138, h - 55, 144, 38)?;
+            place(
+                REVEAL,
+                w - 398,
+                11,
+                106,
+                if self.can_reveal() { 34 } else { 0 },
+            )?;
+        }
         let mut result = Ok(());
         self.rows(h, |i, f, y, show| {
             if result.is_err() {
@@ -264,10 +268,10 @@ impl ImageEditor {
                 false,
             );
             c.text(
-                match id {
-                    EXTRACT => "提取原图水印",
-                    REVEAL if active => "返回实际效果",
-                    REVEAL => "显示水印",
+                match (id, image_tools(&self.editor.id)) {
+                    (EXTRACT, Some(tools)) => tools.extract,
+                    (REVEAL, Some(_)) if active => "返回实际效果",
+                    (REVEAL, Some(tools)) => tools.reveal,
                     _ => "设为默认",
                 },
                 Font::Body,
@@ -345,7 +349,7 @@ impl ImageEditor {
     }
     pub(super) fn dirty(&self, hwnd: HWND, delay: u32) {
         self.result.take();
-        if !self.hidden() {
+        if !self.can_reveal() {
             self.reveal.set(false);
         }
         self.schedule(hwnd, delay);
@@ -363,26 +367,20 @@ impl ImageEditor {
             let _ = KillTimer(Some(hwnd), TIMER);
         }
         if let Some(render) = self.worker.take() {
-            match render.rx.try_recv() {
-                Err(TryRecvError::Empty) => {
+            match render.task.take_result() {
+                None => {
                     self.worker.replace(Some(render));
                 }
-                reply if render.revision == self.revision.get() => {
-                    match reply.unwrap_or_else(|_| Err(Error::new(E_FAIL, "图片处理意外中止")))
-                    {
+                Some(reply) if render.revision == self.revision.get() => {
+                    match reply {
                         Ok(rendered) => {
                             self.result.replace(Some(rendered));
-                            self.status(
-                                hwnd,
-                                if self.reveal.get() {
-                                    "仅预览排版，导出时水印不可见"
-                                } else if self.hidden() {
-                                    "已嵌入隐藏水印，建议保存为 PNG"
-                                } else {
-                                    "仅应用于当前图片"
-                                },
-                                false,
-                            );
+                            let hint = match image_tools(&self.editor.id) {
+                                Some(tools) if self.reveal.get() => tools.preview_hint,
+                                Some(tools) if self.can_reveal() => tools.hint,
+                                _ => "仅应用于当前图片",
+                            };
+                            self.status(hwnd, hint, false);
                             state.position(hwnd)?;
                         }
                         Err(e) => self.status(hwnd, &e.message(), true),
@@ -393,7 +391,7 @@ impl ImageEditor {
             }
         }
         if self.worker.borrow().is_none() {
-            let mut values = self.values.borrow().clone();
+            let values = self.values.borrow().clone();
             if let Err(e) = self
                 .editor
                 .schema
@@ -408,40 +406,30 @@ impl ImageEditor {
             // A display toggle reuses the completed output. Draft edits always
             // invalidate it and re-render from the untouched input.
             let existing = self.output();
-            let reveal = self.reveal.get() && self.hidden();
-            let (tx, rx) = channel();
-            if std::thread::Builder::new()
-                .name("image-preview".into())
-                .spawn(move || {
-                    let render = move || {
-                        let output = match existing {
-                            Some(output) => output,
-                            None => Arc::new(manager.render_image(&id, &source, &values)?),
-                        };
-                        let display = if reveal {
-                            // Temporary visible layer for placement only. Never export it.
-                            for (key, value) in
-                                [("hidden", "false"), ("color", "灰色"), ("opacity", "60%")]
-                            {
-                                values.insert(key.into(), value.into());
-                            }
-                            View::display_pixels(&Arc::new(
-                                manager.apply_watermark(&source, &values)?,
-                            ))
-                        } else {
-                            View::display_pixels(&output)
-                        };
-                        Ok(Rendered { output, display })
+            let reveal = self.reveal.get() && self.can_reveal();
+            let Ok(task) = Pending::start(
+                "image-preview",
+                None,
+                Box::new(move || {
+                    let output = match existing {
+                        Some(output) => output,
+                        None => Arc::new(manager.render_image(&id, &source, &values)?),
                     };
-                    let _ = tx.send(render());
-                })
-                .is_err()
-            {
+                    let display = if reveal {
+                        View::display_pixels(&Arc::new(
+                            manager.preview_layer(&id, &source, values)?,
+                        ))
+                    } else {
+                        View::display_pixels(&output)
+                    };
+                    Ok(Rendered { output, display })
+                }),
+            ) else {
                 self.status(hwnd, "无法启动预览任务", true);
                 return Ok(());
-            }
+            };
             self.worker.replace(Some(Render {
-                rx,
+                task,
                 revision: self.revision.get(),
             }));
         }
@@ -469,28 +457,29 @@ impl ImageEditor {
         if code != 0 {
             return Ok(());
         }
-        if id == REVEAL && self.hidden() {
-            self.reveal.set(!self.reveal.get());
-            unsafe {
-                let button = GetDlgItem(Some(hwnd), REVEAL as i32)?;
-                SetWindowTextW(
-                    button,
-                    if self.reveal.get() {
-                        w!("返回实际效果")
+        if let Some(tools) = image_tools(&self.editor.id) {
+            if id == REVEAL && self.can_reveal() {
+                self.reveal.set(!self.reveal.get());
+                unsafe {
+                    let button = GetDlgItem(Some(hwnd), REVEAL as i32)?;
+                    let label = if self.reveal.get() {
+                        "返回实际效果"
                     } else {
-                        w!("显示水印")
-                    },
-                )?;
-                refresh(button);
+                        tools.reveal
+                    };
+                    SetWindowTextW(button, PCWSTR(edit_value(label).as_ptr()))?;
+                    refresh(button);
+                }
+                self.schedule(hwnd, 1);
+                return Ok(());
             }
-            self.schedule(hwnd, 1);
-            return Ok(());
-        }
-        if id == EXTRACT && self.editor.id == WATERMARK {
-            let source = state.view.image.clone().unwrap();
-            crate::HOST_EVENTS
-                .with_borrow_mut(|q| q.push_back(crate::HostEvent::ExtractWatermark(source)));
-            return Ok(());
+            if id == EXTRACT {
+                let source = state.view.image.clone().unwrap();
+                crate::HOST_EVENTS.with_borrow_mut(|q| {
+                    q.push_back(crate::HostEvent::ExtractImage(tools.id, source))
+                });
+                return Ok(());
+            }
         }
         if id == DEFAULT {
             if self.result.borrow().is_some() {
@@ -641,7 +630,7 @@ fn edit_watermark_in_place() -> Result<()> {
             }
             click(EXTRACT);
             assert!(
-                matches!(crate::HOST_EVENTS.with_borrow_mut(|q|q.pop_front()),Some(crate::HostEvent::ExtractWatermark(frame)) if frame.pixels==source.pixels)
+                matches!(crate::HOST_EVENTS.with_borrow_mut(|q|q.pop_front()),Some(crate::HostEvent::ExtractImage(WATERMARK,frame)) if frame.pixels==source.pixels)
             );
             click(BASE + 1);
             wait_for_preview(&state, hwnd)?;

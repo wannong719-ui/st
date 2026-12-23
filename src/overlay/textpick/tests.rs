@@ -55,6 +55,97 @@ fn has_append(bar: &Bar) -> bool {
 }
 
 #[test]
+fn bar_prefers_outside_selection_and_clamps_to_monitor_work_area() {
+    let work = RECT {
+        left: 1000,
+        top: 20,
+        right: 2000,
+        bottom: 800,
+    };
+    let area = RECT {
+        left: 1200,
+        top: 100,
+        right: 1600,
+        bottom: 400,
+    };
+    let below = Bar::new(work, area, 96, true, false);
+    assert_eq!(below.rect.top, 408);
+    assert_eq!(below.rect.bottom, 446);
+    assert_eq!(below.rect.right, area.right);
+    assert_eq!(below.rect.right - below.rect.left, 261);
+    let above = Bar::new(
+        work,
+        RECT {
+            top: 120,
+            bottom: 780,
+            ..area
+        },
+        144,
+        true,
+        true,
+    );
+    assert_eq!(above.rect.bottom, 108);
+    assert_eq!(above.rect.top, 51);
+    let mut inside = Bar::new(work, work, 192, true, false);
+    assert_eq!(inside.rect.bottom, 768);
+    inside.move_to(0, 900);
+    assert_eq!(inside.rect.left, work.left);
+    assert_eq!(inside.rect.bottom, work.bottom);
+    let narrow = RECT {
+        right: 1300,
+        ..work
+    };
+    let small = Bar::new(narrow, area, 192, false, true);
+    assert!(small.rect.left >= narrow.left && small.rect.right <= narrow.right);
+    let mut order = vec![];
+    for x in small.rect.left..small.rect.right {
+        let b = small
+            .at(POINT {
+                x,
+                y: small.rect.top + 1,
+            })
+            .unwrap();
+        if b != Button::Handle && order.last() != Some(&b) {
+            order.push(b);
+        }
+    }
+    assert_eq!(
+        order,
+        [Button::All, Button::Copy, Button::Append, Button::Back]
+    );
+}
+
+#[test]
+fn bar_tips_clear_on_timeout_motion_and_return() -> Result<()> {
+    let overlay = fixture(true, false)?;
+    let state = unsafe { overlay.state.as_ref() };
+    let timer = |id| state.pick_message(WM_TIMER, WPARAM(id), LPARAM(0));
+    let bar = {
+        let mut slot = state.text_pick.borrow_mut();
+        let pick = slot.as_mut().unwrap();
+        pick.intro = true;
+        pick.bar.rect
+    };
+    assert!(timer(NOTICE_TIMER));
+    assert!(!state.text_pick.borrow().as_ref().unwrap().intro);
+    let (x, y) = ((bar.right - 24) as u16, (bar.top + 20) as u16);
+    send_mouse(&overlay, WM_MOUSEMOVE, x, y);
+    assert!(timer(TIP_TIMER));
+    {
+        let slot = state.text_pick.borrow();
+        let pick = slot.as_ref().unwrap();
+        assert_eq!(pick.bar.tip, Some(Button::Back));
+        assert!(pick.bar.tip_text(pick).unwrap().contains("Esc"));
+    }
+    send_mouse(&overlay, WM_MOUSEMOVE, 1, 1);
+    assert!(state.text_pick.borrow().as_ref().unwrap().bar.tip.is_none());
+    send_mouse(&overlay, WM_LBUTTONDOWN, x, y);
+    send_mouse(&overlay, WM_LBUTTONUP, x, y);
+    assert!(state.text_pick.borrow().is_none());
+    Ok(())
+}
+
+#[test]
 fn configuration_error_stops_text_pick_before_scanning() -> Result<()> {
     let overlay = enabled_overlay(false)?;
     let result = overlay.start_text_pick_with(|| Err(Error::new(E_FAIL, "configuration failed")));

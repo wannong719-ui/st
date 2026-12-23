@@ -1,6 +1,6 @@
 [package]
 name = "st"
-version = "0.6.1"
+version = "0.6.3"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -9,6 +9,17 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Keep the host, pixel loops and image codecs at level 3. Optimize only
+# bindings, configuration and plugin package handling for size.
+[profile.release.package]
+windows = { opt-level = "s" }
+serde_json = { opt-level = "s" }
+semver = { opt-level = "s" }
+toml = { opt-level = "s" }
+toml_parser = { opt-level = "s" }
+toml_writer = { opt-level = "s" }
+zip = { opt-level = "s" }
 
 [features]
 # Previous in-process tools, for regression testing only.

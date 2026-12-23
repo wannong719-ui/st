@@ -6,48 +6,45 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        mpsc::{self, Sender, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
     },
     time::Duration,
 };
 use windows::core::Result;
 
 const IDLE: Duration = Duration::from_secs(30);
-type Job = (Vec<u8>, Sender<Result<Vec<u8>>>);
 #[derive(Default)]
 pub(super) struct Session(Mutex<Option<Worker>>);
 struct Worker {
-    jobs: Option<SyncSender<Job>>,
+    jobs: Option<SyncSender<Vec<u8>>>,
+    replies: Receiver<std::io::Result<Vec<u8>>>,
     io: Option<std::thread::JoinHandle<()>>,
     child: Arc<Mutex<Child>>,
 }
 
-fn exchange(input: &mut impl Write, output: &mut impl Read, data: Vec<u8>) -> Result<Vec<u8>> {
+fn exchange(
+    input: &mut impl Write,
+    output: &mut impl Read,
+    data: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
     input.write_all(&(data.len() as u32).to_le_bytes())?;
     for part in data.chunks(64 * 1024) {
         input.write_all(part)?;
     }
-    let bad = || error("水印插件响应格式无效");
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
     let mut len = [0; 4];
     output.read_exact(&mut len)?;
     let n = u32::from_le_bytes(len) as usize;
-    if !(1..=65536).contains(&n) {
+    if !(1..=protocol::HEADER).contains(&n) {
         return Err(bad());
     }
     let mut raw = vec![0; 4 + n];
     raw[..4].copy_from_slice(&len);
     output.read_exact(&mut raw[4..])?;
-    #[derive(serde::Deserialize)]
-    struct Size {
-        bytes: usize,
-    }
-    let size: Size = serde_json::from_slice(&raw[4..]).map_err(|_| bad())?;
-    if size.bytes > 64 * 1024 * 1024 {
-        return Err(bad());
-    }
+    let bytes = protocol::stream_size(&raw[4..]).ok_or_else(bad)?;
     // Reuse the sent frame for the same-size BGRA response. Read the
     // bounded payload in place without clearing a second full image.
-    let used = raw.len() + size.bytes;
+    let used = raw.len() + bytes;
     let mut reply = if data.capacity() >= used {
         data
     } else {
@@ -70,11 +67,14 @@ impl Worker {
         let mut output = child.stdout.take().unwrap();
         let child = Arc::new(Mutex::new(child));
         let process = child.clone();
-        let (jobs, rx) = mpsc::sync_channel::<Job>(0);
+        // Only one request can hold the session lock. A timed-out worker
+        // is discarded together with its reply channel.
+        let (jobs, rx) = mpsc::sync_channel(0);
+        let (reply, replies) = mpsc::channel();
         let io = std::thread::Builder::new()
             .name("watermark-io".into())
             .spawn(move || {
-                while let Ok((data, reply)) = rx.recv_timeout(IDLE) {
+                while let Ok(data) = rx.recv_timeout(IDLE) {
                     let result = exchange(&mut input, &mut output, data);
                     let failed = result.is_err();
                     if reply.send(result).is_err() || failed {
@@ -89,6 +89,7 @@ impl Worker {
             })?;
         Ok(Self {
             jobs: Some(jobs),
+            replies,
             child,
             io: Some(io),
         })
@@ -128,11 +129,10 @@ impl Manager {
             return self.invoke(WATERMARK, data);
         }
         let mut slot = self.layers.session.0.lock().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut job = (data, tx);
+        let mut job = data;
         if let Some(worker) = slot.as_ref() {
             match worker.jobs.as_ref().unwrap().send(job) {
-                Ok(()) => return finish(&mut slot, rx),
+                Ok(()) => return finish(&mut slot),
                 Err(e) => job = e.0,
             }
         }
@@ -144,25 +144,45 @@ impl Manager {
             .send(job)
             .map_err(|_| error("无法启动水印插件"))?;
         *slot = Some(worker);
-        finish(&mut slot, rx)
+        finish(&mut slot)
     }
 }
 
-fn finish(slot: &mut Option<Worker>, rx: mpsc::Receiver<Result<Vec<u8>>>) -> Result<Vec<u8>> {
-    let result = rx
+fn finish(slot: &mut Option<Worker>) -> Result<Vec<u8>> {
+    let result = slot
+        .as_ref()
+        .unwrap()
+        .replies
         .recv_timeout(runtime::TIMEOUT)
         .map_err(|_| error("水印插件未响应"))
-        .and_then(|r| r);
+        .and_then(|r| {
+            r.map_err(|err| match err.kind() {
+                std::io::ErrorKind::InvalidData => error("水印插件响应格式无效"),
+                _ => err.into(),
+            })
+        });
     if result.is_err()
         && let Some(worker) = slot.take()
     {
         let _ = worker.child.lock().unwrap().kill();
     }
-    let raw = result?;
-    if let protocol::Reply::Failure(message) = protocol::parse(&raw)? {
-        return Err(error(message));
+    result
+}
+
+#[test]
+fn stream_rejects_invalid_frames_before_reading_the_body() {
+    for header in [
+        r#"{"type":"progress","percent":25,"bytes":0}"#,
+        r#"{"type":"layer","bytes":67108865}"#,
+        r#"{"type":"bgra","bytes":0}"#,
+        r#"{"type":"image","bytes":1}"#,
+        r#"{"type":"text","value":"ok","bytes":1}"#,
+    ] {
+        let mut frame = (header.len() as u32).to_le_bytes().to_vec();
+        frame.extend(header.as_bytes());
+        let err = exchange(&mut vec![], &mut frame.as_slice(), vec![0]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
-    Ok(raw)
 }
 
 #[cfg(all(test, st_channel = "dev"))]

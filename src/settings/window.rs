@@ -35,6 +35,7 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
+mod changelog;
 mod editor;
 mod paint;
 mod reorder;
@@ -128,7 +129,7 @@ pub enum Request {
     Plugin(crate::plugins::Command),
     DownloadConfirmed(Box<DownloadPrompt>),
     PluginImage(String),
-    ExtractWatermark,
+    ExtractImage(String),
     PluginSettings(String),
     CheckPlugin(ConfigAction),
     PluginToggle(String, bool),
@@ -175,7 +176,7 @@ impl Request {
             | Self::Plugin(_)
             | Self::DownloadConfirmed(_)
             | Self::PluginImage(_)
-            | Self::ExtractWatermark
+            | Self::ExtractImage(_)
             | Self::PluginSettings(_)
             | Self::CheckPlugin(_) => unreachable!(),
             Self::Toggle(id) => {
@@ -341,8 +342,8 @@ fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     let mut items = Vec::new();
     if p.tool.enabled && p.profile.category == Category::Extension {
         items.push(Item::new(1, "\u{eb9f}", "从图片运行…"));
-        if p.id == crate::plugins::WATERMARK {
-            items.push(Item::new(5, "\u{e721}", "提取隐藏水印…"));
+        if let Some(tools) = crate::plugins::image_tools(&p.id) {
+            items.push(Item::new(5, "\u{e721}", tools.menu));
         }
     }
     if !dev {
@@ -382,6 +383,7 @@ struct State {
     controls: Vec<(usize, HWND)>,
     choice_controls: RefCell<Vec<(usize, HWND)>>,
     page: Cell<Page>,
+    changelog: Cell<Option<changelog::Scroll>>,
     pointer_at_tab: Cell<Option<POINT>>,
     hovered: Cell<Option<usize>>,
     tips: RefCell<Tips>,
@@ -512,6 +514,7 @@ impl Window {
                 controls: Vec::new(),
                 choice_controls: RefCell::default(),
                 page: Cell::new(Page::General),
+                changelog: Cell::new(None),
                 pointer_at_tab: Cell::default(),
                 hovered: Cell::default(),
                 tips: RefCell::new(Tips::default()),
@@ -736,6 +739,10 @@ impl Window {
         matches!(self.0.page.get(), Page::Extensions | Page::Ocr)
     }
 
+    pub fn update_category(&self) -> Option<Category> {
+        self.0.update_category()
+    }
+
     pub fn confirm_updates(&self, items: Vec<DownloadPrompt>) -> Result<()> {
         if items.is_empty() || Some(items[0].profile.category) != self.0.update_category() {
             return Ok(());
@@ -800,7 +807,7 @@ impl Window {
         let (mut engines, plugins): (Vec<_>, _) = plugins
             .into_iter()
             .partition(|p| p.profile.category == Category::Ocr);
-        engines.sort_by_key(|p| !p.installed);
+        engines.sort_by_key(|p| (!p.installed, !p.update));
         self.0.engines.replace(engines);
         extensions::add_plugins(&mut items, plugins);
         extensions::sort_entries(&mut items, &s.toolbar_order);
@@ -876,7 +883,7 @@ impl State {
     }
 
     fn update_count(&self, category: Category) -> usize {
-        let available = |p: &&crate::plugins::Row| p.installed && p.update;
+        let available = |p: &&crate::plugins::Row| p.update;
         match category {
             Category::Extension => self
                 .items
@@ -970,6 +977,7 @@ impl State {
 
     fn navigate(&self, page: Page) -> Result<()> {
         self.stop_drag();
+        self.leave_changelog();
         let previous = self.page.replace(page);
         if previous != page {
             self.plugin_page.set(0);
@@ -1202,13 +1210,20 @@ impl State {
         if matches!(
             msg.message,
             WM_MOUSEMOVE | windows::Win32::UI::Controls::WM_MOUSELEAVE
-        ) && matches!(self.page.get(), Page::Extensions | Page::Ocr)
+        ) && matches!(self.page.get(), Page::Extensions | Page::Ocr | Page::About)
         {
             self.track_action(msg);
         }
         let code = msg.wParam.0 as u32;
         let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let tab = msg.message == WM_KEYDOWN && code == u32::from(VK_TAB.0);
+        if msg.message == WM_KEYDOWN
+            && self.changelog.get().is_some()
+            && (msg.hwnd == self.hwnd || unsafe { IsChild(self.hwnd, msg.hwnd).as_bool() })
+            && self.changelog_key(VIRTUAL_KEY(code as u16))?
+        {
+            return Ok(true);
+        }
         if msg.message == WM_KEYDOWN
             && code == u32::from(VK_ESCAPE.0)
             && self.prompt.borrow().is_some()
@@ -1377,7 +1392,9 @@ impl State {
         }
         if let updates::Status::Failed(reason) | updates::Status::Unavailable(reason) = &status
             && matches!(*self.update.borrow(), updates::Status::Downloading(_))
-            && (self.page.get() != Page::About || !unsafe { IsWindowVisible(self.hwnd).as_bool() })
+            && (self.page.get() != Page::About
+                || self.changelog.get().is_some()
+                || !unsafe { IsWindowVisible(self.hwnd).as_bool() })
         {
             let _ = self.send(Request::UpdateNotice(reason));
         }
@@ -1422,7 +1439,9 @@ impl State {
             1 if p.tool.enabled && p.profile.category == Category::Extension => {
                 Request::PluginImage(p.id)
             }
-            5 if p.tool.enabled && p.id == crate::plugins::WATERMARK => Request::ExtractWatermark,
+            5 if p.tool.enabled && crate::plugins::image_tools(&p.id).is_some() => {
+                Request::ExtractImage(p.id)
+            }
             2 if !dev && p.update => Request::Plugin(Command::Download(p.id)),
             3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
             4 if !dev && p.installed => {
@@ -1483,6 +1502,12 @@ impl State {
             self.feedback.take();
             self.discard_editor()?;
             return self.navigate(page);
+        }
+        if self.changelog.get().is_some() {
+            return match id {
+                BACK | 2 => self.show_changelog(false),
+                _ => Ok(()),
+            };
         }
         if self.editor.borrow().is_some() {
             return self.editor_command(id);
@@ -1600,10 +1625,7 @@ impl State {
                 return Ok(());
             }
             CHECK_APP => return self.check_update(UpdateTask::Check),
-            CHANGELOG => {
-                crate::popup::dialog::changelog(self.hwnd);
-                return Ok(());
-            }
+            CHANGELOG if self.page.get() == Page::About => return self.show_changelog(true),
             REPOSITORY => {
                 self.open_web_page(updates::REPOSITORY);
                 return Ok(());
@@ -1817,6 +1839,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
         let result = match msg {
+            WM_MOUSEWHEEL if state.changelog.get().is_some() => {
+                state.scroll_notes(-((wp.0 >> 16) as i16 as f32) * 72. / WHEEL_DELTA as f32)
+            }
+            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if state.changelog.get().is_some() => {
+                state.changelog_pointer(msg, lp)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if state.changelog.get().is_some() => {
+                state.stop_changelog_drag();
+                Ok(())
+            }
             WM_GRIP => state.start_drag(wp.0, lp),
             WM_MOUSEMOVE | WM_LBUTTONUP if state.drag.get().is_some() => {
                 state.move_drag(lp, msg == WM_LBUTTONUP)
@@ -1846,6 +1878,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
                 state.tips.borrow_mut().clear(hwnd);
+                state.stop_changelog_drag();
                 let dragging = state.stop_drag();
                 if state.recording.take().is_some() || dragging {
                     state.refresh()
@@ -2406,6 +2439,60 @@ mod tests {
         assert_eq!(center(PLUGIN + 3 * pick + 1)?, middle);
         assert!(((middle - center(CONFIGURE + pick)?) - (right - middle)).abs() <= 1);
         assert_eq!(center(CONFIGURE + index("st.translate"))?, middle);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_packages_offer_update_without_exposing_run_controls() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        let mut rows = catalog_rows();
+        rows[1].version = semver::Version::new(1, 0, 1);
+        rows[0].update = true;
+        rows[1].update = true;
+        for row in &mut rows[2..] {
+            row.installed = true;
+        }
+        panel.set_update_state(false, true, None);
+        let visible =
+            |id| unsafe { GetWindowLongW(state.control(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        for (page, idx, image) in [
+            (Page::Extensions, 1, "legacy-extension.png"),
+            (Page::Ocr, 0, "legacy-ocr.png"),
+        ] {
+            state.page.set(page);
+            let row = &rows[idx];
+            let message = format!("{}版本过旧，请更新后使用", row.name);
+            panel.sync_with_plugins(&Settings::default(), None, rows.clone(), &message)?;
+            assert_eq!(state.update_count(row.profile.category), 1);
+            let index = state
+                .plugin_rows
+                .borrow()
+                .iter()
+                .position(|p| p.as_ref().is_some_and(|p| p.id == row.id))
+                .unwrap();
+            let id = PLUGIN + 3 * index;
+            assert!(visible(id) && visible(UPDATE_ALL));
+            assert_eq!(
+                control_text(state.control(id)),
+                format!("更新 {}", row.name)
+            );
+            assert!(!visible(id + 1) && !visible(id + 2));
+            assert!(!visible(OCR_ENGINE + index));
+            if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(dir).join(image).into_os_string(),
+                );
+            }
+            state.command(id, 0)?;
+            assert_eq!(
+                panel.next_request(),
+                Some(Request::Plugin(crate::plugins::Command::Download(
+                    row.id.clone()
+                )))
+            );
+        }
         Ok(())
     }
 
@@ -3401,6 +3488,16 @@ mod tests {
                 assert_eq!(GetTextColor(dc), crate::popup::color(theme.text));
                 assert_eq!(GetBkColor(dc), crate::popup::color(theme.bg));
                 let _ = RestoreDC(dc, saved);
+                let preview = |name: &str| {
+                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                        let path =
+                            std::path::PathBuf::from(dir).join(format!("{name}{suffix}.png"));
+                        export_preview(
+                            panel.0.surface.borrow().as_ref().unwrap(),
+                            path.into_os_string(),
+                        );
+                    }
+                };
                 for (i, name) in [
                     "settings",
                     "hotkeys",
@@ -3418,15 +3515,66 @@ mod tests {
                         assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
                     }
                     assert!(panel.next_request().is_none());
-                    if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
-                        let path =
-                            std::path::PathBuf::from(dir).join(format!("{name}{suffix}.png"));
-                        export_preview(
-                            panel.0.surface.borrow().as_ref().unwrap(),
-                            path.into_os_string(),
-                        );
-                    }
+                    preview(name);
                 }
+                let key = |key: VIRTUAL_KEY| {
+                    assert!(panel.handle_key(&MSG {
+                        hwnd: control(BACK),
+                        message: WM_KEYDOWN,
+                        wParam: WPARAM(key.0 as usize),
+                        ..Default::default()
+                    }));
+                };
+                click(CHANGELOG);
+                assert!(panel.0.page.get() == Page::About);
+                assert!(visible(BACK));
+                for id in [CHANGELOG, REPOSITORY, CHECK_APP, DOWNLOAD_APP] {
+                    assert!(!visible(id));
+                }
+                let scroll = || panel.0.changelog.get().unwrap();
+                assert!(scroll().limit > 0.);
+                assert_eq!(scroll().offset, 0.);
+                preview("changelog");
+                SendMessageW(
+                    control(BACK),
+                    WM_MOUSEWHEEL,
+                    Some(WPARAM((-120i16 as u16 as usize) << 16)),
+                    None,
+                );
+                assert!(scroll().offset > 0.);
+                key(VK_END);
+                key(VK_DOWN);
+                assert_eq!(scroll().offset, scroll().limit);
+                preview("changelog-bottom");
+                key(VK_PRIOR);
+                assert!(scroll().offset < scroll().limit);
+                key(VK_HOME);
+                assert_eq!(scroll().offset, 0.);
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect)?;
+                let px = |v: f32| (v * rect.right as f32 / WIDTH as f32).round() as isize;
+                let pointer = |message, y| {
+                    let coords = LPARAM((px(y) << 16) | px(changelog::TRACK));
+                    SendMessageW(hwnd, message, None, Some(coords));
+                };
+                pointer(WM_LBUTTONDOWN, changelog::TOP + 8.);
+                assert_eq!(GetCapture(), hwnd);
+                pointer(WM_MOUSEMOVE, changelog::TOP + changelog::HEIGHT);
+                assert_eq!(scroll().offset, scroll().limit);
+                pointer(WM_LBUTTONUP, changelog::TOP + changelog::HEIGHT);
+                assert_ne!(GetCapture(), hwnd);
+                key(VK_ESCAPE);
+                assert!(visible(CHANGELOG) && !visible(BACK));
+                click(CHANGELOG);
+                key(VK_NEXT);
+                click(BACK);
+                assert!(visible(REPOSITORY) && !visible(BACK));
+                click(CHANGELOG);
+                assert_eq!(scroll().offset, 0.);
+                click(NAV);
+                click(NAV + Page::About as usize);
+                assert!(panel.0.changelog.get().is_none());
+                assert!(visible(CHANGELOG));
             }
             assert_eq!(
                 control_text(control(REPOSITORY)),
@@ -3505,8 +3653,15 @@ mod tests {
                         assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
                         preview("progress");
                     }
+                    if name == "signed" {
+                        click(CHANGELOG);
+                    }
                     tx.send(status).unwrap();
                     SendMessageW(hwnd, WM_UPDATE_READY, None, None);
+                    if name == "signed" {
+                        assert!(!visible(CHECK_APP) && !visible(DOWNLOAD_APP));
+                        click(BACK);
+                    }
                     assert_eq!(panel.busy_for_setup(), name == "ready");
                     assert_eq!(visible(CHECK_APP), name != "ready");
                     assert_eq!(visible(DOWNLOAD_APP), action.is_some());

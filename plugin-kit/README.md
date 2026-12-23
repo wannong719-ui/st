@@ -36,7 +36,7 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 
 | 测试 | 验证范围 |
 | --- | --- |
-| `signed_watermark_offline` | 无目录时验证水印包签名、默认五点分布、保存设置、四角署名、自动添加开关、单开关模式迁移及隐藏图案提取 |
+| `signed_watermark_offline` | 无目录时验证水印包签名、默认五点分布、保存设置、四角署名、自动添加开关、单开关模式迁移、临时预览与隐藏图案提取 |
 | `signed_plugin_lifecycle` | 二维码插件下载安装、执行、拒绝篡改、升级、回退和卸载 |
 | `offline_installed_plugins` | 无网络、缓存丢失或损坏时加载四个本地包，读取配置并运行 OCR 和二维码识别 |
 | `signed_ocr_translation` | 翻译设置、手动获取模型、测试连接、输入翻译和语种回传，使用本地模拟服务 |
@@ -64,6 +64,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 - 消息头上限为 64 KiB，其中 `settings` 对象最多 32 KiB。图片输入使用 PNG 正文，最多 64 MiB。`layout` 响应的 JSON 正文最多 2 MiB。
 - 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，因此图片插件要求 ST v0.6.1 或以上版本。
+- 图片预览复用同一套编辑器，草稿和导出结果分开保存。水印的排版、临时显示样式和隐藏图案提取由插件负责，主程序只向已授权的水印插件开放自动处理和图层操作。已发布的水印 v0.1.0 使用兼容路径。详见 [v3 图片请求](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)。
 - 所有扩展共用同一套设置表单。按顺序在 `settings.json` 声明字段，ST 自动处理分组、开关并排、菜单、色块、点位网格和条件显示。`max_length`、`integer_range` 和 `require_one` 分别限制文本长度、整数范围和一组开关中至少开启一项。参考 `st-plugins/docs/v3/manifest.md` 和 `st-plugins/plugins/watermark/settings.json`，使用现有控件无需为插件编写新的设置窗口。
 - 本地图片处理插件可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
 - `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
@@ -87,7 +88,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 ### 升级与离线加载
 
 - 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.1/index.json` 和 `v3.1/index.sig`（v0.6.0 继续使用只含文本输出插件的 `v3/`）。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
-- 新宿主只识别旧签名包的身份以提示「需要更新插件」。旧包不会出现在可运行列表中，也不会参与自动更新。用户从相应页面手动下载同 ID 的 v3 包即可，原有排序、开关和引擎选择保持不变。
+- 宿主只读取旧签名包的清单，不运行旧代码。同 ID、同类别且版本更高的兼容包可通过单项更新、全部更新或已开启的自动更新安装。保留原有排序、开关和引擎选择。
 - 仓库不可用、插件下架或缓存损坏时，ST 仍从本地签名包加载兼容插件。AI 翻译仍需连接用户配置的服务。
 
 ### 首次发布 v3

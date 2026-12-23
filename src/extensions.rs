@@ -177,7 +177,8 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
             active: row.installed && row.tool.enabled,
             pinned: row.tool.pinned,
             pinnable: true,
-            installed: row.installed,
+            // Legacy packages belong with disabled extensions until updated.
+            installed: row.installed || row.update,
             plugin: Some(row),
         };
         entries.push(e);

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use windows::core::Result;
 
-const HEADER: usize = 65536;
+pub(super) const HEADER: usize = 65536;
 const BODY: usize = 64 * 1024 * 1024;
 const LAYOUT: usize = 2 * 1024 * 1024;
 pub(super) const MAX_INPUT: usize = 4 + HEADER + BODY;
@@ -190,6 +190,20 @@ pub(super) enum Reply<'a> {
     None,
     Options(Vec<String>),
     Failure(String),
+}
+
+// A persistent process cannot use EOF to delimit its response. Check
+// the same strict v3 header before allocating or reading any body bytes.
+pub(super) fn stream_size(header: &[u8]) -> Option<usize> {
+    match serde_json::from_slice::<Header>(header).ok()? {
+        Header::Image { bytes, .. } | Header::Bgra { bytes } | Header::Layer { bytes }
+            if (1..=BODY).contains(&bytes) =>
+        {
+            Some(bytes)
+        }
+        Header::Text { bytes: 0, .. } | Header::Error { bytes: 0, .. } => Some(0),
+        _ => None,
+    }
 }
 
 pub(super) fn parse(mut raw: &[u8]) -> Result<Reply<'_>> {

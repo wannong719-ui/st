@@ -48,10 +48,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     rc::Rc,
-    sync::{
-        Arc,
-        mpsc::{Receiver, channel},
-    },
+    sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 use windows::{
@@ -161,7 +158,7 @@ enum HostEvent {
     TranslateClipboard,
     TranslateOcr(ocr::TranslationRequest),
     ConfigurePlugin(String),
-    ExtractWatermark(Arc<Frame>),
+    ExtractImage(&'static str, Arc<Frame>),
     RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
     RetryTranslation(ocr::PluginWindow, Arc<Frame>),
     #[cfg(feature = "legacy-tools")]
@@ -462,9 +459,58 @@ struct App {
     pin_backup_ready: bool,
 }
 
+// Each background task publishes exactly one result. Several tasks share
+// WM_PLUGIN_READY, so an unrelated completion must never block the UI.
 struct Pending<T> {
-    receiver: Receiver<Result<T>>,
+    result: Arc<Mutex<Option<Result<T>>>>,
     worker: JoinHandle<()>,
+}
+
+// Keep Windows thread creation independent of the task's result type.
+#[inline(never)]
+fn spawn_task(name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(work)
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn start(
+        name: &str,
+        notify: Option<(HWND, u32, isize)>,
+        job: Box<dyn FnOnce() -> Result<T> + Send>,
+    ) -> std::io::Result<Self> {
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::downgrade(&result);
+        let notify = notify.map(|(hwnd, msg, id)| (hwnd.0 as usize, msg, id));
+        let worker = spawn_task(
+            name,
+            Box::new(move || {
+                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .unwrap_or_else(|_| Err(Error::new(E_FAIL, "后台任务意外中止")));
+                if let Some(slot) = slot.upgrade() {
+                    *slot.lock().unwrap() = Some(output);
+                    if let Some((host, msg, id)) = notify {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(host as _)), msg, WPARAM(0), LPARAM(id));
+                        }
+                    }
+                }
+            }),
+        )?;
+        Ok(Self { result, worker })
+    }
+
+    fn take_result(&self) -> Option<Result<T>> {
+        self.result.lock().unwrap().take()
+    }
+
+    fn finish(self) -> Result<T> {
+        let _ = self.worker.join();
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err(Error::new(E_FAIL, "后台任务意外中止")))
+    }
 }
 
 struct OcrJob {
@@ -509,24 +555,11 @@ fn spawn_capture(
     fullscreen: bool,
     previous: Option<RECT>,
 ) -> std::io::Result<Pending<CaptureScene>> {
-    let (sender, receiver) = channel();
-    let host = hwnd.0 as usize;
-    let worker = std::thread::Builder::new()
-        .name("desktop-capture".into())
-        .spawn(move || {
-            let result = capture_scene(monitor, fullscreen, previous);
-            if sender.send(result).is_ok() {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(host as *mut _)),
-                        WM_CAPTURE_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        })?;
-    Ok(Pending { receiver, worker })
+    Pending::start(
+        "desktop-capture",
+        Some((hwnd, WM_CAPTURE_READY, 0)),
+        Box::new(move || capture_scene(monitor, fullscreen, previous)),
+    )
 }
 
 impl App {
@@ -773,7 +806,7 @@ impl App {
                         }
                         #[cfg(feature = "legacy-tools")]
                         HostEvent::TranslateClipboard => self.translate_clipboard(),
-                        HostEvent::ExtractWatermark(frame) => self.extract_watermark(frame),
+                        HostEvent::ExtractImage(id, frame) => self.extract_image(id, frame),
                         HostEvent::ConfigurePlugin(id) => {
                             self.plugin_task(
                                 PluginActivity::Background,
@@ -958,10 +991,7 @@ impl App {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let Ok(result) = pending.receiver.recv() else {
-            return;
-        };
-        let _ = pending.worker.join();
+        let result = pending.finish();
         match result.and_then(|scene| {
             // The frozen desktop already includes the history panel.
             self.history_window = None;
@@ -1058,24 +1088,14 @@ impl App {
                 let region = image.bounds;
                 let session = recording::Session::new(self.instance, self.hwnd, region)?;
                 let control = session.control.clone();
-                let (sender, receiver) = channel();
-                let host = self.hwnd.0 as usize;
-                let worker = std::thread::Builder::new()
-                    .name("desktop-recording".to_owned())
-                    .spawn(move || {
-                        if sender.send(recording::record(region, &control)).is_ok() {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(host as *mut _)),
-                                    WM_RECORD_READY,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    })
-                    .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-                self.pending_recording = Some(Pending { receiver, worker });
+                self.pending_recording = Some(
+                    Pending::start(
+                        "desktop-recording",
+                        Some((self.hwnd, WM_RECORD_READY, 0)),
+                        Box::new(move || recording::record(region, &control)),
+                    )
+                    .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
+                );
                 Ok(Some(session))
             });
             match result {
@@ -1116,22 +1136,23 @@ impl App {
                 return Ok(false);
             };
             if matches!(action, COPY_SELECTION | SAVE_SELECTION | PIN_SELECTION)
-                && let Some(values) = self.plugins.auto_watermark(&self.options.borrow())?
+                && let Some(effect) = self.plugins.automatic_image(&self.options.borrow())?
             {
                 if self.pending_plugin.is_some() {
                     return Err(Error::new(E_FAIL, "正在处理其他插件任务，请稍后再试"));
                 }
                 let original = Arc::new(image);
                 let source = original.clone();
+                let activity = PluginActivity::Row(effect.id.into(), effect.activity);
                 let task = self
                     .spawn_plugin_task(move |manager| {
-                        let output = manager.apply_watermark(&source, &values)?;
+                        let output = manager.render_image(effect.id, &source, &effect.values)?;
                         Ok(plugins::Outcome::Image(String::new(), output, None))
                     })
-                    .ok_or_else(|| Error::new(E_FAIL, "无法启动自动水印，已取消输出"))?;
+                    .ok_or_else(|| Error::new(E_FAIL, "无法启动图片处理插件，已取消输出"))?;
                 self.pending_plugin = Some(PluginJob {
                     task,
-                    activity: PluginActivity::Row(plugins::WATERMARK.into(), "正在添加水印…"),
+                    activity,
                     editor_owner: None,
                     comparison: None,
                 });
@@ -1142,29 +1163,8 @@ impl App {
                 return Ok(false);
             }
             match action {
-                COPY_SELECTION => {
-                    clipboard::copy_image(self.hwnd, &image)?;
-                    self.record_history(&image, "复制");
-                    Ok(true)
-                }
-                SAVE_SELECTION => {
-                    let options = self.options.borrow().clone();
-                    let saved = output::save_image(
-                        overlay.hwnd(),
-                        &image,
-                        options.format,
-                        &options.save_directory,
-                    )?;
-                    if saved {
-                        self.record_history(&image, "保存");
-                    }
-                    Ok(saved)
-                }
-                PIN_SELECTION => {
-                    let pin =
-                        pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
-                    let _ = pin::with_frame(pin, |image| self.record_history(image, "贴图"));
-                    Ok(true)
+                COPY_SELECTION | SAVE_SELECTION | PIN_SELECTION => {
+                    self.output_selection(overlay.hwnd(), action, image, None)
                 }
                 overlay::PLUGIN_SELECTION => {
                     let id = overlay
@@ -1190,6 +1190,42 @@ impl App {
         }
     }
 
+    // For automatic effects history keeps the clean capture. Without an
+    // effect the pin owns that frame, so borrow it after the move.
+    fn output_selection(
+        &mut self,
+        owner: HWND,
+        action: usize,
+        image: Frame,
+        original: Option<&Frame>,
+    ) -> Result<bool> {
+        let source = match action {
+            COPY_SELECTION => {
+                clipboard::copy_image(self.hwnd, &image)?;
+                "复制"
+            }
+            SAVE_SELECTION => {
+                let options = self.options.borrow().clone();
+                if !output::save_image(owner, &image, options.format, &options.save_directory)? {
+                    return Ok(false);
+                }
+                "保存"
+            }
+            PIN_SELECTION => {
+                let pin = pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
+                if let Some(frame) = original {
+                    self.record_history(frame, "贴图");
+                } else {
+                    let _ = pin::with_frame(pin, |frame| self.record_history(frame, "贴图"));
+                }
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        self.record_history(original.unwrap_or(&image), source);
+        Ok(true)
+    }
+
     fn finish_auto_output(
         &mut self,
         action: usize,
@@ -1208,34 +1244,14 @@ impl App {
         }
         let result = (|| -> Result<bool> {
             let plugins::Outcome::Image(_, image, _) = outcome? else {
-                return Err(Error::new(E_FAIL, "未收到水印图片"));
+                return Err(Error::new(E_FAIL, "未收到处理后的图片"));
             };
-            let source = match action {
-                COPY_SELECTION => {
-                    clipboard::copy_image(self.hwnd, &image)?;
-                    "复制"
-                }
-                SAVE_SELECTION => {
-                    let options = self.options.borrow().clone();
-                    if !output::save_image(owner, &image, options.format, &options.save_directory)?
-                    {
-                        return Ok(false);
-                    }
-                    "保存"
-                }
-                PIN_SELECTION => {
-                    pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
-                    "贴图"
-                }
-                _ => return Ok(false),
-            };
-            self.record_history(original, source);
-            Ok(true)
+            self.output_selection(owner, action, image, Some(original))
         })();
         if !matches!(result, Ok(true)) {
             let _ = overlay.focus();
             if let Err(e) = result {
-                report_error(Some(owner), "自动水印未完成，未输出截图", &e);
+                report_error(Some(owner), "图片处理失败，未输出截图", &e);
             }
             self.overlay = Some(overlay);
         }
@@ -1291,25 +1307,13 @@ impl App {
         }
         if action == scroll_capture::ADD {
             let region = scroll.region();
-            let (sender, receiver) = channel();
-            let host = self.hwnd.0 as usize;
             scroll.hide();
-            match std::thread::Builder::new()
-                .name("scroll-capture".into())
-                .spawn(move || {
-                    let result = scroll_capture::capture_region(region);
-                    if sender.send(result).is_ok() {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(host as *mut _)),
-                                WM_SCROLL_READY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                }) {
-                Ok(worker) => self.pending_scroll = Some(Pending { receiver, worker }),
+            match Pending::start(
+                "scroll-capture",
+                Some((self.hwnd, WM_SCROLL_READY, 0)),
+                Box::new(move || scroll_capture::capture_region(region)),
+            ) {
+                Ok(task) => self.pending_scroll = Some(task),
                 Err(error) => {
                     scroll.show();
                     report_error(
@@ -1358,14 +1362,11 @@ impl App {
         let Some(pending) = self.pending_scroll.take() else {
             return;
         };
-        let result = pending.receiver.recv().ok();
-        let _ = pending.worker.join();
+        let result = pending.finish();
         let Some(scroll) = self.scroll.as_mut() else {
             return;
         };
-        if let Some(result) = result
-            && let Err(error) = result.and_then(|frame| scroll.append(frame))
-        {
+        if let Err(error) = result.and_then(|frame| scroll.append(frame)) {
             report_error(Some(scroll.hwnd()), "追加截图失败", &error);
         }
         scroll.show();
@@ -1405,14 +1406,13 @@ impl App {
         let Some(pending) = self.pending_recording.take() else {
             return;
         };
-        let result = pending.receiver.recv();
-        let _ = pending.worker.join();
+        let result = pending.finish();
         let Some(session) = &mut self.recording else {
             return;
         };
         match result {
-            Ok(Ok(Some(bytes))) => session.complete(bytes),
-            Ok(Err(error)) => {
+            Ok(Some(bytes)) => session.complete(bytes),
+            Err(error) => {
                 report_error(Some(session.hwnd()), "录屏失败", &error);
                 self.recording = None;
             }
@@ -1729,24 +1729,14 @@ impl App {
             translation::COPY => window.copy(),
             translation::RUN if self.pending_translation.is_none() => {
                 window.request().and_then(|request| {
-                    let (sender, receiver) = channel();
-                    let host = self.hwnd.0 as usize;
-                    let worker = std::thread::Builder::new()
-                        .name("text-translation".to_owned())
-                        .spawn(move || {
-                            if sender.send(request.run()).is_ok() {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(host as *mut _)),
-                                        WM_TRANSLATION_READY,
-                                        WPARAM(0),
-                                        LPARAM(id),
-                                    );
-                                }
-                            }
-                        })
-                        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-                    self.pending_translation = Some(Pending { receiver, worker });
+                    self.pending_translation = Some(
+                        Pending::start(
+                            "text-translation",
+                            Some((self.hwnd, WM_TRANSLATION_READY, id)),
+                            Box::new(move || request.run()),
+                        )
+                        .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
+                    );
                     window.set_output("正在翻译…")
                 })
             }
@@ -1762,17 +1752,14 @@ impl App {
         let Some(pending) = self.pending_translation.take() else {
             return;
         };
-        let result = pending.receiver.recv();
-        let _ = pending.worker.join();
+        let result = pending.finish();
         let Some(window) = &self.translation_window else {
             return;
         };
         if window.hwnd().0 as isize != id {
             return;
         }
-        if let Ok(result) = result
-            && let Err(error) = result.and_then(|text| window.set_output(&text))
-        {
+        if let Err(error) = result.and_then(|text| window.set_output(&text)) {
             let _ = window.set_output("");
             report_error(Some(window.hwnd()), "翻译失败", &error);
         }
@@ -1782,11 +1769,7 @@ impl App {
         let Some(OcrJob { task, window }) = self.pending_ocr.take() else {
             return;
         };
-        let result = task
-            .receiver
-            .recv()
-            .unwrap_or_else(|_| Err(Error::new(E_FAIL, "识别任务已中止")));
-        let _ = task.worker.join();
+        let result = task.finish();
         if let Some(window) = window {
             let display = match result {
                 Ok(text) => window.text_result(&text),
@@ -1945,34 +1928,14 @@ impl App {
         }
     }
 
-    fn extract_watermark(&mut self, frame: Arc<Frame>) {
-        if !self
-            .plugins
-            .enabled(plugins::WATERMARK, &self.options.borrow())
-            || self.pending_plugin.is_some()
-        {
-            self.notify("请启用水印插件并等待当前插件任务完成");
+    fn extract_image(&mut self, id: &str, frame: Arc<Frame>) {
+        let Some(tools) = plugins::image_tools(id) else {
             return;
-        }
-        let view = ocr::View::plain(self.options.borrow().appearance.light());
-        match ocr::PluginWindow::open(
-            self.instance,
-            self.hwnd,
-            "提取隐藏水印",
-            "正在读取原图中的隐藏水印…",
-            view,
-        ) {
-            Ok(window) => {
-                self.plugin_task(
-                    PluginActivity::Row(plugins::WATERMARK.into(), "提取中…"),
-                    "正在提取隐藏水印…",
-                    move |manager| manager.extract_watermark(&frame),
-                );
-                if self.pending_plugin.is_some() {
-                    self.plugin_window = Some(window);
-                }
-            }
-            Err(e) => report_error(Some(self.hwnd), "提取隐藏水印失败", &e),
+        };
+        if let Err(e) = self.run_plugin_window(id, tools.progress, None, move |manager| {
+            tools.extract_image(&manager, &frame)
+        }) {
+            report_error(Some(self.hwnd), "提取失败", &e);
         }
     }
 
@@ -2147,20 +2110,7 @@ impl App {
         message: u32,
         job: Box<dyn FnOnce() -> Result<T> + Send>,
     ) -> std::io::Result<Pending<T>> {
-        let (sender, receiver) = channel();
-        let host = self.hwnd.0 as usize;
-        let worker = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    .unwrap_or_else(|_| Err(Error::new(E_FAIL, "后台任务意外中止")));
-                if sender.send(result).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(host as _)), message, WPARAM(0), LPARAM(0));
-                    }
-                }
-            })?;
-        Ok(Pending { receiver, worker })
+        Pending::start(name, Some((self.hwnd, message, 0)), job)
     }
 
     fn refresh_catalog(&mut self) {
@@ -2188,7 +2138,7 @@ impl App {
         let Some(task) = &self.pending_catalog else {
             return;
         };
-        let Ok(result) = task.receiver.try_recv() else {
+        let Some(result) = task.take_result() else {
             return;
         };
         self.pending_catalog = None;
@@ -2212,7 +2162,7 @@ impl App {
         let Some(pending) = self.pending_plugin.as_ref() else {
             return;
         };
-        let Ok(outcome) = pending.task.receiver.try_recv() else {
+        let Some(outcome) = pending.task.take_result() else {
             return;
         };
         let pending = self.pending_plugin.take().unwrap();
@@ -2424,7 +2374,9 @@ impl App {
             .plugin_updates
             .status()
             .filter(|_| !window.editing_plugin());
-        let notice = self.plugins.migration_notice();
+        let notice = window
+            .update_category()
+            .and_then(|category| self.plugins.migration_notice(category));
         if let Err(e) = window.sync_with_plugins(
             &self.options.borrow(),
             self.history.as_ref().map(history::History::usage),
@@ -2626,13 +2578,10 @@ impl App {
                 }
                 return;
             }
-            Request::ExtractWatermark => {
-                if self
-                    .plugins
-                    .enabled(plugins::WATERMARK, &self.options.borrow())
-                {
+            Request::ExtractImage(id) => {
+                if self.plugins.enabled(&id, &self.options.borrow()) {
                     match output::open_image(hwnd) {
-                        Ok(Some(frame)) => self.extract_watermark(Arc::new(frame)),
+                        Ok(Some(frame)) => self.extract_image(&id, Arc::new(frame)),
                         Ok(None) => {}
                         Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
                     }
@@ -3261,6 +3210,30 @@ mod tray_tests {
     use super::*;
 
     #[test]
+    fn background_results_are_independent_and_taken_once() -> Result<()> {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let gate = barrier.clone();
+        let slow = Pending::start(
+            "slow",
+            None,
+            Box::new(move || {
+                gate.wait();
+                Ok(7)
+            }),
+        )?;
+        let fast = Pending::start("fast", None, Box::new(|| Ok(3)))?;
+        assert_eq!(fast.finish()?, 3);
+        assert!(slow.take_result().is_none());
+        barrier.wait();
+        while !slow.worker.is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(slow.take_result().unwrap()?, 7);
+        assert!(slow.take_result().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn history_hotkey_dispatches_to_the_history_panel() -> Result<()> {
         let hwnd = menu_host()?;
         unsafe {
@@ -3319,8 +3292,7 @@ mod tray_tests {
             let Some(Ok(task)) = MenuCapture::take_task() else {
                 panic!("menu did not hand off the capture");
             };
-            let scene = task.receiver.recv().unwrap()?;
-            task.worker.join().unwrap();
+            let scene = task.finish()?;
             // A focus change can dismiss the popup during capture. Mirror
             // App::run by dispatching any completion still in the host queue.
             let mut msg = MSG::default();
