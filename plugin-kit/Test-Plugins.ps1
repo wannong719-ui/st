@@ -52,7 +52,8 @@ try {
     [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
         [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
     # Test a signed image-producing plugin independently of the text-only v0.6.0 catalog.
-    $sample = Get-PluginRelease 'watermark-v0.1.0'
+    # Test a post-0.1.0 package with plugin-rendered previews.
+    $sample = Get-PluginRelease 'watermark-v0.1.1'
     $sample.File = 'st.watermark.stplugin'
     $null = New-PluginPackage $sample "$plugins/plugins/watermark/target/debug/st-watermark.exe" $store $rsa
     foreach ($test in 'signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {

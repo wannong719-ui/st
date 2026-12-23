@@ -217,10 +217,7 @@ impl Window {
 
     fn populate(&mut self, history: &History, selected: Option<usize>) -> Result<()> {
         unsafe {
-            let len = GetWindowTextLengthW(self.search).max(0) as usize;
-            let mut buffer = vec![0; len + 1];
-            let len = GetWindowTextW(self.search, &mut buffer).max(0) as usize;
-            let query = String::from_utf16_lossy(&buffer[..len])
+            let query = crate::popup::control_text(self.search)
                 .trim()
                 .to_lowercase();
             let top = SendMessageW(self.list, LB_GETTOPINDEX, None, None);

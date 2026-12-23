@@ -94,7 +94,27 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     let prompt = before.download_prompt(PADDLE).unwrap();
     assert!(prompt.activates_engine());
     let mut old_install = before.clone();
-    old_install.incompatible.insert(PADDLE.into());
+    old_install.incompatible.insert(
+        PADDLE.into(),
+        package::Legacy {
+            id: PADDLE.into(),
+            name: "PaddleOCR".into(),
+            api_version: 1,
+            category: Some(Category::Ocr),
+            version: Version::new(0, 0, 1),
+            default_enabled: Some(true),
+        },
+    );
+    let migration = old_install.download_prompt(PADDLE).unwrap();
+    assert!(!migration.activates_engine());
+    assert_eq!(migration.current, Some(Version::new(0, 0, 1)));
+    assert_eq!(old_install.updates(Category::Ocr, true), [migration]);
+    assert!(old_install.updates(Category::Extension, false).is_empty());
+    assert!(old_install.migration_notice(Category::Extension).is_none());
+    let mut mismatch = old_install.clone();
+    mismatch.catalog.get_mut(PADDLE).unwrap().manifest.category = Some(Category::Extension);
+    assert!(mismatch.download_prompt(PADDLE).is_none());
+    assert!(mismatch.rows(&Settings::default()).is_empty());
     let mut replacement = before.clone();
     replacement
         .installed
@@ -1044,15 +1064,109 @@ fn old_signed_packages_need_replacement() -> Result<()> {
     let mgr = Manager::at(&dir)?;
     assert!(mgr.installed.is_empty() && mgr.backups.is_empty());
     assert_eq!(mgr.incompatible.len(), 4);
-    assert!(mgr.migration_notice().unwrap().contains("需要更新插件"));
+    assert!(
+        mgr.migration_notice(Category::Extension)
+            .unwrap()
+            .contains("版本过旧")
+    );
     let settings = Settings::default();
     assert!(mgr.shortcuts(&settings).is_empty());
     assert_eq!(mgr.recognition(&settings), Recognition::Windows);
-    for id in &mgr.incompatible {
+    for id in mgr.incompatible.keys() {
         let path = dir.join(format!("{id}.stplugin"));
         assert!(package::inspect(&fs::read(path)?, None).is_err());
         assert!(!mgr.configurable(id));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run alone with ST_OLD_PLUGIN_STORE and ST_OFFLINE_FIXTURE, no plugin execution"]
+fn migrate_signed_packages_offline() -> Result<()> {
+    let old = PathBuf::from(std::env::var_os("ST_OLD_PLUGIN_STORE").unwrap());
+    let fixture = PathBuf::from(std::env::var_os("ST_OFFLINE_FIXTURE").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    for id in Manager::at(&old)?.incompatible.keys() {
+        let file = format!("{id}.stplugin");
+        fs::copy(old.join(&file), dir.join(file))?;
+    }
+    let mut manager = Manager::at(&dir)?;
+    assert!(manager.updates(Category::Extension, true).is_empty());
+    fs::copy(fixture.join("catalog-v3.dat"), dir.join("catalog-v3.dat"))?;
+    manager = Manager::at(&dir)?;
+    let mut prefs = Settings {
+        toolbar_order: vec!["st.qrcode".into(), "ocr".into(), "st.textpick".into()],
+        ocr_engine: crate::settings::OcrEngine::plugin(PADDLE),
+        ..Default::default()
+    };
+    prefs.plugins.insert(
+        "st.translate".into(),
+        Tool {
+            enabled: false,
+            pinned: false,
+        },
+    );
+    assert!(manager.shortcuts(&prefs).is_empty());
+    assert_eq!(
+        manager
+            .rows(&prefs)
+            .iter()
+            .filter(|r| r.update && !r.installed)
+            .count(),
+        4
+    );
+    for (category, count) in [(Category::Extension, 3), (Category::Ocr, 1)] {
+        let plan = manager.updates(category, true);
+        assert_eq!(plan.len(), count);
+        assert_eq!(plan, manager.updates(category, false));
+        for prompt in plan {
+            let file = format!("{}.stplugin", prompt.id);
+            let path = dir.join(&file);
+            let bytes = fs::read(fixture.join("plugins").join(&file))?;
+            assert_eq!(
+                prompt.current.as_ref(),
+                Some(&manager.incompatible[&prompt.id].version)
+            );
+            assert_eq!(manager.download_prompt(&prompt.id).as_ref(), Some(&prompt));
+            assert!(manager.clone().apply_update(&prompt, vec![0]).is_err());
+            assert_eq!(fs::read(&path)?, fs::read(old.join(&file))?);
+            let outcome = if prompt.id == "st.qrcode" {
+                manager
+                    .clone()
+                    .apply(&dir, Command::Download(prompt.id.clone()), |_, _, _| {
+                        Ok(bytes.clone())
+                    })?
+            } else {
+                manager.clone().apply_update(&prompt, bytes)?
+            };
+            let Outcome::Updated(updated, _) = outcome else {
+                panic!()
+            };
+            assert!(updated.install_settings(&manager, &prefs).is_none());
+            assert!(!path.with_extension("backup").exists());
+            manager = Manager::at(&dir)?;
+            assert_eq!(manager.installed[&prompt.id].version, prompt.version);
+            assert!(manager.download_prompt(&prompt.id).is_none());
+        }
+        assert!(manager.migration_notice(category).is_none());
+        assert!(manager.updates(category, true).is_empty());
+    }
+    assert!(!manager.enabled("st.translate", &prefs));
+    assert!(manager.is_engine(prefs.ocr_engine.id().unwrap()));
+    let mut entries = crate::extensions::entries(prefs.extensions, prefs.clipboard_history);
+    crate::extensions::add_plugins(
+        &mut entries,
+        manager
+            .rows(&prefs)
+            .into_iter()
+            .filter(|p| p.profile.category == Category::Extension)
+            .collect(),
+    );
+    crate::extensions::sort_entries(&mut entries, &prefs.toolbar_order);
+    assert_eq!(entries[0].toolbar_id(), Some("st.qrcode"));
     Ok(())
 }
 
@@ -1143,7 +1257,7 @@ fn check_watermark(manager: Manager) -> Result<()> {
             .any(|p| p[3] > 60 && p[2] > p[0])
     );
     let options = Settings::default();
-    assert!(manager.auto_watermark(&options)?.is_none());
+    assert!(manager.automatic_image(&options)?.is_none());
     let mut values = configuration::load(id)?.unwrap();
     let src = output::from_image(image::DynamicImage::ImageRgba8(
         image::RgbaImage::from_pixel(640, 400, image::Rgba([255; 4])),
@@ -1157,27 +1271,43 @@ fn check_watermark(manager: Manager) -> Result<()> {
         let mut legacy = values.clone();
         legacy.insert("visible".into(), "true".into());
         configuration::save(id, legacy)?;
-        let params = manager.auto_watermark(&options)?.unwrap();
+        let effect = manager.automatic_image(&options)?.unwrap();
+        assert_eq!(effect.id, id);
+        assert!(std::sync::Arc::ptr_eq(
+            &manager.automatic_image(&options)?.unwrap().values,
+            &effect.values
+        ));
+        let params = effect.values.as_ref();
         assert!(!params.contains_key("visible"));
-        let output = manager.apply_watermark(&src, &params)?;
+        let output = manager.render_image(effect.id, &src, params)?;
         assert!(src.pixels.iter().all(|b| *b == 255));
         let extracted = manager.extract_watermark(&output);
         if hidden == "true" {
             let Outcome::Image(_, mask, None) = extracted? else {
                 panic!()
             };
+            let preview = manager.preview_layer(id, &src, params.clone())?;
+            assert_eq!((preview.width, preview.height), (src.width, src.height));
+            assert!(preview.pixels.iter().any(|&v| v < 245));
+            assert!(!configuration::load(id)?.unwrap().contains_key("st_action"));
+            assert!(
+                manager
+                    .preview_layer("st.flip", &src, params.clone())
+                    .is_err()
+            );
             assert!(output.pixels.iter().all(|&v| v >= 252));
             assert_eq!((mask.width, mask.height), (640, 400));
             assert!(mask.pixels[..320 * 640 * 4].iter().all(|&v| v == 255));
             assert!(mask.pixels.as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
         } else {
+            assert!(manager.preview_layer(id, &src, params.clone()).is_err());
             assert!(extracted.is_err());
             assert!(output.pixels.as_chunks::<4>().0.iter().any(|p| p[2] > p[0]));
         }
     }
     values.insert("auto".into(), "false".into());
     configuration::save(id, values)?;
-    assert!(manager.auto_watermark(&options)?.is_none());
+    assert!(manager.automatic_image(&options)?.is_none());
     assert!(original.pixels.iter().all(|v| *v == 0));
     Ok(())
 }

@@ -121,11 +121,8 @@ impl Translation {
         if status != Status::Ready {
             self.detected_source(None);
         }
-        self.count.set(if self.ready() {
-            text.chars().filter(|c| !c.is_whitespace()).count()
-        } else {
-            0
-        });
+        self.count
+            .set(if self.ready() { text_count(text) } else { 0 });
         unsafe {
             if let Ok(edit) = GetDlgItem(Some(hwnd), OUTPUT as i32) {
                 let _ = SetWindowTextW(edit, PCWSTR(edit_value(text).as_ptr()));
@@ -410,7 +407,7 @@ impl State {
     }
 
     pub(super) fn change_language(self: &Rc<Self>, hwnd: HWND, id: usize) -> Result<()> {
-        use popup::menu::{self, Item};
+        use popup::menu;
         let choices = {
             let languages = self.translation.languages.borrow();
             let Some(l) = languages.as_ref() else {
@@ -423,11 +420,7 @@ impl State {
                 Vec::new()
             } else {
                 let lang = if id == SOURCE { &l.source } else { &l.target };
-                lang.choices
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| Item::new(i + 1, "", name).checked(name == &lang.selected))
-                    .collect()
+                menu::choices(&lang.choices, &lang.selected)
             }
         };
         let choice = if id == SWAP {

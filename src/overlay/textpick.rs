@@ -5,7 +5,7 @@ mod scan;
 mod tests;
 use crate::plugins::{LayoutReply, configuration};
 use bar::Bar;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -113,6 +113,8 @@ type Position = (usize, usize);
 type Span = (Position, Position);
 const NOTICE_TIMER: usize = 2;
 const SCAN_TIMER: usize = 3;
+const TIP_TIMER: usize = 4;
+static INTRO_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopyMode {
@@ -180,6 +182,7 @@ pub(super) struct Pick {
     scanning_since: Option<Instant>,
     words: Vec<Word>,
     status: String,
+    intro: bool,
     pointer: POINT,
     gesture: Gesture,
     ranges: Vec<Span>,
@@ -237,7 +240,8 @@ impl Overlay {
             area,
             scanning_since: Some(Instant::now()),
             words: vec![],
-            status: "正在本机识别文字…".into(),
+            status: String::new(),
+            intro: false,
             pointer,
             gesture: Gesture::Idle,
             ranges: vec![],
@@ -246,6 +250,7 @@ impl Overlay {
             copied: String::new(),
             bar: Bar::new(
                 monitor.work,
+                area,
                 monitor.dpi,
                 state.actions.borrow().translate_available(),
                 options.multi_pick,
@@ -272,12 +277,16 @@ impl Overlay {
             }
             Ok(words) => {
                 pick.words = words;
+                if !INTRO_SHOWN.swap(true, Ordering::Relaxed) {
+                    pick.intro =
+                        unsafe { SetTimer(Some(state.hwnd), NOTICE_TIMER, 2600, None) != 0 };
+                }
                 pick.status = if pick.options.multi_pick {
-                    "拖选文字  ·  Ctrl 多选  ·  双击选行  ·  Ctrl+A 全选"
+                    "Ctrl 多选  ·  双击选行  ·  Ctrl+A 全选"
                 } else if pick.options.auto_copy {
                     "拖选文字  ·  松开鼠标自动复制并退出"
                 } else {
-                    "拖选文字  ·  双击选行  ·  Ctrl+A 全选"
+                    "单击选词  ·  双击选行  ·  Ctrl+A 全选"
                 }
                 .into();
             }
@@ -342,6 +351,8 @@ impl Pick {
 
     fn press(&mut self, p: POINT, double: bool, ctrl: bool) {
         self.pointer = p;
+        self.intro = false;
+        self.bar.tip = None;
         self.notice = None;
         self.gesture = Gesture::Idle;
         if let Some(button) = self.bar.at(p) {
@@ -464,7 +475,6 @@ impl Pick {
         let target = &renderer.target;
         let canvas = regions.bounds();
         let monitor = regions.monitor_for(self.area);
-        let format = renderer.text_format(monitor.dpi)?;
         let scale = monitor.dpi as f32 / 96.;
         let brush = &renderer.chrome;
         let bar_text = renderer.text_format((self.bar.scale * 96.).round().max(1.) as u32)?;
@@ -514,57 +524,27 @@ impl Pick {
         }
 
         self.draw_boundary(renderer, scale, now);
-        let compact = (monitor.work.right - monitor.work.left) as f32 / scale < 510.;
-        let status = if self.ranges.is_empty() {
-            self.status.as_str()
-        } else if !self.options.multi_pick {
-            "Ctrl+C 或 Enter 复制并退出"
-        } else if compact {
-            "Ctrl+C 复制  ·  Enter 复制并退出"
-        } else {
-            "Ctrl 多选  ·  Ctrl+Shift+C 追加  ·  Enter 复制并退出"
-        };
-        let bar = self.bar.rect;
-        let anchor = RECT {
-            left: bar.left,
-            top: if bar.top - monitor.work.top < (38. * scale) as i32 {
-                bar.bottom + (32. * scale) as i32
-            } else {
-                bar.top
-            },
-            ..bar
-        };
-        if self.notice.is_none()
-            && (self.words.is_empty()
-                || !contains(
-                    RECT {
-                        left: anchor.left,
-                        top: anchor.top - (36. * scale) as i32,
-                        right: bar.right,
-                        bottom: anchor.top,
-                    },
-                    self.pointer,
-                ))
-        {
-            renderer.draw_label(monitor.work, anchor, status, scale, &format);
-        }
         self.bar.draw(self, renderer, &bar_text);
         if let Some((point, message)) = &self.notice {
-            let mut origin = *point;
-            if contains(bar, *point) {
-                origin.y = bar.top - (32. * scale) as i32;
+            if contains(self.bar.rect, *point) {
+                self.bar.hint(self, renderer, &bar_text, message);
+            } else {
+                renderer.draw_label(
+                    monitor.work,
+                    RECT {
+                        left: point.x,
+                        top: point.y,
+                        ..self.bar.rect
+                    },
+                    message,
+                    self.bar.scale,
+                    &bar_text,
+                );
             }
-            renderer.draw_label(
-                monitor.work,
-                RECT {
-                    left: origin.x,
-                    top: origin.y,
-                    ..bar
-                },
-                message,
-                scale,
-                &format,
-            );
+        } else if let Some(tip) = self.bar.tip_text(self) {
+            self.bar.hint(self, renderer, &bar_text, tip);
+        } else if (self.words.is_empty() || self.intro) && !self.status.is_empty() {
+            self.bar.hint(self, renderer, &bar_text, &self.status);
         }
         unsafe { target.EndDraw(None, None) }
     }
@@ -639,6 +619,7 @@ impl OverlayState {
                 drop(slot);
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), NOTICE_TIMER);
+                    let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
                     if GetCapture() == self.hwnd {
                         let _ = ReleaseCapture();
                     }
@@ -649,6 +630,7 @@ impl OverlayState {
             All => {
                 pick.gesture = Gesture::Idle;
                 pick.select_all();
+                pick.intro = false;
                 pick.notice = None;
                 self.repaint();
                 if !pick.options.auto_copy {
@@ -719,16 +701,43 @@ impl OverlayState {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), NOTICE_TIMER);
                     }
+                    pick.intro = false;
                     pick.notice = None;
                 }
+                WM_TIMER if w.0 == TIP_TIMER => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+                    }
+                    if matches!(pick.gesture, Gesture::Idle) {
+                        pick.bar.tip = pick.bar.at(pick.pointer);
+                    }
+                }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+                    }
                     pick.press(p, msg == WM_LBUTTONDBLCLK, ctrl);
                     drop(slot);
                     unsafe {
                         let _ = SetCapture(self.hwnd);
                     }
                 }
-                WM_MOUSEMOVE => pick.move_to(p),
+                WM_MOUSEMOVE => {
+                    if matches!(pick.gesture, Gesture::Idle) {
+                        let over = pick.bar.at(p);
+                        if over != pick.bar.at(pick.pointer) {
+                            pick.bar.tip = None;
+                            unsafe {
+                                if over.is_some() {
+                                    SetTimer(Some(self.hwnd), TIP_TIMER, 420, None);
+                                } else {
+                                    let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+                                }
+                            }
+                        }
+                    }
+                    pick.move_to(p);
+                }
                 WM_LBUTTONUP => {
                     action = pick.release(p);
                     drop(slot);

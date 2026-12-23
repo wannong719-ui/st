@@ -14,6 +14,42 @@ use std::sync::{
 use windows::core::Result;
 
 pub(crate) const WATERMARK: &str = "st.watermark";
+// Optional actions on the original image. An ordinary image plugin only
+// gets the standard editor. The signed plugin ID gates additional operations.
+pub(crate) struct ImageTools {
+    pub id: &'static str,
+    pub extract: &'static str,
+    pub progress: &'static str,
+    pub menu: &'static str,
+    pub reveal: &'static str,
+    pub hint: &'static str,
+    pub preview_hint: &'static str,
+    switch: &'static str,
+}
+
+pub(crate) fn image_tools(id: &str) -> Option<&'static ImageTools> {
+    (id == WATERMARK).then_some(&ImageTools {
+        id: WATERMARK,
+        extract: "提取原图水印",
+        menu: "提取隐藏水印…",
+        progress: "正在提取隐藏水印…",
+        reveal: "显示水印",
+        hint: "已嵌入隐藏水印，建议保存为 PNG",
+        preview_hint: "仅预览排版，导出时水印不可见",
+        switch: "hidden",
+    })
+}
+
+impl ImageTools {
+    pub fn extract_image(&self, manager: &Manager, frame: &Frame) -> Result<super::Outcome> {
+        manager.extract_watermark(frame)
+    }
+
+    pub fn can_reveal(&self, values: &Values) -> bool {
+        values.get(self.switch).is_some_and(|v| v == "true")
+    }
+}
+
 // Old Dev builds used named sizes and a discontinued layout. Missing keys
 // are filled from the plugin defaults when preparing the settings.
 pub(super) fn migrate_defaults(values: &mut Values) {
@@ -35,9 +71,16 @@ pub(super) fn invalidate() {
     REVISION.fetch_add(1, Ordering::Release);
 }
 
+// Automatic access is granted here, never by a plugin's settings schema.
+pub(crate) struct AutomaticImage {
+    pub id: &'static str,
+    pub activity: &'static str,
+    pub values: Arc<Values>,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
-    automatic: Mutex<(u64, Option<Values>)>,
+    automatic: Mutex<(u64, Option<Arc<Values>>)>,
     last: Mutex<Option<Arc<Layer>>>,
     pub(super) session: super::reusable::Session,
 }
@@ -109,8 +152,15 @@ impl Layer {
     }
 }
 
+fn image_reply(raw: &[u8]) -> Result<Reply<'_>> {
+    match protocol::parse(raw)? {
+        Reply::Failure(message) => Err(error(message)),
+        reply => Ok(reply),
+    }
+}
+
 impl Manager {
-    pub(crate) fn auto_watermark(&self, options: &Settings) -> Result<Option<Values>> {
+    pub(crate) fn automatic_image(&self, options: &Settings) -> Result<Option<AutomaticImage>> {
         if !self.outputs_image(WATERMARK) || !self.enabled(WATERMARK, options) {
             return Ok(None);
         }
@@ -122,9 +172,13 @@ impl Manager {
             let values = saved
                 .map(|v| self.schema(WATERMARK)?.prepare(&v))
                 .transpose()?;
-            *cache = (revision, values);
+            *cache = (revision, values.map(Arc::new));
         }
-        Ok(cache.1.clone())
+        Ok(cache.1.clone().map(|values| AutomaticImage {
+            id: WATERMARK,
+            activity: "正在添加水印…",
+            values,
+        }))
     }
 
     fn pixel_request(&self, frame: &Frame, values: &Values) -> Result<Vec<u8>> {
@@ -144,7 +198,7 @@ impl Manager {
             frame,
             &Values::from([("st_action".into(), "extract".into())]),
         )?;
-        match protocol::parse(&raw)? {
+        match image_reply(&raw)? {
             Reply::Image(bytes, image::ImageFormat::Png) => Ok(super::Outcome::Image(
                 "提取的隐藏水印".into(),
                 output::decode_image(bytes, image::ImageFormat::Png)?,
@@ -159,7 +213,7 @@ impl Manager {
         let size = (frame.width, frame.height);
         if values.get("hidden").is_some_and(|v| v == "true") {
             let mut raw = self.pixel_request(frame, values)?;
-            match protocol::parse(&raw)? {
+            match image_reply(&raw)? {
                 Reply::Bgra(bytes) if bytes.len() == frame.pixels.len() => {
                     let off = raw.len() - bytes.len();
                     raw.copy_within(off.., 0);
@@ -182,13 +236,44 @@ impl Manager {
                 _ => return Err(error("插件未返回有效的水印图片")),
             }
         }
+        self.draw_layer(frame, values)
+    }
+
+    // A temporary layer has no access to the source pixels. It is never
+    // used as the export result, or written back to the saved settings.
+    pub(crate) fn preview_layer(
+        &self,
+        id: &str,
+        frame: &Frame,
+        mut values: Values,
+    ) -> Result<Frame> {
+        if !image_tools(id).is_some_and(|tools| tools.can_reveal(&values)) {
+            return Err(error("插件不支持图层预览"));
+        }
+        if self
+            .installed
+            .get(id)
+            .is_some_and(|m| m.version == semver::Version::new(0, 1, 0))
+        {
+            // v0.1.0 only accepts visible layer requests.
+            for (k, v) in [("hidden", "false"), ("color", "灰色"), ("opacity", "60%")] {
+                values.insert(k.into(), v.into());
+            }
+        } else {
+            values.insert("st_action".into(), "preview".into());
+        }
+        self.draw_layer(frame, &values)
+    }
+
+    fn draw_layer(&self, frame: &Frame, values: &Values) -> Result<Frame> {
+        let size = (frame.width, frame.height);
         let cached = self.layers.last.lock().unwrap().clone();
         let layer = if let Some(prev) = cached.filter(|l| l.size == size && l.settings == *values) {
             prev
         } else {
             let req = Request::Layer(size.0, size.1).encode(values)?;
             let raw = self.watermark_request(req)?;
-            let Reply::Layer(data) = protocol::parse(&raw)? else {
+            let Reply::Layer(data) = image_reply(&raw)? else {
                 return Err(error("插件未返回图层"));
             };
             let new = Arc::new(Layer::parse(data, size, values)?);

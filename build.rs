@@ -91,15 +91,20 @@ fn badge(image: &mut ico::IconImage, dev: bool) {
 
 fn icon(name: &str, channel: &str) -> io::Result<String> {
     let source = format!("assets/{name}.ico");
-    if channel == "stable" {
-        return Ok(source);
-    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.ico"));
     let mut icons = ico::IconDir::new(ico::ResourceType::Icon);
     for entry in ico::IconDir::read(File::open(source)?)?.entries() {
         let mut image = entry.decode()?;
-        badge(&mut image, channel == "dev");
-        icons.add_entry(ico::IconDirEntry::encode(&image)?);
+        if channel != "stable" {
+            badge(&mut image, channel == "dev");
+        } else if entry.is_png() {
+            icons.add_entry(entry.clone());
+            continue;
+        }
+        // Windows loads PNG entries at every DPI. Retain each hand-tuned size.
+        let packed = ico::IconDirEntry::encode_as_png(&image)?;
+        assert_eq!(packed.decode()?.rgba_data(), image.rgba_data());
+        icons.add_entry(packed);
     }
     icons.write(File::create(&out)?)?;
     Ok(out.to_string_lossy().replace('\\', "/"))

@@ -67,10 +67,7 @@ impl Recognition {
 
     pub fn text(&self, manager: &Manager, frame: &Frame) -> Result<Option<String>> {
         self.attempt(|id| {
-            let text = runtime::text(&manager.invoke(
-                id,
-                Request::Image(output::png_bytes(frame)?).encode(&Default::default())?,
-            )?)?;
+            let text = runtime::text(&manager.invoke_image(id, frame, &Default::default())?)?;
             let found = !text.trim().is_empty();
             Ok((text, found))
         })

@@ -4,7 +4,7 @@ mod development;
 mod layers;
 mod package;
 mod reusable;
-pub(crate) use layers::WATERMARK;
+pub(crate) use layers::{WATERMARK, image_tools};
 mod protocol;
 use protocol::{Request, Translation};
 mod recognition;
@@ -239,7 +239,7 @@ pub struct Manager {
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
-    incompatible: std::collections::BTreeSet<String>,
+    incompatible: BTreeMap<String, package::Legacy>,
     catalog: BTreeMap<String, Release>,
     // A backup newer than the active version records a deliberate rollback.
     backups: BTreeMap<String, Version>,
@@ -353,13 +353,9 @@ impl Manager {
     pub fn set_catalog(&mut self, catalog: Catalog) -> String {
         self.catalog = catalog.0;
         let updates = self
-            .installed
+            .catalog
             .values()
-            .filter(|m| {
-                self.catalog
-                    .get(&m.id)
-                    .is_some_and(|r| r.manifest.version > m.version)
-            })
+            .filter(|r| self.can_update(&r.manifest))
             .count();
         format!(
             "目录已刷新，共 {} 个兼容插件，{updates} 个可更新",
@@ -385,8 +381,13 @@ impl Manager {
             .values()
             .find(|m| !previous.installed.contains_key(&m.id))
         {
-            if previous.incompatible.contains(&m.id) {
-                return None;
+            if let Some(old) = previous.incompatible.get(&m.id) {
+                let enabled = old.default_enabled.unwrap_or(true);
+                if current.plugins.contains_key(&m.id) || enabled == m.profile().default_enabled {
+                    return None;
+                }
+                next.plugins.entry(m.id.clone()).or_default().enabled = enabled;
+                return Some(next);
             }
             let profile = m.profile();
             next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
@@ -520,28 +521,40 @@ impl Manager {
                     state.backups.insert(id.into(), old.version);
                 }
                 state.installed.insert(manifest.id.clone(), manifest);
-            } else if package::needs_update(&path, id) {
-                state.incompatible.insert(id.into());
+            } else if let Some(old) = package::legacy(&path, id) {
+                state.incompatible.insert(id.into(), old);
             }
         }
         Ok(state)
     }
 
-    pub fn migration_notice(&self) -> Option<String> {
-        if self.incompatible.is_empty() {
-            return None;
-        }
+    fn current(&self, id: &str) -> Option<(&Version, Category)> {
+        self.installed
+            .get(id)
+            .map(|m| (&m.version, m.profile().category))
+            .or_else(|| {
+                self.incompatible
+                    .get(id)
+                    .map(|m| (&m.version, m.category()))
+            })
+    }
+
+    fn can_update(&self, candidate: &Manifest) -> bool {
+        self.current(&candidate.id)
+            .is_some_and(|(version, category)| {
+                version < &candidate.version && category == candidate.profile().category
+            })
+    }
+
+    pub fn migration_notice(&self, category: Category) -> Option<String> {
         let names = self
             .incompatible
-            .iter()
-            .map(|id| {
-                self.catalog
-                    .get(id)
-                    .map_or(id.as_str(), |r| &r.manifest.name)
-            })
+            .values()
+            .filter(|old| old.category() == category)
+            .map(|old| old.name.as_str())
             .collect::<Vec<_>>()
             .join("、");
-        Some(format!("需要更新插件，请下载 v3 版本：{names}"))
+        (!names.is_empty()).then(|| format!("{names}版本过旧，请更新后使用"))
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {
@@ -554,7 +567,11 @@ impl Manager {
             .chain(
                 self.catalog
                     .values()
-                    .filter(|r| !self.installed.contains_key(&r.manifest.id))
+                    .filter(|r| {
+                        !self.installed.contains_key(&r.manifest.id)
+                            && (!self.incompatible.contains_key(&r.manifest.id)
+                                || self.can_update(&r.manifest))
+                    })
                     .map(|r| &r.manifest),
             )
             .map(|m| Row {
@@ -562,13 +579,17 @@ impl Manager {
                 id: m.id.clone(),
                 name: m.name.clone(),
                 description: m.description.clone(),
-                version: m.version.clone(),
+                version: self
+                    .incompatible
+                    .get(&m.id)
+                    .map_or(&m.version, |old| &old.version)
+                    .clone(),
                 installed: self.installed.contains_key(&m.id),
                 configurable: m.settings.is_some(),
-                update: self.catalog.get(&m.id).is_some_and(|r| {
-                    r.manifest.version > m.version
-                        && r.manifest.profile().category == m.profile().category
-                }),
+                update: self
+                    .catalog
+                    .get(&m.id)
+                    .is_some_and(|r| self.can_update(&r.manifest)),
                 rollback: self.backups.contains_key(&m.id),
                 tool: m.profile().tool(s, &m.id),
             })
@@ -578,8 +599,8 @@ impl Manager {
     pub fn download_prompt(&self, id: &str) -> Option<DownloadPrompt> {
         let candidate = self.catalog.get(id)?;
         let m = &candidate.manifest;
-        let current = self.installed.get(id).map(|p| p.version.clone());
-        if current.as_ref().is_some_and(|v| *v >= m.version) {
+        let current = self.current(id).map(|(version, _)| version.clone());
+        if current.is_some() && !self.can_update(m) {
             return None;
         }
         Some(DownloadPrompt {
@@ -596,9 +617,9 @@ impl Manager {
 
     pub fn updates(&self, category: Category, automatic: bool) -> Vec<DownloadPrompt> {
         self.installed
-            .values()
-            .filter(|m| m.profile().category == category)
-            .filter_map(|m| self.download_prompt(&m.id))
+            .keys()
+            .chain(self.incompatible.keys())
+            .filter_map(|id| self.download_prompt(id))
             .filter(|p| {
                 p.profile.category == category
                     && (!automatic || self.backups.get(&p.id).is_none_or(|v| v < &p.version))
@@ -913,6 +934,11 @@ impl Manager {
     ) -> Result<String> {
         let (m, _) = package::inspect(&data, expected)?;
         let path = dir.join(format!("{}.stplugin", m.id));
+        if let Some(old) = self.incompatible.get(&m.id)
+            && (!self.can_update(&m) || package::legacy(&path, &m.id).as_ref() != Some(old))
+        {
+            return Err(error("本地插件发生变化，请重启 ST"));
+        }
         if let Some(previous) = self.installed.get(&m.id) {
             if !rollback && previous.version > m.version {
                 return Err(error("已安装更高版本"));
@@ -930,8 +956,12 @@ impl Manager {
             }
         }
         output::write_image(&path, &data)?;
-        let msg = format!("已安装 {} v{}", m.name, m.version);
-        self.incompatible.remove(&m.id);
+        let action = if self.incompatible.remove(&m.id).is_some() {
+            "已更新"
+        } else {
+            "已安装"
+        };
+        let msg = format!("{action} {} v{}", m.name, m.version);
         self.installed.insert(m.id.clone(), m);
         Ok(msg)
     }
