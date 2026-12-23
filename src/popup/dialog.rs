@@ -229,6 +229,7 @@ impl<'a> Prompt<'a> {
                     None,
                 )?;
                 if id == BODY {
+                    super::controls::edit(control)?;
                     super::control_theme(control, self.style.theme.light);
                     SendMessageW(
                         control,
@@ -297,6 +298,9 @@ impl<'a> Prompt<'a> {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     unsafe {
+        if super::menu::handle_message(msg, wp, lp) {
+            return 1;
+        }
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
             let p = &*(lp.0 as *const Prompt<'_>);

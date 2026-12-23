@@ -33,7 +33,7 @@ mod layout;
 mod selection;
 mod translation;
 use layout::{Layout, Mode};
-pub(crate) use translation::TranslationRequest;
+pub(crate) use translation::{PickedTranslation, TranslationRequest};
 use translation::{Status, Translation};
 #[cfg(test)]
 mod tests;
@@ -70,9 +70,7 @@ const SMALLER: usize = 15;
 const ACTUAL: usize = 16;
 const LARGER: usize = 17;
 const FIT: usize = 18;
-const CLOSE: usize = 19;
 const LAYOUT: usize = 20;
-const CLOSE_SPACE: i32 = 40;
 const HEADER: i32 = 56;
 const FOOTER: i32 = 72;
 const FEEDBACK: usize = 1;
@@ -95,6 +93,10 @@ pub struct View {
 }
 
 impl View {
+    fn compact(&self) -> bool {
+        self.image.is_none() && !self.translate
+    }
+
     fn displayed(&self) -> Option<Arc<Frame>> {
         self.editor
             .as_ref()
@@ -177,16 +179,6 @@ struct State {
 }
 
 impl State {
-    // Compact results use the same header for the title and window controls.
-    // Image viewers keep the normal Windows caption and maximize controls.
-    fn header_end(&self, width: i32) -> i32 {
-        if self.view.image.is_none() {
-            width - CLOSE_SPACE
-        } else {
-            width
-        }
-    }
-
     fn layout(&self, hwnd: HWND) -> Layout {
         let mut r = RECT::default();
         unsafe {
@@ -248,6 +240,7 @@ impl State {
         let scale = self.style.borrow().scale;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let comparing = self.translation.active();
+        let setup = self.phase.get() == Phase::Setup || self.translation.needs_setup();
         let show_image = self.view.image.is_some() && self.mode.get() != Mode::Text && !comparing;
         if show_image && let Some(img) = &self.view.displayed() {
             self.zoom.constrain(img, viewport, px(20));
@@ -263,8 +256,9 @@ impl State {
                             TRANSLATE if self.view.image_translation => {
                                 self.phase.get() == Phase::Ready
                             }
-                            CONFIGURE | RETRY => self.phase.get() == Phase::Setup,
-                            COPY | SAVE => self.phase.get() != Phase::Setup,
+                            CONFIGURE => setup,
+                            RETRY => self.phase.get() == Phase::Setup,
+                            COPY | SAVE => !setup,
                             _ => true,
                         };
                     let visible = GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
@@ -306,8 +300,7 @@ impl State {
         place(SOURCE, mid - 214, 11, 182, 34)?;
         place(SWAP, mid - 18, 11, 36, 34)?;
         place(TARGET, mid + 32, 11, 182, 34)?;
-        place(PIN, self.header_end(w) - 49, 11, 34, 34)?;
-        place(CLOSE, w - 49, 11, 34, 34)?;
+        place(PIN, w - 49, 11, 34, 34)?;
         place(COPY, w - 134, h - 55, 114, 38)?;
         place(SAVE, w - 247, h - 55, 103, 38)?;
         if self.view.actions.is_some() {
@@ -369,6 +362,10 @@ impl State {
         };
         let previous = self.count.replace(count);
         if self.translation.active() {
+            if self.translation.needs_setup() {
+                self.sync_translation_controls(hwnd);
+                return;
+            }
             if self.translation.edited() && (previous == 0) == (count == 0) {
                 self.scrollbar(hwnd);
                 refresh(hwnd);
@@ -639,6 +636,8 @@ fn create(
             1090
         };
         (width.clamp(840, 1090), 680)
+    } else if view.translate {
+        (840, 520)
     } else {
         (620, 430)
     };
@@ -666,21 +665,10 @@ fn create(
     let title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST
-                | WS_EX_CONTROLPARENT
-                | if state.view.image.is_some() {
-                    WS_EX_APPWINDOW
-                } else {
-                    WS_EX_TOOLWINDOW
-                },
+            WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_APPWINDOW,
             CLASS,
             PCWSTR(title.as_ptr()),
-            WS_CLIPCHILDREN
-                | if state.view.image.is_some() {
-                    WS_OVERLAPPEDWINDOW
-                } else {
-                    WS_POPUP | WS_THICKFRAME | WS_SYSMENU
-                },
+            WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW,
             work.left + (work.right - work.left - width) / 2,
             work.top + (work.bottom - work.top - height) / 2,
             width,
@@ -745,7 +733,6 @@ fn create(
                 (FIT, "适应窗口"),
                 (LAYOUT, "切换布局"),
                 (PIN, "取消置顶"),
-                (CLOSE, "关闭"),
             ]
             .into_iter()
             .chain(
@@ -759,13 +746,13 @@ fn create(
                     || (id == SHUFFLE && !shuffle)
                     || (id == PIN_IMAGE && !picture)
                     || (matches!(id, IMAGE_SETTINGS | REGENERATE) && !configurable)
-                    || ((BACK..=OUTPUT).contains(&id)
-                        && (!state.view.translate || state.view.image.is_none()))
+                    || ((BACK..=OUTPUT).contains(&id) && !state.view.translate)
+                    || (id == BACK && state.view.image.is_none())
                     || (id == TRANSLATE && !state.view.translate)
-                    || (matches!(id, CONFIGURE | RETRY) && !state.view.image_translation)
+                    || (id == CONFIGURE && !state.view.translate)
+                    || (id == RETRY && !state.view.image_translation)
                     || (((SMALLER..=FIT).contains(&id) || id == LAYOUT)
                         && state.view.image.is_none())
-                    || (id == CLOSE && state.view.image.is_some())
                 {
                     continue;
                 }
@@ -797,6 +784,9 @@ fn create(
                     None,
                 )?;
                 SetWindowSubclass(child, Some(child_proc), id, 0).ok()?;
+                if is_edit(id) {
+                    popup::controls::edit(child)?;
+                }
                 if editor::INPUTS.contains(&id) {
                     SendMessageW(
                         child,
@@ -824,8 +814,11 @@ fn create(
             if !picture {
                 set_text(hwnd, &state, text, phase)?;
             }
+            if state.view.translate && state.view.image.is_none() {
+                state.start_translation(hwnd)?;
+            }
             #[cfg(test)]
-            if preview && state.view.image.is_some() {
+            if preview && !state.view.compact() {
                 // Layout tests render the client into an offscreen bitmap.
                 return Ok(());
             }
@@ -988,7 +981,6 @@ impl State {
             DT_LEFT,
             t.text,
         );
-        let end = self.header_end(w);
         let (status, ink) = match self.phase.get() {
             Phase::Ready => (format!("{} 字", self.count.get()), t.muted),
             Phase::Pending => ("处理中…".into(), t.accent),
@@ -1000,7 +992,7 @@ impl State {
         } else if self.view.image.is_some() {
             w - 148
         } else {
-            end - 64
+            w - 64
         };
         if !self.selection.paint(c, status_right, y, t) {
             c.text(
@@ -1011,7 +1003,7 @@ impl State {
                 ink,
             );
         }
-        c.fill([end - 56, 18, 1, 20], 0, t.line);
+        c.fill([w - 56, 18, 1, 20], 0, t.line);
         c.fill([x + 1, h - FOOTER, w - x, 1], 0, t.line);
     }
 
@@ -1027,11 +1019,7 @@ impl State {
         let enabled = item.itemState.0 & ODS_DISABLED.0 == 0;
         let active = id == PIN && self.pinned.get();
         let primary = matches!(id, COPY | CONFIGURE) && enabled;
-        let bg = if id == CLOSE && down {
-            t.tone(0xfacdd2, 0x69313c)
-        } else if id == CLOSE && hot {
-            t.tone(0xffe9ec, 0x4e2b34)
-        } else if primary {
+        let bg = if primary {
             if self.copied.get() {
                 0x148367
             } else if down {
@@ -1050,9 +1038,7 @@ impl State {
         } else {
             t.bg
         };
-        let ink = if id == CLOSE {
-            if hot || down { t.danger } else { t.muted }
-        } else if primary {
+        let ink = if primary {
             0xffffff
         } else if !enabled {
             t.tone(0x98a4b8, 0x777e8d)
@@ -1091,7 +1077,6 @@ impl State {
             SAVE => ("\u{e74e}", "保存文本"),
             TRANSLATE if self.translation.has_preview() => ("\u{e8c1}", "返回翻译"),
             TRANSLATE => ("\u{e8c1}", "翻译"),
-            CLOSE => ("\u{e711}", ""),
             PIN => (if active { "\u{e77a}" } else { "\u{e718}" }, ""),
             FIT => ("\u{e9a6}", "适应"),
             SMALLER => ("\u{e738}", ""),
@@ -1173,9 +1158,6 @@ impl State {
         }
         unsafe {
             match id {
-                CLOSE => {
-                    SendMessageW(hwnd, WM_CLOSE, None, None);
-                }
                 PIN => {
                     let pinned = !self.pinned.get();
                     SetWindowPos(
@@ -1199,7 +1181,9 @@ impl State {
                     )?;
                     refresh(button);
                 }
-                BACK if self.translation.active() => self.back_to_ocr(hwnd)?,
+                BACK if self.translation.active() && self.view.image.is_some() => {
+                    self.back_to_ocr(hwnd)?
+                }
                 SOURCE | TARGET | SWAP if self.translation.active() => {
                     self.change_language(hwnd, id)?
                 }
@@ -1210,7 +1194,7 @@ impl State {
                     }
                 }
                 SMALLER | ACTUAL | LARGER | FIT => self.zoom(hwnd, id, None),
-                CONFIGURE if self.phase.get() == Phase::Setup => {
+                CONFIGURE if self.phase.get() == Phase::Setup || self.translation.needs_setup() => {
                     crate::HOST_EVENTS.with_borrow_mut(|q| {
                         q.push_back(crate::HostEvent::ConfigurePlugin("st.translate".into()))
                     });
@@ -1318,7 +1302,9 @@ unsafe extern "system" fn child_proc(
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     match key {
                         VK_ESCAPE => {
-                            if state(parent).is_some_and(|s| s.translation.active()) {
+                            if state(parent)
+                                .is_some_and(|s| s.translation.active() && s.view.image.is_some())
+                            {
                                 SendMessageW(parent, WM_COMMAND, Some(WPARAM(BACK)), None);
                             } else {
                                 let _ = PostMessageW(Some(parent), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1329,9 +1315,6 @@ unsafe extern "system" fn child_proc(
                             if let Ok(next) = GetNextDlgTabItem(parent, Some(child), prev) {
                                 let _ = SetFocus(Some(next));
                             }
-                        }
-                        VK_A if ctrl && is_edit(id) => {
-                            SendMessageW(child, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                         }
                         VK_C if ctrl
                             && !editor::INPUTS.contains(&id)
@@ -1378,29 +1361,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         };
         let result = match msg {
             WM_ERASEBKGND => return LRESULT(1),
-            WM_NCHITTEST if s.view.image.is_none() => {
-                // Respect the native resize border and keep both buttons clickable.
-                let hit = DefWindowProcW(hwnd, msg, wp, lp);
-                if hit.0 == HTCLIENT as isize {
-                    let mut p = point(lp);
-                    let layout = s.layout(hwnd);
-                    if ScreenToClient(hwnd, &mut p).as_bool()
-                        && p.y < s.style.borrow().px(HEADER)
-                        && p.x < s.style.borrow().px(s.header_end(layout.width) - 56)
-                    {
-                        return LRESULT(HTCAPTION as isize);
-                    }
-                }
-                return hit;
-            }
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp.0 as *mut MINMAXINFO);
                 let style = s.style.borrow();
                 m.ptMinTrackSize = POINT {
-                    x: style.px(if s.view.image.is_some() { 710 } else { 398 }),
+                    x: style.px(if s.view.compact() { 398 } else { 710 }),
                     y: style.px(if s.view.editor.is_some() {
                         556
-                    } else if s.view.image.is_some() {
+                    } else if !s.view.compact() {
                         420
                     } else {
                         314

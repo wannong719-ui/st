@@ -229,7 +229,7 @@ pub(super) fn request(
     drop(package);
     pipe.send(&data)?;
     drop(data);
-    pipe.deadline = Instant::now() + runtime::TIMEOUT + TRANSFER;
+    pipe.deadline = Instant::now() + runtime::timeout(&expected.id) + TRANSFER;
     match pipe.receive(1)?.as_slice() {
         [0] => pipe.receive(max_output(expected.output == "image")),
         [1] => Err(error(String::from_utf8_lossy(&pipe.receive(MAX_ERROR)?))),
@@ -247,7 +247,7 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     let mut pipe = Pipe::open(&id)?;
     let expected: Manifest = serde_json::from_slice(&pipe.receive(MAX_HEADER)?).map_err(error)?;
-    let bytes = pipe.receive(package::MAX_PACKAGE)?;
+    let bytes = pipe.receive(package::limit(&expected.id))?;
     let data = pipe.receive(MAX_INPUT)?;
     let result = runtime::run_signed(bytes, &expected, data);
     pipe.deadline = Instant::now() + TRANSFER;

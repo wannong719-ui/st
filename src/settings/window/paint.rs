@@ -932,7 +932,7 @@ impl Canvas {
     fn ocr(&mut self, s: &Settings, state: &State) -> Result<()> {
         let t = self.theme;
         self.text(
-            "OCR（光学字符识别）可以把截图或图片中的文字转成可复制、编辑的文本。",
+            "OCR 在本机离线运行，可提取截图和图片中的文字，不会上传图片。",
             0,
             209.,
             84.,
@@ -940,7 +940,7 @@ impl Canvas {
             t.text,
         );
         self.text(
-            "文字识别（F7）、截图取词和图片翻译共用下方选中的引擎。",
+            "截图取词（F6）、文字识别（F7）和图片翻译共用所选引擎。",
             0,
             209.,
             107.,
@@ -952,7 +952,7 @@ impl Canvas {
         const TOP: f32 = 172.;
         // Reserve the lower area for the retry switch, privacy note and pager.
         const LIST_BOTTOM: f32 = 450.;
-        let windows = self.engine_row("使用 Windows 已安装的语言包，在本机识别文字")?;
+        let windows = self.engine_row("支持的语言取决于已安装的 Windows 语言包")?;
         let layouts = engines
             .iter()
             .map(|p| self.engine_row(&p.description))
@@ -1043,7 +1043,7 @@ impl Canvas {
             self.card(bottom + 14., 67.);
             let y = bottom + 47.;
             let label = "使用 Windows OCR 重试";
-            self.label(label, "默认引擎出错或未找到文字时，自动用系统引擎重试", y);
+            self.label(label, "识别出错或未找到文字时，自动用系统引擎重试", y);
             self.switch(OCR_FALLBACK, label, y, s.ocr_fallback);
             bottom + 101.
         } else {

@@ -110,6 +110,7 @@ impl Window {
                 )
             };
             window.search = create(w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, SEARCH)?;
+            popup::controls::edit(window.search)?;
             window.list = create(
                 w!("LISTBOX"),
                 w!(""),
@@ -500,6 +501,9 @@ impl Ui {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if popup::menu::handle_message(message, wp, lp) {
+            return LRESULT(1);
+        }
         let Some(ui) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ui).as_ref() else {
             return DefWindowProcW(hwnd, message, wp, lp);
         };

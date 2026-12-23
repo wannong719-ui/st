@@ -51,12 +51,21 @@ try {
     }
     [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
         [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
+    foreach ($slug in 'paddleocr-tiny','paddleocr','paddleocr-medium') {
+        $release = Get-PluginRelease "$slug-v1.0.0"
+        $file = Join-Path $root $release.File
+        if (!(Test-Path -LiteralPath $file)) {
+            $file = New-PluginPackage $release "$plugins/plugins/paddleocr/target/debug/st-$slug.exe" $root $rsa
+        }
+        $item = Read-PluginPackage $release $file $pub
+        $null = Merge-PluginCatalog $item $root $rsa $pub -Channel 'v3.2'
+    }
     # Test a signed image-producing plugin independently of the text-only v0.6.0 catalog.
     # Test a post-0.1.0 package with plugin-rendered previews.
     $sample = Get-PluginRelease 'watermark-v0.1.1'
     $sample.File = 'st.watermark.stplugin'
     $null = New-PluginPackage $sample "$plugins/plugins/watermark/target/debug/st-watermark.exe" $store $rsa
-    foreach ($test in 'signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+    foreach ($test in 'signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
     }
 } finally {

@@ -431,6 +431,7 @@ struct App {
     pending_plugin: Option<PluginJob>,
     auto_output: Option<(usize, Arc<Frame>)>,
     translation_queue: VecDeque<ocr::TranslationRequest>,
+    picked_translation: ocr::PickedTranslation,
     plugin_window: Option<ocr::PluginWindow>,
     selection_progress: Option<selection::Progress>,
     installed: Option<updates::Installed>,
@@ -679,6 +680,7 @@ impl App {
                 pending_plugin: None,
                 auto_output: None,
                 translation_queue: VecDeque::new(),
+                picked_translation: ocr::PickedTranslation::default(),
                 plugin_window: None,
                 selection_progress: None,
                 installed: None,
@@ -1032,12 +1034,13 @@ impl App {
             let Some(text) = overlay.take_picked_translation() else {
                 return;
             };
-            if self.plugins.can_translate(&self.options.borrow())
-                && let Err(error) = self.run_plugin_window(
-                    "st.translate",
-                    "正在翻译选中的文字…",
-                    None,
-                    move |manager| manager.translate_picked(&text),
+            let options = self.options.borrow();
+            if self.plugins.can_translate(&options)
+                && let Err(error) = self.picked_translation.show(
+                    self.instance,
+                    self.hwnd,
+                    &text,
+                    options.appearance.light(),
                 )
             {
                 report_error(Some(self.hwnd), "无法翻译选中文字", &error);

@@ -225,16 +225,30 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
         requests.into_inner(),
         [
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/index.sig".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.2/index.sig".to_owned(),
                 package::SIGNATURE_BYTES,
             ),
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.1/index.json".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.2/index.json".to_owned(),
                 package::MAX_INDEX,
             ),
         ]
     );
     assert_eq!(fs::read(cache)?, b"previous");
+    let requests = std::cell::RefCell::new(Vec::new());
+    let result = fetch_catalog(tmp.path(), |_, path, _| {
+        requests.borrow_mut().push(path.to_owned());
+        if path.ends_with("v3.2/index.sig") {
+            return Err(Error::from(
+                windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+            ));
+        }
+        Ok(vec![0; package::SIGNATURE_BYTES])
+    });
+    assert!(result.is_err());
+    let requests = requests.into_inner();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].ends_with("v3.1/index.sig") && requests[2].ends_with("v3.1/index.json"));
     Ok(())
 }
 
@@ -366,7 +380,11 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
         net::TcpListener,
         time::Duration,
     };
-    assert!(manager.translate_picked("test").is_err());
+    assert!(
+        manager
+            .translate_ocr("test", "自动检测".into(), "简体中文".into())
+            .is_err()
+    );
     let frame = Frame {
         width: 2,
         height: 2,
@@ -505,11 +523,20 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
         Outcome::Checked(configuration::Action::Test, _)
     ));
     mock.join().unwrap();
-    let mock = mock_translation("Hello\r\nworld".into(), "200 OK", "简体中文")?;
-    let Outcome::Text(_, text) = manager.translate_picked("Hello\r\nworld")? else {
+    let mock = mock_translation(
+        "Hello\r\nworld".into(),
+        "200 OK",
+        "automatically detected language",
+    )?;
+    let Outcome::Translation {
+        text,
+        detected_source,
+    } = manager.translate_ocr("Hello\r\nworld", "自动检测".into(), "简体中文".into())?
+    else {
         panic!()
     };
     assert_eq!(text, "你好，世界");
+    assert_eq!(detected_source.as_deref(), Some("英语"));
     mock.join().unwrap();
     let mock = mock_translation("输入翻译".into(), "200 OK", "英语")?;
     let saved = configuration::load("st.translate")?.unwrap();
@@ -832,6 +859,15 @@ fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
     let m = catalog["st.example"].manifest.clone();
     assert_eq!(m.version.major, 2);
     assert!(parse_index(&data(vec![modern.clone(), modern.clone()])).is_err());
+    let mut large = modern.clone();
+    large["size"] = json!(package::MAX_PACKAGE + 1);
+    assert!(parse_index(&data(vec![large.clone()])).is_err());
+    large["manifest"]["id"] = json!(PADDLE_MEDIUM);
+    assert!(parse_index(&data(vec![large.clone()])).is_ok());
+    large["size"] = json!(package::limit(PADDLE_MEDIUM) + 1);
+    assert!(parse_index(&data(vec![large])).is_err());
+    assert!(runtime::timeout(PADDLE_MEDIUM) > runtime::TIMEOUT);
+    assert_eq!(runtime::timeout(PADDLE), runtime::TIMEOUT);
     for api in [json!(1), json!(2), json!("3"), json!(null)] {
         let mut bad = modern.clone();
         bad["manifest"]["api_version"] = api;
@@ -875,6 +911,60 @@ fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
     assert_eq!(mgr.recognition(&restored), Recognition::Windows);
     assert!(mgr.shortcuts(&initial).is_empty());
     assert_eq!(mgr.shortcuts(&restored).len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "run plugin-kit/Test-Plugins.ps1 with an isolated test key"]
+fn signed_ocr_tiers() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var_os("ST_PLUGIN_TEST_DIR").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let get = |_: &str, path: &str, limit: usize| {
+        let root = if path.ends_with(".stplugin") {
+            fixture.clone()
+        } else {
+            assert!(path.contains("/v3.2/"));
+            fixture.join("v3.2")
+        };
+        package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
+    };
+    fetch_catalog(&dir, get)?;
+    let mut settings = Settings {
+        ocr_fallback: false,
+        ..Default::default()
+    };
+    let png = fs::read(fixture.join("worker-ocr.png"))?;
+    let frame = || output::decode_image(&png, image::ImageFormat::Png);
+    for id in [PADDLE_TINY, PADDLE, PADDLE_MEDIUM] {
+        let before = Manager::at(&dir)?;
+        let release = &before.catalog[id];
+        assert_eq!(release.size > package::MAX_PACKAGE, id == PADDLE_MEDIUM);
+        let Outcome::Updated(after, _) =
+            before
+                .clone()
+                .apply(&dir, Command::Download(id.into()), get)?
+        else {
+            panic!()
+        };
+        settings = after.install_settings(&before, &settings).unwrap();
+        assert_eq!(settings.ocr_engine.id(), Some(id));
+        let reloaded = Manager::at(&dir)?;
+        let engine = reloaded.recognition(&settings);
+        let text = engine.text(&reloaded, &frame()?)?.unwrap();
+        assert!(text.to_lowercase().contains("hello"), "{id}: {text}");
+        let layout = reloaded.text_layout(frame()?, engine)?;
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flatten()
+                .any(|word| word.5.to_lowercase().contains("world")),
+            "{id}"
+        );
+    }
     Ok(())
 }
 

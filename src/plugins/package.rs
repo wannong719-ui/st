@@ -6,9 +6,19 @@ use std::{
 use windows::core::Result;
 
 pub const MAX_PACKAGE: usize = 64 * 1024 * 1024;
+const MAX_MEDIUM: usize = 192 * 1024 * 1024;
 pub const MAX_INDEX: usize = 256 * 1024;
 pub(super) use crate::signature::{SIGNATURE_BYTES, digest};
 const PUBLIC_KEY: &[u8] = include_bytes!("../../plugin-kit/publisher.blob");
+
+// Only the signed Medium package embeds a detector and recognizer above 64 MiB.
+pub(super) fn limit(id: &str) -> usize {
+    if id == super::PADDLE_MEDIUM {
+        MAX_MEDIUM
+    } else {
+        MAX_PACKAGE
+    }
+}
 
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -86,6 +96,13 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         &manifest.description,
         &manifest.version,
     )?;
+    if matches!(
+        manifest.id.as_str(),
+        super::PADDLE_TINY | super::PADDLE | super::PADDLE_MEDIUM
+    ) && manifest.profile().category != super::Category::Ocr
+    {
+        return Err(error("识别引擎类别无效"));
+    }
     let translation = manifest.id == "st.translate";
     if !valid_digest(&manifest.executable_sha256)
         || manifest.author.trim().is_empty()
@@ -157,10 +174,15 @@ pub(super) fn legacy(path: &Path, id: &str) -> Option<Legacy> {
 // Opening ST only needs signed metadata. The executable is verified on install and every run.
 pub fn metadata(path: &Path) -> Result<Manifest> {
     let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_PACKAGE as u64 {
+    let size = file.metadata()?.len();
+    if size > MAX_MEDIUM as u64 {
         return Err(error("插件包过大"));
     }
-    manifest(&mut zip::ZipArchive::new(file).map_err(error)?)
+    let m = manifest(&mut zip::ZipArchive::new(file).map_err(error)?)?;
+    if size > limit(&m.id) as u64 {
+        return Err(error("插件包过大"));
+    }
+    Ok(m)
 }
 
 fn manifest(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Manifest> {
@@ -180,8 +202,8 @@ fn manifest(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Manifest> {
 
 // Read only the three known ZIP entries. No archive path becomes a filesystem path.
 pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec<u8>)> {
-    if data.len() > MAX_PACKAGE {
-        return Err(error("插件包超过 64 MiB"));
+    if data.len() > MAX_MEDIUM {
+        return Err(error("插件包过大"));
     }
     if let Some(release) = expected
         && (release.size != data.len() || release.sha256 != digest(data)?)
@@ -193,7 +215,11 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
     if expected.is_some_and(|r| r.manifest != manifest) {
         return Err(error("插件元数据不匹配"));
     }
-    let exe = entry(&mut zip, "plugin.exe", MAX_PACKAGE)?;
+    let limit = limit(&manifest.id);
+    if data.len() > limit {
+        return Err(error("插件包过大"));
+    }
+    let exe = entry(&mut zip, "plugin.exe", limit)?;
     if digest(&exe)? != manifest.executable_sha256 {
         return Err(error("插件程序校验失败"));
     }
