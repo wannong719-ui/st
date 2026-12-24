@@ -25,13 +25,15 @@ Function .onInit
   StrCpy $TestResult 99
 FunctionEnd
 
-; Quit must run outside the nsDialogs timer callback.
+; Stop on a failed assertion. Let a successful final page reach the section
+; normally so starting the install thread cannot race a pending Quit.
 Function CheckResult
   Call ReadOptions
   ${If} $Pass == 2
     StrCpy $EngineIndex ""
   ${EndIf}
   ${If} $TestResult != 99
+  ${AndIf} $TestResult != 0
     SetErrorLevel $TestResult
     Quit
   ${EndIf}
@@ -102,9 +104,14 @@ Function TestOptions
 FunctionEnd
 
 Section
-  ; Even an unexpected advance past both test pages cannot start the host.
+  ; Never start the host. Only the last assertion can set TestResult to 0.
   StrCpy $PluginArgs ""
   Call InstallOptions
-  SetErrorLevel 98
+  ${If} $Pass != 2
+  ${OrIf} $TestResult == 99
+    SetErrorLevel 98
+  ${Else}
+    SetErrorLevel $TestResult
+  ${EndIf}
   Quit
 SectionEnd
