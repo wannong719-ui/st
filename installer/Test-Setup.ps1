@@ -17,6 +17,16 @@ function Invoke-TestInstaller([string]$Program, [string]$Arguments, [int]$Expect
     if ($process.ExitCode -ne $ExpectedExit) { throw "Expected $ExpectedExit, got $($process.ExitCode)" }
 }
 & "$PSScriptRoot\Build-Setup.ps1" -Executable $source.FullName -OutputDirectory $test -TestId $id
+$page = Join-Path $test 'Options.exe'
+& "$PSScriptRoot\..\target\installer-tools\nsis-3.13\Bin\makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DOUTPUT=$page" "$PSScriptRoot\Test-Options.nsi"
+if ($LASTEXITCODE) { throw 'Cannot build installer page test.' }
+$probe = Start-Process -FilePath $page -WindowStyle Hidden -PassThru
+if (!$probe.WaitForExit(15000)) {
+    $probe.Kill()
+    throw 'Optional extensions page timed out.'
+}
+if ($probe.ExitCode) { throw "Optional extensions page failed at check $($probe.ExitCode)." }
+Write-Host 'Optional extensions, OCR tiers, estimates and page restoration verified.'
 if ((Test-Path $key) -or (Test-Path $run)) { throw 'Test registry keys already exist.' }
 New-Item -Path $run | Out-Null
 try {

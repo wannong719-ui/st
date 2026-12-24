@@ -580,9 +580,11 @@ pub(crate) fn preview_states(build: impl Fn() -> Vec<Item>) -> Result<()> {
         let c = menu.style.draw(surface.dc);
         let theme = menu.style.theme;
         c.fill([x, 0, 256, 224], 0, theme.tone(0xeff2f8, 0x17181e));
-        c.fill([x + 35, 35, 186, 154], 10, theme.line);
-        c.fill([x + 36, 36, 184, 152], 10, theme.bg);
-        let mut y = 43;
+        let height = menu.rows.iter().map(Row::height).sum::<i32>() + 14;
+        let top = (224 - height) / 2;
+        c.fill([x + 35, top - 1, 186, height + 2], 10, theme.line);
+        c.fill([x + 36, top, 184, height], 10, theme.bg);
+        let mut y = top + 7;
         for row in &menu.rows {
             let r = c.rect([x + 36, y, 184, row.height()]);
             let hot = row.item.id == if light { 1 } else { 4 };

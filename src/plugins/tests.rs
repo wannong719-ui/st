@@ -1,5 +1,10 @@
 use super::*;
 
+// API requests include ?ref=catalog. Local fixtures mirror only the URL path.
+fn fixture_path(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
 #[test]
 #[ignore = "run the test binary as administrator in the signed QR fixture directory"]
 fn elevated_signed_qrcode() -> Result<()> {
@@ -13,6 +18,7 @@ fn elevated_signed_qrcode() -> Result<()> {
         let store = tempfile::tempdir()?;
         let path = dir.join("qrcode-1.0.0.stplugin");
         let fixture = |_: &str, path: &str, limit| {
+            let path = fixture_path(path);
             package::read(&dir.join(path.rsplit('/').next().unwrap()), limit)
         };
         let mut manager = Manager::at(store.path())?;
@@ -50,7 +56,7 @@ fn published_catalog_refresh() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         fs::create_dir_all(tmp.path())?;
         let mut manager = Manager::default();
-        let status = manager.set_catalog(fetch_catalog(tmp.path(), download)?);
+        let status = manager.set_catalog(distribution::refresh_in(tmp.path())?);
         println!("{status}");
         assert!(!manager.catalog.is_empty());
         let cached = Manager::at(tmp.path())?;
@@ -211,45 +217,85 @@ fn inaccessible_store_is_not_an_empty_installation() -> Result<()> {
 }
 
 #[test]
-fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Result<()> {
+fn invalid_catalog_never_replaces_cache_or_downgrades() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let cache = tmp.path().join("catalog-v3.dat");
     fs::write(&cache, b"previous")?;
     let requests = std::cell::RefCell::new(Vec::new());
     let result = fetch_catalog(tmp.path(), |host, path, limit| {
-        assert_eq!(host, "raw.githubusercontent.com");
-        requests.borrow_mut().push((path.to_owned(), limit));
-        Ok(vec![0; package::SIGNATURE_BYTES])
-    });
-    assert!(result.is_err());
-    assert_eq!(
-        requests.into_inner(),
-        [
-            (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/index.sig".to_owned(),
-                package::SIGNATURE_BYTES,
-            ),
-            (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/index.json".to_owned(),
-                package::MAX_INDEX,
-            ),
-        ]
-    );
-    assert_eq!(fs::read(cache)?, b"previous");
-    let requests = std::cell::RefCell::new(Vec::new());
-    let result = fetch_catalog(tmp.path(), |_, path, _| {
-        requests.borrow_mut().push(path.to_owned());
-        if path.ends_with("v3.3/index.sig") || path.ends_with("v3.2/index.sig") {
+        requests
+            .borrow_mut()
+            .push((host.to_owned(), path.to_owned()));
+        if host == "raw.githubusercontent.com" && path.ends_with("index.json") {
             return Err(Error::from(
                 windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
             ));
         }
-        Ok(vec![0; package::SIGNATURE_BYTES])
+        if path.contains("index.sig") {
+            assert_eq!(limit, package::SIGNATURE_BYTES);
+            Ok(vec![0; limit])
+        } else {
+            assert_eq!(limit, package::MAX_INDEX);
+            Ok(b"{}".to_vec())
+        }
     });
-    assert!(result.is_err());
+    assert!(catalog_error(&result.err().unwrap()).contains("校验失败"));
+    let calls = requests.into_inner();
+    assert_eq!(calls.len(), 6);
+    for (pair, (host, prefix, suffix)) in calls.as_chunks::<2>().0.iter().zip([
+        ("wannong719-ui.github.io", "/st-plugins/v3.3/", ""),
+        (
+            "raw.githubusercontent.com",
+            "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/",
+            "",
+        ),
+        (
+            "api.github.com",
+            "/repos/wannong719-ui/st-plugins/contents/v3.3/",
+            "?ref=catalog",
+        ),
+    ]) {
+        for ((actual_host, path), name) in pair.iter().zip(["index.sig", "index.json"]) {
+            assert_eq!(actual_host, host);
+            assert_eq!(*path, format!("{prefix}{name}{suffix}"));
+        }
+    }
+    assert_eq!(fs::read(cache)?, b"previous");
+    Ok(())
+}
+
+#[test]
+fn only_missing_signatures_on_all_sources_allow_older_channels() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let requests = std::cell::RefCell::new(Vec::new());
+    let result = fetch_catalog(tmp.path(), |_, path, _| {
+        requests.borrow_mut().push(path.to_owned());
+        let path = fixture_path(path);
+        assert!(path.ends_with("/index.sig"));
+        if path.contains("/v3.1/") {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::HTTP_E_STATUS_FORBIDDEN,
+            ));
+        }
+        Err(Error::from_hresult(
+            windows::Win32::Foundation::HTTP_E_STATUS_NOT_FOUND,
+        ))
+    });
+    assert!(catalog_error(&result.err().unwrap()).contains("拒绝"));
     let requests = requests.into_inner();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[2].ends_with("v3.1/index.sig") && requests[3].ends_with("v3.1/index.json"));
+    assert_eq!(requests.len(), 9);
+    for (calls, channel) in requests
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(["v3.3", "v3.2", "v3.1"])
+    {
+        assert!(
+            calls
+                .iter()
+                .all(|path| path.contains(&format!("/{channel}/index.sig")))
+        );
+    }
     Ok(())
 }
 
@@ -743,7 +789,8 @@ fn signed_plugin_lifecycle() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let fixture = |host: &str, path: &str, limit: usize| {
-        assert!(matches!(host, "github.com" | "raw.githubusercontent.com"));
+        assert!(matches!(host, "github.com" | "wannong719-ui.github.io"));
+        let path = fixture_path(path);
         if path.ends_with(".stplugin") {
             assert_eq!(
                 path,
@@ -917,6 +964,103 @@ fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
 
 #[test]
 #[ignore = "run plugin-kit/Test-Plugins.ps1 with an isolated test key"]
+fn signed_setup_options() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("ST_PLUGIN_TEST_DIR").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_owned());
+    let dir = Manager::directory()?;
+    let settings = temp.path().join("Data/settings.toml");
+    let refresh = |_: &Path| {
+        fs::create_dir_all(&dir)?;
+        Ok(Catalog(catalog(&fs::read(root.join("catalog-v3.dat"))?)?))
+    };
+    let get = |r: &Release| {
+        let path = r.path();
+        package::read(&root.join(path.rsplit('/').next().unwrap()), r.size)
+    };
+    let ids = ["st.textpick", PADDLE, "st.qrcode"];
+    let offline = |_: &Path| Err(error("offline"));
+    assert!(setup::install(&dir, &ids, offline, |_| panic!(), |_| panic!()).is_err());
+    assert!(!dir.exists());
+    setup::install(
+        &dir,
+        &ids,
+        refresh,
+        |p| {
+            assert_eq!(p.len(), 3);
+            assert!(p[1].activates_engine());
+            assert_eq!(
+                p[1].size,
+                fs::metadata(root.join("paddleocr-1.0.0.stplugin"))
+                    .unwrap()
+                    .len() as usize
+            );
+            false
+        },
+        |_| panic!(),
+    )?;
+    assert!(!settings.exists());
+    assert!(Manager::at(&dir)?.installed.is_empty());
+
+    // Corrupt textpick must not trigger an orphaned model download or block QR.
+    let failed = setup::install(
+        &dir,
+        &ids,
+        refresh,
+        |_| true,
+        |r| {
+            assert_ne!(r.manifest.id, PADDLE);
+            let mut bytes = get(r)?;
+            if r.manifest.id == "st.textpick" {
+                bytes[0] ^= 1;
+            }
+            Ok(bytes)
+        },
+    )?;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(Manager::at(&dir)?.installed.len(), 1);
+    assert!(dir.join("st.qrcode.stplugin").exists());
+    let mut saved = Settings::load()?;
+    saved.plugins.get_mut("st.qrcode").unwrap().enabled = false;
+    saved.write()?;
+    setup::install(
+        &dir,
+        &ids,
+        refresh,
+        |_| true,
+        |r| {
+            if r.manifest.id == PADDLE {
+                return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+            }
+            get(r)
+        },
+    )?;
+    assert_eq!(Manager::at(&dir)?.installed.len(), 2);
+    assert!(!dir.join("st.paddleocr.stplugin").exists());
+    let failed = setup::install(
+        &dir,
+        &ids,
+        refresh,
+        |p| {
+            assert_eq!(p.len(), 1);
+            assert_eq!(p[0].id, PADDLE);
+            true
+        },
+        get,
+    )?;
+    assert!(failed.is_empty());
+    let after = Settings::load()?;
+    assert_eq!(after.ocr_engine.id(), Some(PADDLE));
+    assert!(!after.plugins["st.qrcode"].enabled);
+    assert_eq!(Manager::at(&dir)?.installed.len(), 3);
+    let before = fs::read(&settings)?;
+    setup::install(&dir, &ids, |_| panic!(), |_| panic!(), |_| panic!())?;
+    assert_eq!(fs::read(&settings)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "run plugin-kit/Test-Plugins.ps1 with an isolated test key"]
 fn signed_ocr_tiers() -> Result<()> {
     let fixture = PathBuf::from(std::env::var_os("ST_PLUGIN_TEST_DIR").unwrap());
     let temp = tempfile::tempdir()?;
@@ -924,6 +1068,7 @@ fn signed_ocr_tiers() -> Result<()> {
     let dir = Manager::directory()?;
     fs::create_dir_all(&dir)?;
     let get = |_: &str, path: &str, limit: usize| {
+        let path = fixture_path(path);
         let root = if path.ends_with(".stplugin") {
             fixture.clone()
         } else {
@@ -1138,9 +1283,17 @@ fn signed_batch_download_from_catalog() -> Result<()> {
     assert_eq!(list.len(), 1);
     let prompt = &list[0];
     assert_eq!(prompt.id, id);
+    let legacy = package::legacy(&path, id).is_some();
     let bytes = manager.fetch_update(prompt)?;
     manager.apply_update(prompt, bytes)?;
-    assert_eq!(fs::read(path.with_extension("backup"))?, old);
+    assert_eq!(package::digest(&fs::read(&path)?)?, prompt.sha256);
+    let backup = path.with_extension("backup");
+    // Only compatible v3 packages can be used as rollback targets.
+    if legacy {
+        assert!(!backup.exists());
+    } else {
+        assert_eq!(fs::read(backup)?, old);
+    }
     let upgraded = Manager::at(&dir)?;
     assert_eq!(upgraded.installed[id].version, prompt.version);
     assert!(upgraded.updates(Category::Extension, true).is_empty());
@@ -1410,12 +1563,70 @@ fn check_watermark(manager: Manager) -> Result<()> {
 
 #[cfg(st_channel = "dev")]
 #[test]
-#[ignore = "opt-in benchmark using a local optimized watermark binary"]
+#[ignore = "builds and measures the sibling st-plugins watermark project"]
 fn watermark_timing() -> Result<()> {
     use std::time::Instant;
-    let config = std::env::var("ST_DEV_TEST_CONFIG").unwrap();
-    configure(&["st".into(), "--dev-plugins".into(), config])?;
-    let manager = Manager::load()?;
+    require_normal_user()?;
+    let project = Path::new("../st-plugins/plugins/watermark");
+    // Cargo can redirect the output via config or CARGO_TARGET_DIR. Only use
+    // the executable reported by this successful build, never a guessed path.
+    let build = std::process::Command::new(env!("CARGO"))
+        .current_dir(project)
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "st-watermark",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    assert!(build.status.success(), "水印插件构建失败，已停止基准测试");
+    let exe = build
+        .stdout
+        .split(|&b| b == b'\n')
+        .find_map(|line| {
+            let event: serde_json::Value = serde_json::from_slice(line).ok()?;
+            if event["reason"] == "compiler-artifact" && event["target"]["name"] == "st-watermark" {
+                event["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("Cargo 未报告水印插件路径");
+    let tmp = tempfile::tempdir()?;
+    let binary = tmp.path().join("st-watermark.exe");
+    fs::copy(&exe, &binary)?;
+    fs::copy(
+        project.join("settings.json"),
+        tmp.path().join("settings.json"),
+    )?;
+    let manifest: toml::Table =
+        toml::from_str(&fs::read_to_string(project.join("Cargo.toml"))?).map_err(error)?;
+    let version = manifest["package"]["version"].as_str().unwrap();
+    eprintln!(
+        "水印 v{version} {} SHA-256 {}",
+        exe.display(),
+        package::digest(&fs::read(binary)?)?
+    );
+    let config = tmp.path().join("dev.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"[[plugins]]
+id = "st.watermark"
+api_version = 3
+name = "水印"
+description = "水印性能测试"
+version = "{version}"
+output = "image"
+executable = "st-watermark.exe"
+settings = "settings.json"
+"#
+        ),
+    )?;
+    let manager = Manager::local(&config)?;
     let mut values = manager.schema(WATERMARK)?.prepare(&Default::default())?;
     for (w, h) in [(800, 600), (1920, 1080), (3840, 2160)] {
         let rgb = image::RgbaImage::from_fn(w, h, |x, y| {
@@ -1496,6 +1707,7 @@ fn signed_interactive() -> Result<()> {
     let dir = Manager::directory()?;
     fs::create_dir_all(&dir)?;
     let get = |_: &str, path: &str, limit: usize| {
+        let path = fixture_path(path);
         let root = if path.ends_with(".stplugin") {
             fixture.clone()
         } else {

@@ -73,7 +73,7 @@ pub(super) struct Selection {
     text: RefCell<Option<Rc<Vec<u16>>>>,
 }
 
-fn range(edit: HWND) -> (usize, usize) {
+pub(super) fn range(edit: HWND) -> (usize, usize) {
     let (mut start, mut end) = (0u32, 0u32);
     unsafe {
         SendMessageW(

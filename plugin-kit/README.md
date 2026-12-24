@@ -26,6 +26,16 @@ ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.
 
 **直接双击 `st-dev.exe` 不会加载本地插件。** 要使用刚编译的插件，请通过上面的脚本或带配置参数的命令启动。开发版的设置和本地数据使用 `ST-Dev` 目录，本地调试和签名安装的插件配置分开保存。
 
+## 水印性能测试
+
+在主仓库根目录以普通用户权限运行以下命令。测试会先用同级仓库的锁定依赖构建 Release 水印插件，将 Cargo 返回的 EXE 和当前 `settings.json` 复制到独立临时目录。构建失败会停止测试。无需设置 `ST_DEV_TEST_CONFIG`。
+
+```powershell
+cargo test --locked -- --ignored --exact plugins::tests::watermark_timing --nocapture
+```
+
+日志记录插件版本、源文件路径、EXE 的 SHA-256，以及三种分辨率下的首次耗时和后续五次耗时中位数。PNG 路径各测一次。宿主使用 Debug 构建，比较时请保持宿主配置一致。
+
 ## 签名包联调
 
 ```powershell
@@ -50,7 +60,13 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 
 ## API v3
 
-ST 以普通用户权限运行 Windows x64 官方签名插件，开发版另支持显式指定本地调试清单。两个模式都使用 `plugin.exe --st-v3`，由静态清单确定调用方式。
+ST 支持官方签名插件和用户手动确认的本地扩展。开发版另支持显式指定调试清单。三种方式都使用 `plugin.exe --st-v3`，由静态清单确定调用方式。
+
+### 本地扩展
+
+请从 [API v3 开发指南](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3) 选择示例，按[清单规范](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/manifest.md)和[消息协议](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)开发。使用插件仓库中的 `examples/New-LocalPlugin.ps1` 打包，无需官方密钥。导入只支持普通权限下的 Windows x64 单次任务。支持截图或图片文件转文字、图片转图片、识别结果中的文字转文字。交互采集、OCR 引擎和官方更新通道不对本地包开放。
+
+在两个仓库同级的情况下，从 ST 根目录运行 `./plugin-kit/Test-LocalExtensions.ps1` 可构建并打包三个源码示例，在临时目录验证导入、运行、更新和卸载。只对可信源码运行此测试。
 
 ### 屏幕选区会话
 
@@ -94,7 +110,9 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 | `st.qrcode.stplugin` | 当前签名包。ST 启动时读取本地签名清单，运行前再次验证程序摘要 |
 | `st.qrcode.backup` | 通过验证的备份。首次安装时没有备份，旧协议包不能用于回退 |
 | `catalog-v3.dat` | 所有官方插件共用的签名目录缓存，刷新失败时保留上次有效内容 |
-| `settings\<来源>\<插件 ID>.dpapi` | Windows DPAPI 加密配置，按账户、渠道、来源和 ID 隔离。来源为 `local` 或 `installed` |
+| `settings\<来源>\<插件 ID>.dpapi` | Windows DPAPI 加密配置，按账户、渠道、来源和 ID 隔离。调试和官方包分别使用 `local` 和 `installed` |
+| `imported\` | 手动导入的扩展包和由当前 Windows 账户保护的授权记录。单独复制扩展包不会自动授权 |
+| `settings\imported\` | 本地扩展配置绑定插件 ID 和整包摘要，升级后需重新配置 |
 
 启用、固定和排序偏好保存在 [settings.toml](../README.md#设置如何保存)。插件设置只传递当前清单声明并通过校验的字段。卸载会移除安装包和备份，保留插件设置。
 
@@ -115,7 +133,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 - 主程序编译时嵌入 `plugin-kit/publisher.blob`，格式为 Windows CNG RSA 公钥。公钥可提交。私钥默认位于 `%LOCALAPPDATA%\ST-Publisher\plugin-rsa.dpapi`，仅当前 Windows 用户可通过 DPAPI 解密。不要提交、发布或传到 GitHub Actions。
 - **发布前请安排可恢复的离线密钥备份。** 单独复制 DPAPI 文件到另一台电脑通常无法解密。丢失密钥后需要发布内嵌新公钥的 ST，重新签署目录与插件。普通构建与安装无需私钥。
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
-- 常规模式仅支持官方签名的本机程序。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名证明来源和完整性，无法限制文件访问和联网。
+- 官方下载必须验签。第三方本地包单独校验，无法借用官方 ID、授权或设置。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名和文件摘要无法限制文件访问和联网。
 - ST 提权时以 UAC 配对的普通用户令牌核对桌面登录身份，使用普通权限读写插件目录。每次调用插件时，由 Windows 桌面启动一个普通权限的 ST 工作进程。主程序核对它的程序路径、登录标识、会话及权限后，才通过一次性本机管道传入插件包和任务数据。工作进程验证签名、清单和程序哈希，调用插件后退出。截图和配置不会写入命令行。无法确认普通用户身份时停止调用。未签名的本地开发模式仍要求 ST 以普通权限启动。
 
 ## 主程序发布

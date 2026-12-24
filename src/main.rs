@@ -139,6 +139,7 @@ enum HostEvent {
         window: isize,
     },
     TranslateOcr(ocr::TranslationRequest),
+    LocalText(String, String),
     ConfigurePlugin(String),
     ExtractImage(&'static str, Arc<Frame>),
     RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
@@ -197,6 +198,15 @@ thread_local! {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == plugins::setup::FLAG)
+    {
+        if plugins::setup::run().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     // A one-shot desktop worker must never enter the tray or auto-elevation path.
     if std::env::args_os()
         .nth(1)
@@ -732,6 +742,17 @@ impl App {
                             self.clipboard_command(action, window)
                         }
                         HostEvent::ExtractImage(id, frame) => self.extract_image(id, frame),
+                        HostEvent::LocalText(id, text) => {
+                            let key = id.clone();
+                            if let Err(e) = self.run_plugin_window(
+                                &id,
+                                "正在处理文字…",
+                                None,
+                                move |m| m.run_text(&key, &text),
+                            ) {
+                                report_error(Some(self.hwnd), "无法运行文字扩展", &e);
+                            }
+                        }
                         HostEvent::ConfigurePlugin(id) => {
                             self.plugin_task(
                                 PluginActivity::Background,
@@ -1386,7 +1407,8 @@ impl App {
                 self.options.borrow().appearance.light(),
                 frame.clone(),
                 manager.can_translate(&self.options.borrow()),
-            );
+            )
+            .with_text_extensions(&manager, &self.options.borrow());
             match ocr::PluginWindow::open(
                 self.instance,
                 self.hwnd,
@@ -1792,7 +1814,7 @@ impl App {
             Err(err) => {
                 self.finish_auto_check(false);
                 log_error("更新插件目录失败", &err);
-                "目录暂时不可用，已安装的插件仍可使用。".into()
+                plugins::catalog_error(&err).into()
             }
         };
         self.sync_settings();
@@ -1849,7 +1871,22 @@ impl App {
             .or_else(|| self.settings_window.as_ref().map(settings::Window::hwnd))
             .unwrap_or(self.hwnd);
         match outcome {
+            Ok(plugins::Outcome::Import(candidate)) => {
+                if let Some(panel) = &self.settings_window
+                    && panel.showing_extensions()
+                    && !panel.editing_plugin()
+                    && candidate.confirm(panel.hwnd())
+                {
+                    self.plugin_task(
+                        PluginActivity::Background,
+                        "正在导入本地扩展…",
+                        move |m| m.import(candidate),
+                    );
+                    return;
+                }
+            }
             Ok(plugins::Outcome::Updated(manager, msg)) => {
+                let imported = manager.new_local_id(&self.plugins).map(str::to_owned);
                 let activation = manager.install_settings(&self.plugins, &self.options.borrow());
                 self.plugin_status = msg;
                 if let Some(settings) = activation
@@ -1859,6 +1896,11 @@ impl App {
                     report_error(Some(owner), "未能保存插件设置", &err);
                 }
                 self.update_plugins(manager);
+                if let Some(id) = imported
+                    && let Some(panel) = &self.settings_window
+                {
+                    panel.show_imported(&id);
+                }
             }
             Ok(plugins::Outcome::Translation { .. }) => {
                 // Comparison jobs are consumed by their originating window above.
@@ -2128,6 +2170,32 @@ impl App {
             }
             Request::RefreshCatalog => {
                 self.refresh_catalog();
+                return;
+            }
+            Request::ImportLocal => {
+                if !window.showing_extensions()
+                    || window.editing_plugin()
+                    || self.pending_plugin.is_some()
+                {
+                    return;
+                }
+                if admin::elevated() {
+                    popup::dialog::error(
+                        Some(hwnd),
+                        "导入本地扩展",
+                        "请在「常规」中以普通用户身份重启 ST 后导入。",
+                    );
+                    return;
+                }
+                match output::open_plugin(hwnd) {
+                    Ok(Some(path)) => self.plugin_task(
+                        PluginActivity::Background,
+                        "正在校验本地扩展…",
+                        move |m| m.prepare_import(path),
+                    ),
+                    Ok(None) => {}
+                    Err(e) => report_error(Some(hwnd), "打开扩展包失败", &e),
+                }
                 return;
             }
             Request::UpdateAll(category) => {

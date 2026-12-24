@@ -280,7 +280,7 @@ fn receive(input: &mut impl Read) -> Result<Option<Vec<u8>>> {
 
 // A blocked write, partial stdout frame, or inherited handle must not prevent
 // cancellation. Close the job before joining the bounded pipe pumps.
-fn attach(child: &Child) -> Result<Owned<HANDLE>> {
+pub(super) fn attach(child: &Child) -> Result<Owned<HANDLE>> {
     unsafe {
         let job = Owned::new(CreateJobObjectW(None, None)?);
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

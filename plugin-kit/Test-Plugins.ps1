@@ -76,7 +76,7 @@ try {
     $item = Read-PluginPackage $sample $file $pub
     $null = Merge-PluginCatalog $item $root $rsa $pub -Channel 'v3.3'
     cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact plugins::worker::tests::interactive_worker --nocapture
-    foreach ($test in 'signed_interactive','signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+    foreach ($test in 'signed_setup_options','signed_interactive','signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
     }
 } finally {

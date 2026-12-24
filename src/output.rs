@@ -92,6 +92,14 @@ pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
     from_image(decoded).map(Some)
 }
 
+pub(crate) fn open_plugin(owner: HWND) -> Result<Option<PathBuf>> {
+    open_path(
+        owner,
+        w!("导入本地扩展"),
+        "ST 扩展包 (*.stplugin)\0*.stplugin\0\0",
+    )
+}
+
 fn open_path(owner: HWND, title: PCWSTR, filter: &str) -> Result<Option<PathBuf>> {
     let mut name = [0u16; 32768];
     let filter: Vec<u16> = filter.encode_utf16().collect();
