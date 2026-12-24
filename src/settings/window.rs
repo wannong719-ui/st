@@ -3058,8 +3058,15 @@ mod tests {
             for (i, row) in extensions.iter().enumerate() {
                 let Some(row) = row else { continue };
                 let button = PLUGIN + i * 3;
-                assert!(visible(button));
                 assert_eq!(visible(CONFIGURE + i), row.configurable);
+                if crate::plugins::interactive::supports(&row.id) {
+                    assert!(!visible(button));
+                    assert!(plugin_menu(row, true).is_empty());
+                    panel.0.plugin_choice(row.clone(), 1, true)?;
+                    assert!(panel.next_request().is_none());
+                    continue;
+                }
+                assert!(visible(button));
                 assert_eq!(
                     control_text(panel.0.control(button)),
                     format!("{}，更多操作", row.name)

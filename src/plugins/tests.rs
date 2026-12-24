@@ -1457,7 +1457,7 @@ fn watermark_timing() -> Result<()> {
 fn interactive_scope_is_explicit_and_offline() {
     let valid = serde_json::json!({
         "api_version":3,"id":"st.recording","category":"extension","name":"录屏","description":"离线录制",
-        "version":"0.1.0","min_st_version":"0.6.5","author":"ST","platform":"windows-x86_64",
+        "version":"0.1.0","min_st_version":"0.7.0","author":"ST","platform":"windows-x86_64",
         "mode":"interactive","input":"region","output":"file","entrypoints":["screenshot"],
         "network":false,"permissions":["screen_capture","own_window","save_file"],"executable_sha256":"0".repeat(64)
     });
@@ -1468,7 +1468,7 @@ fn interactive_scope_is_explicit_and_offline() {
         ("category", serde_json::json!("ocr")),
         ("network", serde_json::json!(true)),
         ("entrypoints", serde_json::json!(["history"])),
-        ("min_st_version", serde_json::json!("0.6.4")),
+        ("min_st_version", serde_json::json!("0.6.5")),
         ("input", serde_json::json!("image")),
         ("output", serde_json::json!("text")),
         ("mode", serde_json::json!("once")),
@@ -1527,8 +1527,9 @@ fn signed_interactive() -> Result<()> {
             }
         });
         let now = std::time::Instant::now();
-        manager.interact(id, bounds, control)?;
+        manager.interact(id, bounds, control.clone(), true)?;
         trigger.join().unwrap();
+        assert_eq!(control.stopped(), !cancel);
         assert!(now.elapsed().as_secs() < 12);
     }
     Ok(())

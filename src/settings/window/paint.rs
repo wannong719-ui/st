@@ -269,7 +269,7 @@ impl Canvas {
 
     fn extension_icon(
         &self,
-        id: Option<crate::plugins::Icon>,
+        plugin: Option<(&str, crate::plugins::Icon)>,
         builtin: usize,
         disabled: bool,
         x: f32,
@@ -279,7 +279,28 @@ impl Canvas {
         let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         use crate::plugins::Icon;
-        let icon = match id {
+        if let Some(("st.recording", _)) = plugin {
+            self.fill(
+                x,
+                y - size / 2.,
+                size,
+                size,
+                size * 0.23,
+                if disabled { t.hover } else { 0x3048de },
+            );
+            unsafe {
+                self.brush
+                    .SetColor(&rgb(if disabled { t.muted } else { WHITE }));
+            }
+            let center = windows_numerics::Vector2 {
+                X: x + size / 2.,
+                Y: y,
+            };
+            crate::toolbar::Icon::new(&self.target, &self.brush, center, size / 21.)
+                .recording(rgb(if disabled { t.muted } else { 0x68ffe0 }));
+            return;
+        }
+        let icon = match plugin.map(|(_, icon)| icon) {
             Some(Icon::Translate) => 3,
             Some(Icon::Textpick) => 8,
             Some(Icon::Ocr) => 0,
@@ -427,7 +448,9 @@ impl Canvas {
     fn row(&mut self, item: &Entry, y: f32, index: usize, activity: Option<&PluginActivity>) {
         let t = self.theme;
         self.extension_icon(
-            item.plugin.as_ref().map(|p| p.profile.icon),
+            item.plugin
+                .as_ref()
+                .map(|p| (p.id.as_str(), p.profile.icon)),
             item.id,
             item.installed && !item.active,
             239.,
@@ -1952,7 +1975,14 @@ impl Canvas {
         let height = 306. + text_height;
         let y = self.prompt_frame(title, height);
         let bottom = y + height;
-        self.extension_icon(Some(prompt.profile.icon), 7, false, 214., y + 88., 46.);
+        self.extension_icon(
+            Some((prompt.id.as_str(), prompt.profile.icon)),
+            7,
+            false,
+            214.,
+            y + 88.,
+            46.,
+        );
         self.text(&prompt.name, NAME, 274., y + 77., 360., t.text);
         self.text(&meta, VERSION, 274., y + 100., 360., t.muted);
         self.draw_paragraph(&paragraph, 214., y + 125., t.text);

@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -31,17 +31,90 @@ pub(super) fn check_settings(id: &str, schema: &configuration::Schema) -> Result
     Ok(())
 }
 
+#[derive(Default)]
+struct Signals {
+    command: AtomicU8,
+    stopped: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Control(Arc<AtomicU8>);
+pub(crate) struct Control(Arc<Signals>);
 impl Control {
     pub fn stop(&self) {
-        self.0.fetch_max(1, Ordering::Relaxed);
+        self.0.command.fetch_max(1, Ordering::Relaxed);
     }
     pub fn cancel(&self) {
-        self.0.store(2, Ordering::Relaxed);
+        self.0.command.store(2, Ordering::Relaxed);
     }
     pub(super) fn current(&self) -> u8 {
-        self.0.load(Ordering::Relaxed)
+        self.0.command.load(Ordering::Relaxed)
+    }
+
+    // A stop request can precede the last frame. Only a validated "stopped"
+    // event releases the screen for another capture. Keep the preview alive.
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Relaxed)
+    }
+    pub(super) fn mark_stopped(&self) {
+        self.0.stopped.store(true, Ordering::Relaxed);
+    }
+    fn poll(&self, just_stopped: bool) -> Result<u8> {
+        if just_stopped {
+            self.mark_stopped();
+        }
+        Ok(self.current())
+    }
+}
+
+// Each preview keeps its own child and result. Only the newest session can
+// still be capturing, since stopped is irreversible and launches are serialized.
+#[derive(Default)]
+pub(crate) struct Sessions(Vec<(Control, crate::Pending<()>)>);
+
+impl Sessions {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.0.last().is_some_and(|(control, _)| !control.stopped())
+    }
+
+    pub fn add(&mut self, control: Control, task: crate::Pending<()>) {
+        debug_assert!(!self.capturing());
+        self.0.push((control, task));
+    }
+
+    // Never choose an arbitrary preview for the tray's discard command.
+    pub fn tray_target(&self) -> Option<&Control> {
+        let (control, _) = self.0.last()?;
+        (self.len() == 1 || !control.stopped()).then_some(control)
+    }
+
+    pub fn reap(&mut self, mut on_error: impl FnMut(windows::core::Error)) {
+        self.0.retain(|(_, task)| match task.take_result() {
+            None => true,
+            Some(result) => {
+                if let Err(error) = result {
+                    on_error(error);
+                }
+                false
+            }
+        });
+    }
+
+    pub fn shutdown(&mut self) {
+        // Signal all children before waiting for any one of them.
+        for (control, _) in &self.0 {
+            control.cancel();
+        }
+        for (_, task) in self.0.drain(..) {
+            let _ = task.worker.join();
+        }
     }
 }
 
@@ -85,20 +158,34 @@ fn start(bounds: RECT, settings: &configuration::Values) -> Result<Vec<u8>> {
 }
 
 impl Manager {
-    pub(crate) fn interact(&self, id: &str, bounds: RECT, control: Control) -> Result<()> {
+    pub(crate) fn interact(
+        &self,
+        id: &str,
+        bounds: RECT,
+        control: Control,
+        light: bool,
+    ) -> Result<()> {
         if !supports(id) {
             return Err(error("不支持此交互插件"));
         }
-        let settings = if self.configurable(id) {
+        let mut settings = if self.configurable(id) {
             self.schema(id)?
                 .prepare(&configuration::load(id)?.unwrap_or_default())?
         } else {
             Default::default()
         };
+        if id == "st.recording" {
+            settings.insert(
+                "st_appearance".into(),
+                if light { "light" } else { "dark" }.into(),
+            );
+        }
         let data = start(bounds, &settings)?;
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return run(local.command(id)?, data, &mut || Ok(control.current()));
+            return run(local.command(id)?, data, &mut |stopped| {
+                control.poll(stopped)
+            });
         }
         let expected = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
         let user = User::current()?;
@@ -112,7 +199,7 @@ impl Manager {
             return worker::request(&user, token, expected, bytes, data, Some(&control)).map(drop);
         }
         let (command, _dir) = runtime::signed_command(bytes, expected)?;
-        run(command, data, &mut || Ok(control.current()))
+        run(command, data, &mut |stopped| control.poll(stopped))
     }
 }
 
@@ -214,9 +301,9 @@ fn attach(child: &Child) -> Result<Owned<HANDLE>> {
 pub(super) fn run(
     mut command: Command,
     data: Vec<u8>,
-    control: &mut dyn FnMut() -> Result<u8>,
+    control: &mut dyn FnMut(bool) -> Result<u8>,
 ) -> Result<()> {
-    if control()? != 0 {
+    if control(false)? != 0 {
         return Ok(());
     }
     let mut child = command
@@ -260,6 +347,7 @@ pub(super) fn run(
     )?;
     let result = (|| {
         let mut state = State::Starting;
+        let mut just_stopped = false;
         let mut sent = 0;
         let mut deadline = Instant::now() + READY;
         let mut requested = None;
@@ -269,7 +357,7 @@ pub(super) fn run(
             if now >= deadline || requested.is_some_and(|limit| now >= limit) {
                 return Err(error("交互插件响应超时，已结束进程"));
             }
-            let action = control()?;
+            let action = control(std::mem::take(&mut just_stopped))?;
             if action > sent && state != State::Done && !(action == 1 && state == State::Stopped) {
                 let msg: &[u8] = if action == 1 {
                     br#"{"type":"stop","bytes":0}"#
@@ -295,7 +383,9 @@ pub(super) fn run(
             }
             match events.recv_timeout(TICK) {
                 Ok(data) if !data.is_empty() => {
-                    state = state.next(&data)?;
+                    let next = state.next(&data)?;
+                    just_stopped = state != State::Stopped && next == State::Stopped;
+                    state = next;
                     deadline = now
                         + if state == State::Done {
                             commands = None;
@@ -325,6 +415,92 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Pending;
+
+    #[test]
+    fn previews_finish_out_of_order_without_unlocking_an_active_capture() -> Result<()> {
+        let mut sessions = Sessions::default();
+        let start = |sessions: &mut Sessions| -> Result<_> {
+            assert!(!sessions.capturing());
+            let control = Control::default();
+            let (tx, rx) = mpsc::channel();
+            let task = Pending::start("capture", None, Box::new(move || rx.recv().unwrap()))?;
+            sessions.add(control.clone(), task);
+            assert!(sessions.capturing());
+            Ok((control, tx))
+        };
+        let (first, save) = start(&mut sessions)?;
+        sessions.tray_target().unwrap().stop();
+        assert!(sessions.capturing());
+        first.mark_stopped();
+        assert!(sessions.tray_target().unwrap().stopped());
+
+        let (second, fail) = start(&mut sessions)?;
+        second.mark_stopped();
+        assert!(sessions.tray_target().is_none());
+        let (third, finish) = start(&mut sessions)?;
+        sessions.tray_target().unwrap().stop();
+        assert_eq!(
+            (first.current(), second.current(), third.current()),
+            (1, 0, 1)
+        );
+
+        let deadline = Instant::now() + EXIT;
+        let mut errors = vec![];
+        fail.send(Err(error("预览异常退出"))).unwrap();
+        while errors.is_empty() {
+            assert!(Instant::now() < deadline);
+            sessions.reap(|e| errors.push(e.message()));
+            std::thread::yield_now();
+        }
+        assert_eq!(errors, ["预览异常退出"]);
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.capturing());
+        third.mark_stopped();
+        assert!(sessions.tray_target().is_none());
+        save.send(Ok(())).unwrap();
+        finish.send(Ok(())).unwrap();
+        while !sessions.is_empty() {
+            assert!(Instant::now() < deadline);
+            sessions.reap(|e| panic!("{e}"));
+            std::thread::yield_now();
+        }
+        assert!(sessions.tray_target().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_cancels_previews_and_capture_before_joining() -> Result<()> {
+        let mut sessions = Sessions::default();
+        let first = Control::default();
+        let second = Control::default();
+        let active = second.clone();
+        let (tx, rx) = mpsc::channel();
+        let task = Pending::start(
+            "preview",
+            None,
+            Box::new(move || {
+                let deadline = Instant::now() + EXIT;
+                while active.current() != 2 && Instant::now() < deadline {
+                    std::thread::sleep(TICK);
+                }
+                tx.send(active.current()).unwrap();
+                Ok(())
+            }),
+        )?;
+        sessions.add(first.clone(), task);
+        first.mark_stopped();
+        sessions.add(
+            second,
+            Pending::start("capture", None, Box::new(|| Ok(())))?,
+        );
+        sessions.shutdown();
+        assert_eq!(first.current(), 2);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert_eq!(sessions.len(), 0);
+        Ok(())
+    }
+
     fn bounds() -> RECT {
         RECT {
             left: -1920,
@@ -393,6 +569,13 @@ mod tests {
         assert!(receive(&mut &u32::MAX.to_le_bytes()[..]).is_err());
         assert!(receive(&mut &[2, 0, 0, 0, 1][..]).is_err());
         let control = Control::default();
+        let session = control.clone();
+        assert!(!session.stopped());
+        control.stop();
+        assert_eq!(control.poll(false)?, 1);
+        assert!(!session.stopped());
+        assert_eq!(control.poll(true)?, 1);
+        assert!(session.stopped());
         control.cancel();
         control.stop();
         assert_eq!(control.current(), 2);
@@ -405,7 +588,7 @@ mod tests {
         let mut cmd = Command::new("cmd.exe");
         cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
             .args(["/D", "/C", "exit", "0"]);
-        assert!(run(cmd, start(bounds(), &Default::default())?, &mut || Ok(0)).is_err());
+        assert!(run(cmd, start(bounds(), &Default::default())?, &mut |_| Ok(0)).is_err());
         Ok(())
     }
 
@@ -421,7 +604,7 @@ mod tests {
                 "[Console]::OpenStandardOutput().WriteByte(10); Start-Sleep -Seconds 60; #",
             ]);
         let now = Instant::now();
-        let err = run(cmd, vec![b' '; protocol::HEADER], &mut || {
+        let err = run(cmd, vec![b' '; protocol::HEADER], &mut |_| {
             Ok(if now.elapsed() > Duration::from_millis(500) {
                 2
             } else {
@@ -441,7 +624,7 @@ mod tests {
         let file = std::path::Path::new("../st-plugins/plugins/common/protocol/interactive.toml");
         let manager = Manager::local(file)?;
         let now = Instant::now();
-        manager.interact("st.recording", bounds(), Control::default())?;
+        manager.interact("st.recording", bounds(), Control::default(), false)?;
         assert!(now.elapsed() >= Duration::from_secs(20));
         Ok(())
     }

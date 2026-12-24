@@ -372,6 +372,7 @@ struct ComApartment;
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        popup::rounded::clear_cache();
         unsafe {
             CoUninitialize();
         }
@@ -390,7 +391,7 @@ struct App {
     plugin_updates: plugin_updates::Updates,
     catalog_status: String,
     pending_plugin: Option<PluginJob>,
-    session: Option<(plugins::interactive::Control, Pending<()>)>,
+    sessions: plugins::interactive::Sessions,
     auto_output: Option<(usize, Arc<Frame>)>,
     translation_queue: VecDeque<ocr::TranslationRequest>,
     picked_translation: ocr::PickedTranslation,
@@ -618,7 +619,7 @@ impl App {
                 plugin_updates: Default::default(),
                 catalog_status: String::new(),
                 pending_plugin: None,
-                session: None,
+                sessions: Default::default(),
                 auto_output: None,
                 translation_queue: VecDeque::new(),
                 picked_translation: ocr::PickedTranslation::default(),
@@ -712,14 +713,9 @@ impl App {
                         HostEvent::OcrReady => self.ocr_ready(),
                         HostEvent::CheckPluginUpdates => self.check_plugin_updates(),
                         HostEvent::PluginReady => {
-                            if let Some((_, task)) = &self.session
-                                && let Some(result) = task.take_result()
-                            {
-                                self.session = None;
-                                if let Err(e) = result {
-                                    report_error(Some(self.hwnd), "屏幕采集失败", &e);
-                                }
-                            }
+                            self.sessions.reap(|e| {
+                                report_error(Some(self.hwnd), "屏幕采集失败", &e);
+                            });
                             self.catalog_ready();
                             self.plugin_ready();
                         }
@@ -757,7 +753,7 @@ impl App {
                         }
                         HostEvent::TrayMenu => {
                             let action = self.tray_menu()?;
-                            if action == MENU_EXIT {
+                            if action == MENU_EXIT && self.confirm_exit() {
                                 return Ok(());
                             }
                         }
@@ -804,7 +800,11 @@ impl App {
                                 return Ok(());
                             }
                         }
-                        HostEvent::Quit => return Ok(()),
+                        HostEvent::Quit => {
+                            if self.confirm_exit() {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 self.advance_ocr_translation();
@@ -820,7 +820,7 @@ impl App {
         if let Some(task) = MenuCapture::take_task() {
             self.accept_capture(task);
         }
-        if !self.capture_busy() {
+        if self.overlay.is_none() && self.pending.is_none() && !self.sessions.capturing() {
             MENU_CAPTURE.replace(MenuCapture::Armed);
         }
     }
@@ -830,7 +830,7 @@ impl App {
     }
 
     fn start_capture_with(&mut self, mode: CaptureMode) {
-        if self.session.is_some() {
+        if self.sessions.capturing() {
             self.notify("正在采集屏幕，请先在插件窗口或托盘中结束采集");
             return;
         }
@@ -985,8 +985,12 @@ impl App {
             let Some(bounds) = overlay.desktop_selection() else {
                 return;
             };
-            if self.session.is_some() || !self.plugins.enabled(id, &self.options.borrow()) {
-                self.notify("请先结束当前采集，并在扩展管理中启用插件");
+            if self.sessions.capturing() {
+                self.notify("正在采集屏幕，请先在插件窗口或托盘中结束采集");
+                return;
+            }
+            if !self.plugins.enabled(id, &self.options.borrow()) {
+                self.notify("请先在扩展管理中启用插件");
                 return;
             }
             // Close the overlay before launching the plugin. Do not compose or encode the frame.
@@ -995,8 +999,9 @@ impl App {
             let signal = control.clone();
             let manager = self.plugins.clone();
             let id = id.to_owned();
-            match self.plugin_worker(move || manager.interact(&id, bounds, signal)) {
-                Ok(task) => self.session = Some((control, task)),
+            let light = self.options.borrow().appearance.light();
+            match self.plugin_worker(move || manager.interact(&id, bounds, signal, light)) {
+                Ok(task) => self.sessions.add(control, task),
                 Err(e) => report_error(Some(self.hwnd), "无法启动屏幕采集", &e.into()),
             }
             return;
@@ -1127,8 +1132,9 @@ impl App {
         }
     }
 
+    // Keep setup, updates and restart blocked until every preview exits.
     fn capture_busy(&self) -> bool {
-        self.overlay.is_some() || self.pending.is_some() || self.session.is_some()
+        self.overlay.is_some() || self.pending.is_some() || !self.sessions.is_empty()
     }
 
     fn show_canvas(&mut self, transparent: bool, image: bool) {
@@ -2477,23 +2483,36 @@ impl App {
         }
     }
 
+    fn confirm_exit(&self) -> bool {
+        let count = self.sessions.len();
+        count == 0
+            || popup::dialog::confirm(
+                self.hwnd,
+                "退出 ST？",
+                &format!("退出将关闭全部 {count} 个采集或预览窗口，未保存的内容将丢失。"),
+                "确认退出",
+                true,
+            )
+    }
+
     fn tray_menu(&mut self) -> Result<usize> {
         let options = self.options.borrow().clone();
-        let action = tray::show(self.hwnd, &options, self.session.is_some())?;
-        if let Some((control, _)) = &self.session {
+        let action = tray::show(self.hwnd, &options, self.sessions.tray_target())?;
+        // A capture can stop while the menu is open.
+        if let Some(control) = self.sessions.tray_target() {
             match action {
                 MENU_STOP => control.stop(),
-                MENU_CANCEL => control.cancel(),
-                MENU_EXIT
-                    if !popup::dialog::confirm(
-                        self.hwnd,
-                        "退出 ST？",
-                        "退出会取消当前屏幕采集，未保存的内容将丢失。",
-                        "取消采集并退出",
-                        true,
-                    ) =>
+                MENU_CANCEL
+                    if !control.stopped()
+                        || popup::dialog::confirm(
+                            self.hwnd,
+                            "丢弃采集结果？",
+                            "未保存的内容将丢失。",
+                            "丢弃",
+                            true,
+                        ) =>
                 {
-                    return Ok(0);
+                    control.cancel()
                 }
                 _ => {}
             }
@@ -2536,10 +2555,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.selection_progress = None;
-        if let Some((control, task)) = self.session.take() {
-            control.cancel();
-            let _ = task.worker.join();
-        }
+        self.sessions.shutdown();
         if self.plugin_updates.installing
             && let Some(task) = self.pending_plugin.take()
         {

@@ -142,7 +142,7 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         || manifest.api_version != 3
         || (manifest.mode == "interactive"
             && (manifest.category != Some(super::Category::Extension)
-                || manifest.min_st_version < semver::Version::new(0, 6, 5)))
+                || manifest.min_st_version < semver::Version::new(0, 7, 0)))
         || !valid_contract(
             &manifest.id,
             manifest.profile().category,

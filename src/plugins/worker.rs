@@ -35,6 +35,9 @@ pub(crate) const FLAG: &str = "--st-plugin-worker";
 const CONNECT: Duration = Duration::from_secs(8);
 const TRANSFER: Duration = Duration::from_secs(10);
 use super::protocol::{MAX_INPUT, max_output};
+// Internal worker-to-host status. The plugin protocol remains unchanged.
+// 0 and 1 are final success/error replies. This one has no trailing payload.
+const CAPTURE_STOPPED: u8 = 2;
 const MAX_HEADER: usize = 16384;
 const MAX_ERROR: usize = 1024;
 // A nonblocking write larger than the pipe quota can succeed with zero bytes.
@@ -181,6 +184,37 @@ impl Pipe {
         Ok(())
     }
 
+    fn wait_for_session(&mut self, control: &interactive::Control) -> Result<Vec<u8>> {
+        let mut sent = 0;
+        let mut cancel_deadline = None;
+        loop {
+            if self.available()? != 0 {
+                self.deadline = Instant::now() + TRANSFER;
+                let status = self.receive(1)?;
+                if status != [CAPTURE_STOPPED] {
+                    return Ok(status);
+                }
+                if control.stopped() {
+                    return Err(error("重复的采集停止消息"));
+                }
+                control.mark_stopped();
+            }
+            let action = control.current();
+            if action > sent && !(action == 1 && control.stopped()) {
+                self.deadline = Instant::now() + TRANSFER;
+                self.send(&[action])?;
+                sent = action;
+                if action == 2 {
+                    cancel_deadline = Some(self.deadline);
+                }
+            }
+            if cancel_deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(error("交互插件取消超时"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn receive(&mut self, limit: usize) -> Result<Vec<u8>> {
         let mut size = [0; 4];
         self.read(&mut size)?;
@@ -240,23 +274,13 @@ pub(super) fn request(
     drop(data);
     // The normal-user worker enforces handshake, heartbeat and exit deadlines.
     // Closing either end also aborts the session on the other side.
-    if let Some(control) = control {
-        let mut sent = 0;
-        while pipe.available()? == 0 {
-            let action = control.current();
-            if action > sent {
-                pipe.deadline = Instant::now() + TRANSFER;
-                pipe.send(&[action])?;
-                sent = action;
-            }
-            if sent == 2 && Instant::now() >= pipe.deadline {
-                return Err(error("交互插件取消超时"));
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-    pipe.deadline = Instant::now() + runtime::timeout(&expected.id) + TRANSFER;
-    match pipe.receive(1)?.as_slice() {
+    let status = if let Some(control) = control {
+        pipe.wait_for_session(control)?
+    } else {
+        pipe.deadline = Instant::now() + runtime::timeout(&expected.id) + TRANSFER;
+        pipe.receive(1)?
+    };
+    match status.as_slice() {
         [0] if control.is_some() => pipe.receive(0),
         [0] => pipe.receive(max_output(expected.output == "image")),
         [1] => Err(error(String::from_utf8_lossy(&pipe.receive(MAX_ERROR)?))),
@@ -279,7 +303,11 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let data = pipe.receive(super::protocol::HEADER)?;
         let (command, _dir) = runtime::signed_command(bytes, &expected)?;
         let mut requested = 0;
-        interactive::run(command, data, &mut || {
+        interactive::run(command, data, &mut |just_stopped| {
+            if just_stopped {
+                pipe.deadline = Instant::now() + TRANSFER;
+                pipe.send(&[CAPTURE_STOPPED])?;
+            }
             if pipe.available()? != 0 {
                 pipe.deadline = Instant::now() + Duration::from_secs(1);
                 match pipe.receive(1)?.as_slice() {
@@ -343,7 +371,9 @@ mod tests {
             pipe.send(br#"{"type":"start","bytes":0,"settings":{},"region":{"x":-10,"y":0,"width":42,"height":30}}"#)?;
             thread::sleep(Duration::from_millis(500));
             pipe.send(&[action])?;
-            assert_eq!(pipe.receive(1)?, [0]);
+            let control = interactive::Control::default();
+            assert_eq!(pipe.wait_for_session(&control)?, [0]);
+            assert_eq!(control.stopped(), action == 1);
             assert!(pipe.receive(0)?.is_empty());
             worker.join().unwrap()?;
         }

@@ -468,6 +468,16 @@ pub fn draw(
             scale,
         );
         if let Action::Plugin(i) = action
+            && layout.actions.plugin_id(i) == Some("st.recording")
+        {
+            icon.recording(if enabled {
+                color(248, 88, 90)
+            } else {
+                icon_color
+            });
+            continue;
+        }
+        if let Action::Plugin(i) = action
             && layout
                 .actions
                 .plugins
@@ -643,6 +653,31 @@ impl<'a> Icon<'a> {
                     None,
                 );
             }
+        }
+    }
+
+    // ST's capture corners with a recording dot, shared by F1 and Extensions.
+    pub(crate) fn recording(&self, dot: D2D1_COLOR_F) {
+        for x in [-1., 1.] {
+            for y in [-1., 1.] {
+                self.path(&[
+                    (x * 4., y * 8.),
+                    (x * 7., y * 8.),
+                    (x * 8., y * 7.),
+                    (x * 8., y * 4.),
+                ]);
+            }
+        }
+        unsafe {
+            self.brush.SetColor(&dot);
+            self.target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: self.point((0., 0.)),
+                    radiusX: 4.3 * self.scale,
+                    radiusY: 4.3 * self.scale,
+                },
+                self.brush,
+            );
         }
     }
 

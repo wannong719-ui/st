@@ -1,19 +1,27 @@
 use super::*;
 use crate::popup::menu::{self, Item};
 
-pub(super) fn show(hwnd: HWND, options: &settings::Settings, active: bool) -> Result<usize> {
+pub(super) fn show(
+    hwnd: HWND,
+    options: &settings::Settings,
+    session: Option<&plugins::interactive::Control>,
+) -> Result<usize> {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
     }
     let mut menu = items(options);
-    if active {
-        menu.splice(
-            ..1,
-            [
-                Item::new(MENU_STOP, "\u{e71a}", "停止采集并预览"),
-                Item::new(MENU_CANCEL, "\u{e711}", "取消屏幕采集"),
-            ],
-        );
+    if let Some(control) = session {
+        if control.stopped() {
+            menu.insert(1, Item::new(MENU_CANCEL, "\u{e711}", "丢弃采集结果…"));
+        } else {
+            menu.splice(
+                ..1,
+                [
+                    Item::new(MENU_STOP, "\u{e71a}", "停止采集并预览"),
+                    Item::new(MENU_CANCEL, "\u{e711}", "取消屏幕采集"),
+                ],
+            );
+        }
     }
     menu::at_cursor(hwnd, options.appearance.light(), menu)
 }
