@@ -93,6 +93,12 @@ const PROMPT_ACCEPT: usize = 165;
 const PROMPT_CLOSE: usize = 166;
 const UPDATE_ALL: usize = 167;
 const AUTO_UPDATE: usize = 168;
+const REFRESH_CATALOG: usize = 169;
+const EXTENSIONS_MORE: usize = 59;
+const MENU_IMPORT: usize = 1;
+const MENU_GUIDE: usize = 2;
+const MENU_FOLDER: usize = 3;
+const GUIDE_URL: &str = "https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3";
 const UPDATES_PER_PAGE: usize = 7;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
@@ -123,6 +129,7 @@ pub enum Request {
     Close,
     ClearHistory,
     RefreshCatalog,
+    ImportLocal,
     AutoUpdate(Category),
     UpdateAll(Category),
     UpdatesConfirmed(Vec<DownloadPrompt>),
@@ -170,7 +177,8 @@ impl Request {
                     tool.enabled = !tool.enabled;
                 }
             }
-            Self::RefreshCatalog
+            Self::ImportLocal
+            | Self::RefreshCatalog
             | Self::UpdateAll(_)
             | Self::UpdatesConfirmed(_)
             | Self::Plugin(_)
@@ -339,6 +347,7 @@ impl PluginPrompt {
 fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     let mut items = Vec::new();
     if p.tool.enabled
+        && p.local.as_ref().is_none_or(|input| input.file)
         && p.profile.category == Category::Extension
         && !crate::plugins::interactive::supports(&p.id)
     {
@@ -596,7 +605,7 @@ impl Window {
             if crate::plugins::development() {
                 ids.push(RELOAD_LOCAL);
             } else {
-                ids.extend([AUTO_UPDATE, UPDATE_ALL]);
+                ids.extend([AUTO_UPDATE, UPDATE_ALL, REFRESH_CATALOG, EXTENSIONS_MORE]);
             }
             for i in 0..PER_PAGE {
                 let base = PLUGIN + 3 * i;
@@ -735,6 +744,16 @@ impl Window {
 
     pub fn showing_extensions(&self) -> bool {
         self.0.page.get() == Page::Extensions
+    }
+
+    pub(crate) fn show_imported(&self, id: &str) {
+        if self.showing_extensions() && !self.editing_plugin() {
+            self.0.filter.set(0);
+            self.0.plugin_page.set(0);
+            unsafe {
+                let _ = SetWindowTextW(self.0.control(SEARCH), &windows::core::HSTRING::from(id));
+            }
+        }
     }
 
     pub fn showing_plugins(&self) -> bool {
@@ -902,6 +921,13 @@ impl State {
                 .count(),
             Category::Ocr => self.engines.borrow().iter().filter(available).count(),
         }
+    }
+
+    fn can_refresh_catalog(&self) -> bool {
+        self.update_category().is_some()
+            && !self.catalog_checking.get()
+            && self.update_progress.get().is_none()
+            && !self.plugin_busy()
     }
 
     fn plugin_busy(&self) -> bool {
@@ -1413,38 +1439,82 @@ impl State {
         Ok(())
     }
 
-    #[cfg(test)]
     fn open_web_page(&self, url: &str) {
-        tests::OPENED_URL.set(Some(url.to_owned()));
+        if !self.shell_open(url.as_ref()) {
+            #[cfg(not(test))]
+            crate::popup::dialog::info(
+                self.hwnd,
+                "打开链接",
+                &format!("无法打开默认浏览器，请手动访问以下地址。\r\n\r\n{url}"),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn shell_open(&self, target: &std::ffi::OsStr) -> bool {
+        tests::OPENED_TARGET.set(Some(target.to_string_lossy().into_owned()));
+        true
     }
 
     #[cfg(not(test))]
-    fn open_web_page(&self, url: &str) {
+    fn shell_open(&self, target: &std::ffi::OsStr) -> bool {
         use windows::Win32::UI::Shell::ShellExecuteW;
-        let wide: Vec<_> = url.encode_utf16().chain(Some(0)).collect();
+        let wide = windows::core::HSTRING::from(target);
         unsafe {
             let opened = ShellExecuteW(
                 Some(self.hwnd),
                 w!("open"),
-                PCWSTR(wide.as_ptr()),
+                &wide,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
-            if opened.0 as isize <= 32 {
-                crate::popup::dialog::info(
-                    self.hwnd,
-                    "打开链接",
-                    &format!("无法打开默认浏览器，请手动访问以下地址。\r\n\r\n{url}"),
-                );
-            }
+            opened.0 as isize > 32
         }
+    }
+
+    fn can_import(&self) -> bool {
+        self.update_category() == Some(Category::Extension)
+            && !self.plugin_busy()
+            && self.update_progress.get().is_none()
+    }
+
+    fn extensions_menu(&self) -> Vec<Item> {
+        vec![
+            Item::new(MENU_IMPORT, "\u{e710}", "导入本地扩展…").enabled(self.can_import()),
+            Item::new(MENU_GUIDE, "\u{e943}", "扩展开发文档"),
+            Item::new(MENU_FOLDER, "\u{e8da}", "打开扩展目录")
+                .enabled(self.plugin_access_error.is_none()),
+        ]
+    }
+
+    fn extensions_choice(&self, choice: usize) -> Result<()> {
+        if self.page.get() != Page::Extensions || crate::plugins::development() {
+            return Ok(());
+        }
+        match choice {
+            MENU_IMPORT if self.can_import() => return self.send(Request::ImportLocal),
+            MENU_GUIDE => self.open_web_page(GUIDE_URL),
+            MENU_FOLDER if self.plugin_access_error.is_none() => {
+                let dir = crate::plugins::Manager::directory()?;
+                crate::plugins::as_normal_user(|| Ok(std::fs::create_dir_all(&dir)?))?;
+                if !self.shell_open(dir.as_os_str()) {
+                    return Err(Error::new(
+                        E_FAIL,
+                        format!("无法打开扩展目录 {}", dir.display()),
+                    ));
+                }
+            }
+            _ => (),
+        }
+        Ok(())
     }
 
     fn plugin_choice(&self, p: crate::plugins::Row, choice: usize, dev: bool) -> Result<()> {
         use crate::plugins::Command;
         let request = match choice {
             1 if p.tool.enabled
+                && p.local.as_ref().is_none_or(|input| input.file)
                 && p.profile.category == Category::Extension
                 && !crate::plugins::interactive::supports(&p.id) =>
             {
@@ -1572,6 +1642,27 @@ impl State {
         }
         use crate::plugins::Command;
         let request = match id {
+            EXTENSIONS_MORE => {
+                if self.page.get() != Page::Extensions || crate::plugins::development() {
+                    return Ok(());
+                }
+                let choice = menu::below(
+                    self.hwnd,
+                    self.control(id),
+                    self.theme.get().light,
+                    self.extensions_menu(),
+                )?;
+                return self.extensions_choice(choice);
+            }
+            REFRESH_CATALOG => {
+                if self.can_refresh_catalog() {
+                    self.send(Request::RefreshCatalog)?;
+                    self.catalog_checking.set(true);
+                    self.catalog_fresh.set(false);
+                    return self.refresh();
+                }
+                return Ok(());
+            }
             AUTO_UPDATE | UPDATE_ALL => {
                 let Some(category) = self.update_category() else {
                     return Ok(());
@@ -1997,6 +2088,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, name, description)| crate::plugins::Row {
+            local: None,
             profile: crate::plugins::Profile::fixture(id),
             id: id.into(),
             name: name.into(),
@@ -2280,7 +2372,7 @@ mod tests {
             &settings,
             None,
             rows.clone(),
-            "目录暂时不可用，已安装的插件仍可使用。",
+            "无法连接插件目录，请检查网络或代理后重试",
         )?;
         if let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW") {
             export_preview(
@@ -2591,6 +2683,165 @@ mod tests {
                     row.id.clone()
                 )))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extensions_more_menu_badge_and_guide() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        assert!(!(OCR_ENGINE..OCR_ENGINE + ENGINES_PER_PAGE).contains(&EXTENSIONS_MORE));
+        let mut rows = catalog_rows();
+        let mut local = rows[1].clone();
+        local.profile = crate::plugins::Profile::fixture("example.image-to-text");
+        local.local = Some(crate::plugins::imports::Inputs {
+            screenshot: true,
+            file: true,
+        });
+        local.id = format!("example.image-to-text@{}", "a".repeat(64));
+        local.name = "图片尺寸".into();
+        local.description = "显示所选图片的宽度和高度".into();
+        local.version = semver::Version::new(1, 0, 0);
+        local.installed = true;
+        local.tool.enabled = false;
+        rows.push(local.clone());
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            panel.set_update_state(false, true, None);
+            let settings = Settings {
+                appearance,
+                ..Default::default()
+            };
+            panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
+            assert_eq!(
+                control_text(state.control(EXTENSIONS_MORE)),
+                "扩展管理，更多操作"
+            );
+            let menu = menu::Menu::new(state.extensions_menu(), 1., state.theme.get().light)?;
+            unsafe {
+                let m = menu.handle();
+                assert_eq!(GetMenuItemCount(Some(m)), 3);
+                for (i, id) in [MENU_IMPORT, MENU_GUIDE, MENU_FOLDER]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(GetMenuItemID(m, i as i32), id as u32);
+                    assert_eq!(GetMenuState(m, id as u32, MF_BYCOMMAND) & MF_DISABLED.0, 0);
+                }
+                let mut refresh = RECT::default();
+                let mut more = RECT::default();
+                GetWindowRect(state.control(REFRESH_CATALOG), &mut refresh)?;
+                GetWindowRect(state.control(EXTENSIONS_MORE), &mut more)?;
+                assert!(refresh.right < more.left);
+            }
+            state.extensions_choice(0)?;
+            assert!(panel.next_request().is_none());
+            state.extensions_choice(MENU_IMPORT)?;
+            assert_eq!(panel.next_request(), Some(Request::ImportLocal));
+            state.extensions_choice(MENU_GUIDE)?;
+            assert_eq!(OPENED_TARGET.take().as_deref(), Some(GUIDE_URL));
+            if let Some(root) = std::env::var_os("ST_SETTINGS_PREVIEW") {
+                export_preview(
+                    state.surface.borrow().as_ref().unwrap(),
+                    std::path::PathBuf::from(root)
+                        .join(if appearance == Appearance::Light {
+                            "local.png"
+                        } else {
+                            "local-dark.png"
+                        })
+                        .into_os_string(),
+                );
+            }
+        }
+        menu::preview_states(|| state.extensions_menu())?;
+        panel.show_imported("example.image-to-text");
+        state.refresh()?;
+        assert_eq!(state.plugin_rows.borrow().len(), 1);
+        state.command(PLUGIN + 2, 0)?;
+        assert_eq!(
+            panel.next_request(),
+            Some(Request::PluginToggle(local.id.clone(), false))
+        );
+        panel.set_plugin_activity(Some(&PluginActivity::Background));
+        let busy = menu::Menu::new(state.extensions_menu(), 1., true)?;
+        unsafe {
+            let disabled = |id| GetMenuState(busy.handle(), id, MF_BYCOMMAND) & MF_DISABLED.0;
+            assert_ne!(disabled(MENU_IMPORT as u32), 0);
+            assert_eq!(disabled(MENU_GUIDE as u32), 0);
+            assert_eq!(disabled(MENU_FOLDER as u32), 0);
+        }
+        state.extensions_choice(MENU_IMPORT)?;
+        assert!(panel.next_request().is_none());
+        panel.set_plugin_activity(None);
+        state.page.set(Page::Ocr);
+        state.command(EXTENSIONS_MORE, 0)?;
+        state.extensions_choice(MENU_IMPORT)?;
+        state.extensions_choice(MENU_GUIDE)?;
+        assert!(OPENED_TARGET.take().is_none());
+        assert!(panel.next_request().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run in a separate test process with an isolated installation directory"]
+    fn extensions_more_opens_current_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("本地 扩展");
+        crate::data::preview_install(root.clone());
+        let panel = plugin_panel()?;
+        let dir = root.join("Data").join("plugins");
+        for _ in 0..2 {
+            panel.0.extensions_choice(MENU_FOLDER)?;
+            assert!(dir.is_dir());
+            assert_eq!(OPENED_TARGET.take().unwrap(), dir.to_string_lossy());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manual_catalog_refresh_is_available_on_both_pages_and_coalesces_clicks() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        for page in [Page::Extensions, Page::Ocr] {
+            state.page.set(page);
+            for fresh in [false, true] {
+                panel.set_update_state(false, fresh, None);
+                let status = if fresh {
+                    ""
+                } else {
+                    "无法连接插件目录，请检查网络或代理后重试"
+                };
+                panel.sync_with_plugins(&Settings::default(), None, catalog_rows(), status)?;
+                let name = if fresh {
+                    "刷新插件目录"
+                } else {
+                    "重新检查"
+                };
+                assert_eq!(control_text(state.control(REFRESH_CATALOG)), name);
+                if page == Page::Extensions
+                    && let Some(dir) = std::env::var_os("ST_SETTINGS_PREVIEW")
+                {
+                    let file = if fresh {
+                        "catalog-fresh.png"
+                    } else {
+                        "catalog-failed.png"
+                    };
+                    export_preview(
+                        state.surface.borrow().as_ref().unwrap(),
+                        std::path::PathBuf::from(dir).join(file).into_os_string(),
+                    );
+                }
+                state.command(REFRESH_CATALOG, 0)?;
+                state.command(REFRESH_CATALOG, 0)?;
+                assert_eq!(panel.next_request(), Some(Request::RefreshCatalog));
+                assert!(panel.next_request().is_none());
+                assert!(state.catalog_checking.get() && !state.catalog_fresh.get());
+            }
+            panel.set_update_state(false, true, None);
+            panel.set_plugin_activity(Some(&PluginActivity::Row("st.qrcode".into(), "更新中…")));
+            state.command(REFRESH_CATALOG, 0)?;
+            assert!(panel.next_request().is_none());
+            panel.set_plugin_activity(None);
         }
         Ok(())
     }
@@ -2981,7 +3232,7 @@ mod tests {
     }
 
     thread_local! {
-        pub(super) static OPENED_URL: Cell<Option<String>> = const { Cell::new(None) };
+        pub(super) static OPENED_TARGET: Cell<Option<String>> = const { Cell::new(None) };
     }
 
     #[cfg(st_channel = "dev")]
@@ -3689,7 +3940,7 @@ mod tests {
             assert_eq!(control_text(control(CHANGELOG)), "更新日志");
             click(REPOSITORY);
             assert_eq!(
-                OPENED_URL.take().as_deref(),
+                OPENED_TARGET.take().as_deref(),
                 Some("https://github.com/wannong719-ui/st")
             );
             assert_eq!(visible(CHECK_APP), crate::channel::STABLE);
@@ -3778,7 +4029,7 @@ mod tests {
                     if name == "restricted" {
                         click(DOWNLOAD_APP);
                         assert_eq!(
-                            OPENED_URL.take().as_deref(),
+                            OPENED_TARGET.take().as_deref(),
                             Some("https://github.com/wannong719-ui/st/releases/latest")
                         );
                     }
@@ -3938,6 +4189,7 @@ mod tests {
             panel.0.command(TOGGLE, 0)?;
             assert!(panel.next_request().is_none());
             let row = crate::plugins::Row {
+                local: None,
                 profile: crate::plugins::Profile::fixture("st.qrcode"),
                 id: "st.qrcode".into(),
                 configurable: false,
@@ -4177,7 +4429,7 @@ mod tests {
                 assert_eq!(control_text(reopened.0.control(DOWNLOAD_APP)), "立即更新");
                 reopened.0.command(DOWNLOAD_APP, 0)?;
                 assert_eq!(reopened.next_request(), Some(Request::RestartForUpdate));
-                assert!(OPENED_URL.take().is_none());
+                assert!(OPENED_TARGET.take().is_none());
                 reopened.resume_update()?;
                 assert!(matches!(
                     *reopened.0.update.borrow(),

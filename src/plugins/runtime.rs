@@ -54,6 +54,10 @@ pub(super) fn signed_command(
     if &manifest != expected {
         return Err(error("插件已变更，请重新打开 ST"));
     }
+    temporary_command(exe)
+}
+
+pub(super) fn temporary_command(exe: Vec<u8>) -> Result<(Command, tempfile::TempDir)> {
     let dir = tempfile::Builder::new().prefix("st-plugin-").tempdir()?;
     let program = dir.path().join("plugin.exe");
     fs::File::create_new(&program)?.write_all(&exe)?;
@@ -86,7 +90,13 @@ pub(super) fn text_reply(buf: &[u8]) -> Result<protocol::TextReply> {
 
 pub(super) fn invoke(id: &str, mut cmd: Command, data: Vec<u8>, image: bool) -> Result<Vec<u8>> {
     cmd.arg("--st-v3");
-    communicate(cmd, data, timeout(id), protocol::max_output(image))
+    communicate(
+        cmd,
+        data,
+        timeout(id),
+        protocol::max_output(image),
+        super::imports::key(id).is_some(),
+    )
 }
 
 fn terminate(process: HANDLE) {
@@ -101,8 +111,16 @@ fn communicate(
     data: Vec<u8>,
     timeout: Duration,
     limit: usize,
+    local: bool,
 ) -> Result<Vec<u8>> {
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let _job = local
+        .then(|| super::interactive::attach(&child))
+        .transpose()
+        .inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
     let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     exchange(
@@ -200,7 +218,7 @@ mod tests {
         // Launch the test harness as a benign child. Its human-readable report is not JSON.
         let mut invalid = Command::new(std::env::current_exe().unwrap());
         invalid.arg("--list");
-        let raw = communicate(invalid, vec![], Duration::from_secs(5), 65536).unwrap();
+        let raw = communicate(invalid, vec![], Duration::from_secs(5), 65536, true).unwrap();
         assert!(text(&raw).is_err());
         let mut stalled = Command::new(std::env::current_exe().unwrap());
         stalled
@@ -210,7 +228,7 @@ mod tests {
             ])
             .env("ST_PLUGIN_TIMEOUT_PROBE", "1");
         let start = Instant::now();
-        assert!(communicate(stalled, vec![], Duration::from_millis(100), 65536).is_err());
+        assert!(communicate(stalled, vec![], Duration::from_millis(100), 65536, true).is_err());
         assert!(start.elapsed() < Duration::from_secs(4));
     }
 }

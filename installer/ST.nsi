@@ -1,6 +1,7 @@
 Unicode True
 RequestExecutionLevel user
 ManifestDPIAware true
+SetFont "Microsoft YaHei UI" 9
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "nsDialogs.nsh"
@@ -42,9 +43,10 @@ Page custom RunningPage RunningLeave
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW FirstPage
 !define MUI_COMPONENTSPAGE_NODESC
 !insertmacro MUI_PAGE_COMPONENTS
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择当前用户可写的独立目录。设置、截图历史、贴图、剪贴板历史和插件将保存在所选目录的 Data 文件夹中。首次启动会复制旧数据，卸载时保留 Data。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择当前用户可写的独立目录。设置、截图历史、贴图、剪贴板历史和插件将保存在所选目录的 Data 文件夹中。首次安装扩展或启动时会复制旧数据，卸载时保留 Data。"
 !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录（请使用 NTFS 等支持文件权限的分区）"
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom PluginPage ReadOptions
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\st.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "运行 ${APP}"
@@ -57,6 +59,7 @@ UninstPage custom un.RunningPage un.RunningLeave
 
 Var PreviousDir
 !include "Running.nsh"
+!include "Plugins.nsh"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -116,7 +119,11 @@ Section "ST 主程序（仅当前用户）" Main
   ${EndIf}
   SetOutPath "$INSTDIR"
   SetOverwrite on
+  ClearErrors
   File "/oname=st.exe" "${SOURCE}"
+  IfErrors 0 +3
+    MessageBox MB_OK|MB_ICONSTOP "无法写入 ST 主程序，请检查目录权限并重试。" /SD IDOK
+    Abort
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall-ST.exe"
   IfErrors 0 +3
@@ -155,6 +162,7 @@ SectionEnd
 Section -Finish
   ; Release the lease before the Finish page offers to launch ST.
   System::Call 'kernel32::CloseHandle(p $LockHandle)'
+  Call InstallOptions
 SectionEnd
 
 Section "Uninstall"

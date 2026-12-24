@@ -1,6 +1,12 @@
 pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
+mod distribution;
+use distribution::download;
+#[cfg(test)]
+use distribution::fetch_catalog;
+pub(crate) use distribution::{catalog_error, refresh_catalog};
+pub(crate) mod imports;
 pub(crate) mod interactive;
 mod layers;
 mod package;
@@ -10,6 +16,7 @@ mod protocol;
 use protocol::{Request, Translation};
 mod recognition;
 mod runtime;
+pub(crate) mod setup;
 mod user;
 pub(crate) mod worker;
 pub(crate) use recognition::{LayoutReply, PADDLE, PADDLE_MEDIUM, PADDLE_TINY, Recognition};
@@ -275,59 +282,6 @@ impl DownloadPrompt {
     }
 }
 
-fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
-    match network::get(host, path, limit)? {
-        network::Response::Body(body) => Ok(body),
-        network::Response::Status(404) => Err(Error::new(
-            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
-            "GitHub 上暂时找不到该文件，请稍后重试",
-        )),
-        network::Response::Status(status) => Err(error(format!("GitHub 返回 HTTP {status}"))),
-    }
-}
-
-pub fn refresh_catalog() -> Result<Catalog> {
-    User::current()?.files(|| {
-        let dir = Manager::directory()?;
-        fs::create_dir_all(&dir)?;
-        fetch_catalog(&dir, download)
-    })
-}
-
-fn fetch_catalog(
-    dir: &Path,
-    get: impl Fn(&str, &str, usize) -> Result<Vec<u8>>,
-) -> Result<Catalog> {
-    let fetch = |channel: &str, name: &str, limit| {
-        get(
-            "raw.githubusercontent.com",
-            &format!("/wannong719-ui/st-plugins/refs/heads/catalog/{channel}/{name}"),
-            limit,
-        )
-    };
-    // Fall back only while the new catalog has not been published. Never
-    // combine files from different channels or retry a failed signature.
-    let signature = |channel| fetch(channel, "index.sig", package::SIGNATURE_BYTES);
-    let mut channels = ["v3.3", "v3.2", "v3.1"].into_iter();
-    let (channel, mut bytes) = loop {
-        let channel = channels.next().unwrap();
-        match signature(channel) {
-            Err(e)
-                if channels.len() > 0
-                    && e.code()
-                        == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() =>
-            {
-                continue;
-            }
-            result => break (channel, result?),
-        }
-    };
-    bytes.extend(fetch(channel, "index.json", package::MAX_INDEX)?);
-    let entries = catalog(&bytes)?;
-    output::write_image(&dir.join("catalog-v3.dat"), &bytes)?;
-    Ok(Catalog(entries))
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     ReloadLocal,
@@ -336,6 +290,7 @@ pub enum Command {
     Rollback(String),
 }
 pub enum Outcome {
+    Import(Box<imports::Candidate>),
     Updated(Manager, String),
     Text(String, String),
     Image(String, Frame, Option<u32>),
@@ -359,6 +314,7 @@ pub struct Shortcut {
 }
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub local: Option<imports::Inputs>,
     pub profile: Profile,
     pub id: String,
     pub name: String,
@@ -412,6 +368,20 @@ impl Manager {
                 return Some(next);
             }
             let profile = m.profile();
+            if let Some((id, _)) = imports::key(&m.id) {
+                // A new digest needs fresh consent. Keep the toolbar position.
+                if let Some(old) = previous.imported(id) {
+                    let mut tool = next.plugins.remove(&old.id).unwrap_or_default();
+                    tool.enabled = false;
+                    next.plugins.insert(m.id.clone(), tool);
+                    for slot in &mut next.toolbar_order {
+                        if *slot == old.id {
+                            slot.clone_from(&m.id);
+                        }
+                    }
+                    return Some(next);
+                }
+            }
             next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
             if profile.category == Category::Extension {
                 let existing = previous
@@ -547,6 +517,7 @@ impl Manager {
                 state.incompatible.insert(id.into(), old);
             }
         }
+        imports::restore(dir, &mut state)?;
         Ok(state)
     }
 
@@ -597,6 +568,7 @@ impl Manager {
                     .map(|r| &r.manifest),
             )
             .map(|m| Row {
+                local: imports::Inputs::for_manifest(m),
                 profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
@@ -689,7 +661,8 @@ impl Manager {
         }
         self.installed
             .values()
-            .filter_map(|m| make(&m.id, &m.name, m.profile()))
+            .filter(|m| m.entrypoints.iter().any(|e| e == "screenshot") || valid_id(&m.id))
+            .filter_map(|m| make(&m.id, &imports::title(m), m.profile()))
             .collect()
     }
 
@@ -712,7 +685,7 @@ impl Manager {
         }
         self.installed
             .get(id)
-            .map(|m| m.name.clone())
+            .map(imports::title)
             .ok_or_else(|| error("插件未安装"))
     }
 
@@ -725,6 +698,9 @@ impl Manager {
             return local.invoke(id, data);
         }
         let m = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
+        if imports::key(id).is_some() {
+            return imports::invoke(m, data);
+        }
         runtime::installed(&Self::directory()?.join(format!("{id}.stplugin")), m, data)
     }
 
@@ -921,6 +897,12 @@ impl Manager {
             }
             Command::Remove(id) => {
                 let m = self.installed.get(&id).ok_or_else(|| error("插件未安装"))?;
+                if imports::key(&id).is_some() {
+                    let msg = format!("已卸载本地扩展 {}", m.name);
+                    imports::remove(dir, m)?;
+                    self.installed.remove(&id);
+                    return Ok(Outcome::Updated(self, msg));
+                }
                 let path = dir.join(format!("{id}.stplugin"));
                 if path.with_extension("backup").is_file() {
                     self.backups.remove(&id);

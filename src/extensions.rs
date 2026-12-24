@@ -117,7 +117,7 @@ pub(crate) fn add_plugins(entries: &mut Vec<Entry>, rows: Vec<crate::plugins::Ro
             shortcut: "",
             active: row.installed && row.tool.enabled,
             pinned: row.tool.pinned,
-            pinnable: true,
+            pinnable: row.local.as_ref().is_none_or(|input| input.screenshot),
             // Legacy packages belong with disabled extensions until updated.
             installed: row.installed || row.update,
             plugin: Some(row),
@@ -237,6 +237,9 @@ pub(crate) fn matches(entry: &Entry, filter: i32, query: &str) -> bool {
     };
     let keyword = query.trim().to_ascii_lowercase().replace(' ', "");
     if let Some(p) = &entry.plugin {
+        if p.local.is_some() && keyword == "本地" {
+            return true;
+        }
         return [&p.name, &p.description, &p.id]
             .iter()
             .any(|s| s.to_ascii_lowercase().replace(' ', "").contains(&keyword));
@@ -265,6 +268,7 @@ mod tests {
     #[test]
     fn enabled_then_disabled_then_catalog_downloads() {
         let plugin = |id: &str, installed, enabled| crate::plugins::Row {
+            local: None,
             profile: crate::plugins::Profile::fixture(id),
             id: id.into(),
             name: id.into(),

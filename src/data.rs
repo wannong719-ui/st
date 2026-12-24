@@ -232,6 +232,11 @@ fn copy_dir(src: &Path, dest: &Path, kind: &str) -> io::Result<()> {
             ("plugins", "settings") | ("settings", "installed") => {
                 copy_dir(&entry.path(), &to, name)?;
             }
+            ("plugins", "imported") => copy_dir(&entry.path(), &to, "local-packages")?,
+            ("settings", "imported") => copy_dir(&entry.path(), &to, "local-settings")?,
+            ("local-packages", _) if name.ends_with(".approval") || name.ends_with(".stplugin") => {
+                copy_file(&entry.path(), &to)?
+            }
             ("history" | "pins", "index.toml") | ("plugins", "catalog-v3.dat") => {
                 copy_file(&entry.path(), &to)?
             }
@@ -240,7 +245,9 @@ fn copy_dir(src: &Path, dest: &Path, kind: &str) -> io::Result<()> {
             ("plugins", _) if name.ends_with(".stplugin") || name.ends_with(".backup") => {
                 copy_file(&entry.path(), &to)?
             }
-            ("installed", _) if name.ends_with(".dpapi") => copy_file(&entry.path(), &to)?,
+            ("installed" | "local-settings", _) if name.ends_with(".dpapi") => {
+                copy_file(&entry.path(), &to)?
+            }
             _ => {}
         }
     }
@@ -271,6 +278,9 @@ mod tests {
             "plugins/st.qrcode.backup",
             "plugins/catalog-v3.dat",
             "plugins/settings/installed/st.translate.dpapi",
+            "plugins/imported/pkg-demo.flip.approval",
+            "plugins/imported/example.stplugin",
+            "plugins/settings/imported/pkg-demo.flip.dpapi",
             "errors.log",
         ];
         for name in files {

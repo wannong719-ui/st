@@ -154,6 +154,7 @@ impl Catalog {
         self.plugins
             .values()
             .map(|p| Row {
+                local: None,
                 profile: p.profile(),
                 id: p.id.clone(),
                 name: p.name.clone(),

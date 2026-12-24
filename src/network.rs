@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{Foundation::E_FAIL, Networking::WinHttp::*},
-    core::{Error, PCWSTR, Result, w},
+    Win32::{Foundation::ERROR_FILE_TOO_LARGE, Networking::WinHttp::*},
+    core::{Error, HRESULT, PCWSTR, Result, w},
 };
 
 struct Handle(*mut c_void);
@@ -42,13 +42,39 @@ pub fn get_with_progress(
     limit: usize,
     mut progress: impl FnMut(usize),
 ) -> Result<Response> {
-    request(host, path, limit, false, &mut progress)
+    get_cancellable(host, path, limit, |n| {
+        progress(n);
+        Ok(())
+    })
 }
 
-// Version checks have two fallback origins. Bound a stalled metadata request
-// separately from executable downloads, without changing plugin timeouts.
+pub fn get_cancellable(
+    host: &str,
+    path: &str,
+    limit: usize,
+    mut progress: impl FnMut(usize) -> Result<()>,
+) -> Result<Response> {
+    request(host, path, limit, false, None, &mut progress)
+}
+
+// Keep fallback metadata checks shorter than package downloads.
 pub fn metadata(host: &str, path: &str, limit: usize) -> Result<Response> {
-    request(host, path, limit, true, &mut |_| {})
+    request(host, path, limit, true, None, &mut |_| Ok(()))
+}
+
+// The Contents API normally returns a JSON envelope. Request the exact signed bytes.
+pub fn github_content(path: &str, limit: usize) -> Result<Response> {
+    let accept: Vec<_> = "Accept: application/vnd.github.raw+json\r\n"
+        .encode_utf16()
+        .collect();
+    request(
+        "api.github.com",
+        path,
+        limit,
+        true,
+        Some(&accept),
+        &mut |_| Ok(()),
+    )
 }
 
 fn request(
@@ -56,7 +82,8 @@ fn request(
     path: &str,
     limit: usize,
     metadata: bool,
-    progress: &mut dyn FnMut(usize),
+    headers: Option<&[u16]>,
+    progress: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Response> {
     let host: Vec<_> = host.encode_utf16().chain(Some(0)).collect();
     let path: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
@@ -87,7 +114,7 @@ fn request(
             ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        WinHttpSendRequest(req.0, None, None, 0, 0, 0)?;
+        WinHttpSendRequest(req.0, headers, None, 0, 0, 0)?;
         WinHttpReceiveResponse(req.0, ptr::null_mut())?;
         let mut status = 0u32;
         WinHttpQueryHeaders(
@@ -110,13 +137,19 @@ fn request(
                 return Ok(Response::Body(output));
             }
             if output.len() + n as usize > limit {
-                return Err(Error::new(E_FAIL, "下载文件过大"));
+                return Err(Error::new(
+                    ERROR_FILE_TOO_LARGE.to_hresult(),
+                    "下载文件过大",
+                ));
             }
             if start.elapsed() > Duration::from_secs(if metadata { 10 } else { 120 }) {
-                return Err(Error::new(E_FAIL, "下载超时"));
+                return Err(Error::new(
+                    HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT),
+                    "下载超时",
+                ));
             }
             output.extend_from_slice(&chunk[..n as usize]);
-            progress(output.len());
+            progress(output.len())?;
         }
     }
 }

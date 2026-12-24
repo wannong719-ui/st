@@ -436,7 +436,17 @@ impl Canvas {
 
     fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
         let width = first_action - 288. - 12.;
-        self.name_with_meta(&p.name, &format!("v{}", p.version), 288., y - 10., width);
+        let local = p.local.is_some() || crate::plugins::development();
+        let meta = format!("v{}", p.version);
+        let available = if local { width - 50. } else { width };
+        self.name_with_meta(&p.name, &meta, 288., y - 10., available);
+        if local {
+            let end = (self.width(&p.name, NAME) + self.width(&meta, VERSION).min(110.) + 8.)
+                .min(available);
+            let x = 288. + end + 8.;
+            self.fill(x, y - 20., 40., 20., 5., self.theme.tint);
+            self.text("本地", 4, x, y - 10., 40., self.theme.accent);
+        }
         self.text(
             &p.description,
             DESCRIPTION,
@@ -1569,7 +1579,12 @@ impl Canvas {
         let t = self.theme;
         let on = state.settings.borrow().plugin_updates.enabled(category);
         // Keep the switch stationary while the status changes length.
-        let switch_x = 660.;
+        let right = if category == Category::Extension {
+            778.
+        } else {
+            818.
+        };
+        let switch_x = right - 194.;
         let caption = "自动更新";
         let width = self.width(caption, 0);
         self.text(caption, 0, switch_x - 10. - width, 44., width + 2., t.text);
@@ -1579,7 +1594,7 @@ impl Canvas {
             if category == Category::Ocr {
                 "每天自动更新已安装的识别引擎"
             } else {
-                "每天自动更新已安装的扩展，包括已停用的扩展"
+                "每天自动更新已安装的官方扩展，包括已停用的扩展"
             },
         ));
         let count = state.update_count(category);
@@ -1590,14 +1605,36 @@ impl Canvas {
         } else if state.catalog_checking.get() {
             "检查中…".into()
         } else if !state.catalog_fresh.get() {
-            "暂无法检查".into()
+            "检查失败".into()
         } else if count == 0 {
             "已是最新".into()
         } else {
             format!("全部更新 ({count})")
         };
         let left = switch_x + 40. + 16.;
-        let width = 818. - left;
+        let width = right - 36. - left;
+        let can_refresh = state.can_refresh_catalog();
+        if can_refresh && !state.catalog_fresh.get() {
+            self.link(REFRESH_CATALOG, "重新检查", left, 44., right - left);
+            return;
+        }
+        if can_refresh {
+            let hover = self.hovered == Some(REFRESH_CATALOG);
+            let x = right - 30.;
+            if hover {
+                self.fill(x, 29., 30., 30., 7., t.tint);
+            }
+            self.text(
+                "\u{e72c}",
+                5,
+                x,
+                44.,
+                30.,
+                if hover { t.accent } else { t.muted },
+            );
+            self.button(REFRESH_CATALOG, "刷新插件目录", x, 29., 30., 30.);
+            self.tips.push(Tip::button(REFRESH_CATALOG, "刷新插件目录"));
+        }
         if count > 0 && state.catalog_fresh.get() && !state.plugin_busy() {
             self.link(
                 UPDATE_ALL,
@@ -1607,7 +1644,7 @@ impl Canvas {
                 (self.width(&label, 4) + 26.).min(width),
             );
         } else {
-            self.text(&label, 0, left, 44., width, t.muted);
+            self.text(&label, 3, left, 44., width, t.muted);
         }
     }
 
@@ -1649,16 +1686,25 @@ impl Canvas {
         self.text(
             &format!("已启用 {enabled} / {installed} 项"),
             0,
-            326.,
+            318.,
             45.,
-            118.,
+            180.,
             t.muted,
         );
         let dev = crate::plugins::development();
         let loading = state.editor_load.get();
         let activity = state.plugin_activity.borrow();
         let activity = activity.as_ref().filter(|_| loading == EditorLoad::Idle);
-        if dev {
+        if !dev {
+            self.action(
+                EXTENSIONS_MORE,
+                "扩展管理",
+                802.,
+                44.,
+                Action::More(false),
+                true,
+            );
+        } else {
             self.text("本地开发", 3, 605., 44., 99., t.accent);
             if state.plugin_access_error.is_none() && activity.is_none() {
                 self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
@@ -1846,7 +1892,9 @@ impl Canvas {
 
     fn remove_prompt(&mut self, p: &crate::plugins::Row, settings: &Settings) -> Result<()> {
         let engine = p.profile.category == Category::Ocr;
-        let title = if engine {
+        let title = if p.local.is_some() {
+            "卸载本地扩展？"
+        } else if engine {
             "卸载识别引擎？"
         } else {
             "卸载扩展？"

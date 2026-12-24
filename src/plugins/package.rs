@@ -39,7 +39,11 @@ fn bounded(input: impl Read, size: u64, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn entry(zip: &mut zip::ZipArchive<impl Read + Seek>, name: &str, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn entry(
+    zip: &mut zip::ZipArchive<impl Read + Seek>,
+    name: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let file = zip.by_name(name).map_err(error)?;
     let size = file.size();
     bounded(file, size, limit)
@@ -258,6 +262,11 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
     if digest(&exe)? != manifest.executable_sha256 {
         return Err(error("插件程序校验失败"));
     }
+    check_program(&exe)?;
+    Ok((manifest, exe))
+}
+
+pub(super) fn check_program(exe: &[u8]) -> Result<()> {
     let offset = exe
         .get(60..64)
         .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
@@ -269,7 +278,7 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
     {
         return Err(error("需要 Windows x64 可执行文件"));
     }
-    Ok((manifest, exe))
+    Ok(())
 }
 
 #[cfg(test)]
