@@ -58,7 +58,7 @@ ST 以普通用户权限运行 Windows x64 官方签名插件，开发版另支�
 
 同一时间只允许一个插件采集屏幕。收到有效的 `stopped` 后即可截图或启动下一次采集，已有预览可独立保存或丢弃。插件应在发送 `stopped` 前释放采集设备，为每次录制使用独立的临时文件，并解除预览窗口的防截屏和置顶。所有会话退出后才允许自动重启。
 
-会话保持双向管道，启动限时 10 秒，收到 ready 后允许持续运行，每 15 秒内至少收到一次状态或心跳。详见[交互协议与无采集示例](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/interactive.md)和[会话管理实现](../src/plugins/interactive.rs)。ST Dev 的默认插件清单已包含屏幕录制，长截图插件尚未上架。
+会话保持双向管道，启动限时 10 秒，收到 ready 后允许持续运行，每 15 秒内至少收到一次状态或心跳。详见[交互协议与无采集示例](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/interactive.md)和[会话管理实现](../src/plugins/interactive.rs)。ST Dev 的默认插件清单已包含屏幕录制和长截图。用户主动按 F8 或点击长截图即确认采集，进入标注时结束采集。
 
 ### 单次请求
 

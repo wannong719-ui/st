@@ -10,6 +10,8 @@ use windows::Win32::{
 use windows::core::Result;
 use windows_numerics::Vector2;
 
+mod more;
+pub use more::MorePanel;
 mod palette;
 use palette::Palette;
 pub use palette::{Choice, choose_opacity};
@@ -202,41 +204,25 @@ impl Actions {
         a.label()
     }
 
-    pub fn choose_more(&self, hwnd: HWND, light: bool) -> Result<Option<Action>> {
-        let items = self
-            .more
-            .iter()
-            .enumerate()
-            .map(|(i, &action)| {
-                let glyph = match self.icon(action) {
-                    Action::Recognize => "\u{e8d2}",
-                    Action::Translate => "\u{e775}",
-                    Action::TextPick => "\u{e8c1}",
-                    Action::Plugin(index)
-                        if self.plugins[index].icon == crate::plugins::Icon::Qrcode =>
-                    {
-                        "\u{ed14}"
-                    }
-                    _ => "\u{e74c}",
-                };
-                let (label, key) = match action {
-                    Action::Recognize => ("文字识别", "F7"),
-                    Action::Plugin(index) if self.plugin_id(index) == Some("st.textpick") => {
-                        ("截图取词", "F6")
-                    }
-                    Action::Plugin(i) if self.plugin_id(i) == Some("st.recording") => {
-                        (self.label(action), "F9")
-                    }
-                    Action::Plugin(i) if self.plugin_id(i) == Some("st.scroll") => {
-                        (self.label(action), "F8")
-                    }
-                    _ => (self.label(action), ""),
-                };
-                Item::new(i + 1, glyph, label).shortcut(key)
-            })
-            .collect();
-        let id = menu::at_cursor(hwnd, light, items)?;
-        Ok(id.checked_sub(1).and_then(|i| self.more.get(i)).copied())
+    fn draw_icon(&self, icon: &Icon, action: Action) {
+        if let Action::Plugin(i) = action {
+            let plugin = &self.plugins[i];
+            if plugin.id == "st.scroll" {
+                icon.scroll(color(9, 207, 133));
+                return;
+            }
+            if plugin.id == "st.recording" {
+                icon.recording(color(248, 88, 90));
+                return;
+            }
+            if plugin.icon == crate::plugins::Icon::Extension {
+                for (x, y) in [(-8., -8.), (2., -8.), (-8., 2.), (2., 2.)] {
+                    icon.path(&[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.), (x, y)]);
+                }
+                return;
+            }
+        }
+        icon.draw(self.icon(action));
     }
 }
 
@@ -247,6 +233,7 @@ pub struct Layout {
     scale: f32,
     actions: std::rc::Rc<Actions>,
     palette: Option<Palette>,
+    more: Option<MorePanel>,
     work: RECT,
 }
 
@@ -273,6 +260,7 @@ impl Layout {
             dpi_scale,
             Actions::new(Default::default(), None).into(),
             None,
+            None,
         )
     }
 
@@ -282,6 +270,7 @@ impl Layout {
         dpi_scale: f32,
         actions: std::rc::Rc<Actions>,
         options: Option<(Tool, bool)>,
+        more: Option<MorePanel>,
     ) -> Self {
         let scale = dpi_scale.min(
             ((area.right - area.left).saturating_sub(16) as f32
@@ -330,6 +319,7 @@ impl Layout {
             actions,
             work: area,
             palette: None,
+            more,
         };
         if let Some((tool, editing)) = options {
             layout.palette = Palette::new(&layout, region, tool, editing);
@@ -338,7 +328,8 @@ impl Layout {
     }
 
     pub fn covers(&self, point: POINT) -> bool {
-        contains(self.bar, point)
+        self.more.is_some_and(|panel| contains(panel.rect, point))
+            || contains(self.bar, point)
             || self.palette.as_ref().is_some_and(|p| {
                 // Treat the narrow gap between rows as padding, not a new crop.
                 point.x >= p.rect.left
@@ -350,16 +341,27 @@ impl Layout {
 
     pub fn bounds(&self) -> RECT {
         let mut rect = self.bar;
-        if let Some(p) = &self.palette {
-            rect.top = rect.top.min(p.rect.top);
-            rect.bottom = rect.bottom.max(p.rect.bottom);
-            rect.left = rect.left.min(p.rect.left);
-            rect.right = rect.right.max(p.rect.right);
+        for p in self
+            .palette
+            .as_ref()
+            .map(|p| p.rect)
+            .into_iter()
+            .chain(self.more.map(|m| m.rect))
+        {
+            rect.top = rect.top.min(p.top);
+            rect.bottom = rect.bottom.max(p.bottom);
+            rect.left = rect.left.min(p.left);
+            rect.right = rect.right.max(p.right);
         }
         rect
     }
 
     pub fn button_at(&self, point: POINT) -> Option<Action> {
+        if let Some(panel) = self.more
+            && contains(panel.rect, point)
+        {
+            return panel.at(point, &self.actions);
+        }
         if let Some(p) = &self.palette
             && contains(p.rect, point)
         {
@@ -403,6 +405,7 @@ pub fn draw(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     text: &IDWriteTextFormat,
+    write: &IDWriteFactory,
     layout: &Layout,
     buttons: Buttons,
 ) {
@@ -412,8 +415,8 @@ pub fn draw(
     let actions = layout.actions.visible();
     for (index, &action) in actions.iter().enumerate() {
         let button = layout.button(index);
-        let active =
-            matches!(action, Action::Draw(tool) if buttons.tool.map(primary) == Some(tool));
+        let active = matches!(action, Action::Draw(tool) if buttons.tool.map(primary) == Some(tool))
+            || (action == Action::More && layout.more.is_some());
         let enabled = action != Action::Undo || buttons.can_undo;
         if active
             || buttons.pressed == Some(action)
@@ -467,37 +470,20 @@ pub fn draw(
             },
             scale,
         );
-        if let Action::Plugin(i) = action
-            && layout.actions.plugin_id(i) == Some("st.recording")
-        {
-            icon.recording(if enabled {
-                color(248, 88, 90)
-            } else {
-                icon_color
-            });
-            continue;
-        }
-        if let Action::Plugin(i) = action
-            && layout
-                .actions
-                .plugins
-                .get(i)
-                .is_some_and(|p| p.icon == crate::plugins::Icon::Extension)
-        {
-            for (x, y) in [(-8., -8.), (2., -8.), (-8., 2.), (2., 2.)] {
-                icon.path(&[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.), (x, y)]);
-            }
-            continue;
-        }
-        icon.draw(if active {
-            Action::Draw(buttons.tool.unwrap())
-        } else {
-            layout.actions.icon(action)
-        });
+        let shown = match (action, buttons.tool) {
+            (Action::Draw(_), Some(tool)) if active => Action::Draw(tool),
+            _ => action,
+        };
+        layout.actions.draw_icon(&icon, shown);
     }
 
     if let Some(palette) = &layout.palette {
         palette.draw(target, brush, text, buttons);
+    }
+
+    if let Some(panel) = layout.more {
+        panel.draw(target, brush, text, write, &layout.actions, buttons);
+        return;
     }
 
     if let Some(action) = buttons.hover
@@ -654,6 +640,22 @@ impl<'a> Icon<'a> {
                 );
             }
         }
+    }
+
+    pub(crate) fn scroll(&self, arrow: D2D1_COLOR_F) {
+        for y in [-1., 1.] {
+            self.path(&[
+                (-8., y * 4.),
+                (-8., y * 7.),
+                (-7., y * 8.),
+                (7., y * 8.),
+                (8., y * 7.),
+                (8., y * 4.),
+            ]);
+        }
+        unsafe { self.brush.SetColor(&arrow) };
+        self.path(&[(0., -5.), (0., 4.)]);
+        self.path(&[(-4., 0.), (0., 4.), (4., 0.)]);
     }
 
     // ST's capture corners with a recording dot, shared by F1 and Extensions.
@@ -1014,6 +1016,7 @@ mod tests {
                             dpi,
                             actions.clone().into(),
                             Some((tool, false)),
+                            None,
                         );
                         let panel = layout.palette.as_ref().unwrap();
                         let r = layout.bounds();

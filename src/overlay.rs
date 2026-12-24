@@ -6,7 +6,7 @@ use crate::{
     output,
     regions::{ControlScan, Region, RegionKind, RegionSnapshot},
     settings::Appearance,
-    toolbar::{self, Action, Actions, Buttons, Choice, Layout, contains},
+    toolbar::{self, Action, Actions, Buttons, Choice, Layout, MorePanel, contains},
 };
 use std::{cell::RefCell, ptr::NonNull};
 use windows::{
@@ -198,6 +198,12 @@ impl Overlay {
         plugins: Vec<crate::plugins::Shortcut>,
     ) {
         let state = unsafe { self.state.as_ref() };
+        // A refresh may reorder plugin indices while a row is pressed.
+        {
+            let mut editor = state.editor.borrow_mut();
+            editor.more = None;
+            editor.pressed = None;
+        }
         state.actions.replace(
             Actions::with_plugins(
                 settings.extensions,
@@ -548,6 +554,7 @@ impl OverlayState {
                 monitor.dpi as f32 / 96.0,
                 self.actions.borrow().clone(),
                 editor.palette_tool(),
+                editor.more,
             )
         })
     }
@@ -663,6 +670,9 @@ impl OverlayState {
         if editor.magnifier == Mode::Picker {
             return self.eyedropper.map_or_else(|| system(IDC_CROSS), Ok);
         }
+        if editor.more.is_some() {
+            return system(IDC_ARROW);
+        }
         if let Some(drag) = &editor.object_drag {
             return system(drag.grip.cursor());
         }
@@ -713,6 +723,16 @@ impl OverlayState {
         let mut editor = self.editor.borrow_mut();
         editor.pointer = Some(point);
         let layout = self.layout(&selection, &editor);
+        if let Some(panel) = &mut editor.more {
+            panel.pointer_moved();
+            let hit = layout.as_ref().and_then(|l| l.button_at(point));
+            if hit.is_none() && !contains(panel.rect, point) {
+                editor.more = None;
+            }
+            // Consume the whole gesture even when dismissing over the selection.
+            editor.pressed = Some(hit);
+            return;
+        }
         editor.commit();
         if let Some(layout) = layout
             && layout.covers(point)
@@ -791,6 +811,9 @@ impl OverlayState {
         let layout = self.layout(&selection, &editor);
         let old_hover = previous.and_then(|old| layout.as_ref()?.button_at(old));
         let new_hover = layout.as_ref().and_then(|layout| layout.button_at(point));
+        if let Some(panel) = &mut editor.more {
+            return (moved && panel.pointer_moved()) || old_hover != new_hover;
+        }
         if editor.object_drag.is_some() {
             return editor.move_object(point);
         }
@@ -851,24 +874,57 @@ impl OverlayState {
         }
     }
 
+    fn more_key(&self, key: VIRTUAL_KEY, shift: bool, control: bool) -> bool {
+        let mut editor = self.editor.borrow_mut();
+        let pointer = editor.pointer;
+        let Some(panel) = &mut editor.more else {
+            return false;
+        };
+        let actions = self.actions.borrow().clone();
+        match key {
+            VK_ESCAPE => {
+                editor.more = None;
+                editor.pressed = None;
+            }
+            VK_UP | VK_DOWN | VK_TAB => {
+                panel.navigate(&actions, pointer, key == VK_UP || key == VK_TAB && shift);
+            }
+            VK_RETURN | VK_SPACE => {
+                let selected = panel.selected(&actions, pointer);
+                drop(editor);
+                if let Some(action) = selected {
+                    self.activate(action);
+                }
+            }
+            VK_F6 | VK_F7 | VK_F8 | VK_F9 => return false,
+            _ if control && matches!(key, VK_C | VK_S | VK_B | VK_Z | VK_Y) => return false,
+            _ => {}
+        }
+        true
+    }
+
     fn activate(&self, action: Action) {
         let actions = self.actions.borrow().clone();
         if !actions.available(action) {
             return;
         }
+        if action == Action::More {
+            let mut editor = self.editor.borrow_mut();
+            let selection = self.selection.borrow();
+            if editor.more.take().is_none()
+                && let Some(region) = selection.locked()
+                && let Some(layout) = self.layout(&selection, &editor)
+            {
+                editor.more = MorePanel::new(&layout, region.bounds, self.appearance.get().light());
+            }
+            return;
+        }
+        self.editor.borrow_mut().more = None;
         if let Action::Plugin(index) = action
             && actions.plugin_id(index) == Some("st.textpick")
         {
             self.editor.borrow_mut().commit();
             self.finish(TEXT_PICK);
-            return;
-        }
-        if action == Action::More {
-            match actions.choose_more(self.hwnd, self.appearance.get().light()) {
-                Ok(Some(action)) => self.activate(action),
-                Ok(None) => (),
-                Err(error) => crate::report_error(Some(self.hwnd), "无法打开扩展菜单", &error),
-            }
             return;
         }
         if action == Action::Style(Choice::Opacity) {
@@ -924,6 +980,10 @@ impl OverlayState {
     }
 
     fn right_click(&self) {
+        if self.editor.borrow_mut().more.take().is_some() {
+            self.repaint();
+            return;
+        }
         let (has_marks, can_undo, can_redo) = {
             let editor = self.editor.borrow();
             (
@@ -984,6 +1044,7 @@ struct Editor {
     draft: Option<Draft>,
     caret_visible: Option<bool>,
     pressed: Option<Option<Action>>,
+    more: Option<MorePanel>,
     pointer: Option<POINT>,
     magnifier: Mode,
     color_format: ColorFormat,
@@ -1781,6 +1842,12 @@ unsafe extern "system" fn window_proc(
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                if message == WM_KILLFOCUS {
+                    let mut editor = overlay.editor.borrow_mut();
+                    if editor.more.take().is_some() {
+                        editor.pressed = None;
+                    }
+                }
                 overlay.reset_caret(message == WM_SETFOCUS);
                 overlay.repaint();
                 return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1810,6 +1877,15 @@ unsafe extern "system" fn window_proc(
                 overlay.press(overlay.point(lparam), message == WM_LBUTTONDBLCLK);
                 let _ = SetCapture(hwnd);
                 overlay.repaint();
+            }
+            WM_MOUSEWHEEL if overlay.editor.borrow().more.is_some() => {
+                let delta = (wparam.0 >> 16) as i16;
+                if delta != 0
+                    && let Some(panel) = &mut overlay.editor.borrow_mut().more
+                {
+                    panel.scroll(&overlay.actions.borrow(), delta > 0);
+                    overlay.repaint();
+                }
             }
             WM_MOUSEMOVE => {
                 if overlay.move_to(overlay.point(lparam)) {
@@ -1867,7 +1943,14 @@ unsafe extern "system" fn window_proc(
                 }
                 let text_active = was_editing;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if overlay.more_key(VIRTUAL_KEY(key), shift, control) {
+                    overlay.repaint();
+                    return LRESULT(0);
+                }
                 if key == VK_ESCAPE.0 {
+                    if repeat {
+                        return LRESULT(0);
+                    }
                     if text_active {
                         overlay.editor.borrow_mut().draft = None;
                     } else {
@@ -1890,6 +1973,7 @@ unsafe extern "system" fn window_proc(
                     && GetCapture() != hwnd
                     && overlay.actions.borrow().text_pick()
                 {
+                    overlay.editor.borrow_mut().more = None;
                     overlay.finish(TEXT_PICK);
                 } else if key == VK_F7.0 && !text_active {
                     overlay.activate(Action::Recognize);
@@ -2108,7 +2192,11 @@ impl Renderer {
             right: frame.width as i32,
             bottom: frame.height as i32,
         };
-        let picker = magnifier::Panel::new(regions, editor.magnifier, editor.pointer);
+        let picker = if editor.more.is_none() {
+            magnifier::Panel::new(regions, editor.magnifier, editor.pointer)
+        } else {
+            None
+        };
         if editor.magnifier == Mode::Picker {
             // Render the original desktop once, bypassing all selection and editor chrome.
             let dpi = picker.map_or(96, |panel| panel.dpi);
@@ -2250,6 +2338,7 @@ impl Renderer {
                     scale,
                     actions,
                     editor.palette_tool(),
+                    editor.more,
                 );
                 toolbar_area = Some(layout.bounds());
                 let hover = editor.pointer.and_then(|point| layout.button_at(point));
@@ -2257,6 +2346,7 @@ impl Renderer {
                     target,
                     &self.chrome,
                     &text,
+                    &self.write,
                     &layout,
                     Buttons {
                         tool: editor.tool,
@@ -3171,6 +3261,7 @@ mod tests {
             1.,
             Actions::new(Default::default(), None).into(),
             editor.palette_tool(),
+            editor.more,
         );
         assert!(palette.bounds().bottom > palette.bar.bottom);
         assert_eq!(
@@ -3345,6 +3436,188 @@ mod tests {
             );
             assert_eq!(event.wParam.0, PIN_SELECTION);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn more_panel_renders_the_recording_icon_without_exporting_it() -> Result<()> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        let _apartment = crate::ComApartment;
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 680,
+            bottom: 400,
+        };
+        let overlay = test_overlay(screen, screen, screen)?;
+        let state = unsafe { overlay.state.as_ref() };
+        let mut settings = crate::settings::Settings::default();
+        settings.extensions.ocr.pinned = false;
+        overlay.set_extensions(
+            &settings,
+            [
+                ("st.textpick", "截图取词"),
+                ("st.translate", "AI 翻译"),
+                ("st.qrcode", "二维码识别"),
+                ("st.recording", "屏幕录制"),
+                ("st.watermark", "水印"),
+            ]
+            .map(|(id, name)| crate::plugins::Shortcut {
+                id: id.into(),
+                name: name.into(),
+                icon: crate::plugins::Profile::fixture(id).icon,
+                pinned: false,
+            })
+            .to_vec(),
+        );
+        state.selection.borrow_mut().mode = SelectionMode::Locked(state.regions.fullscreen());
+        let (surface, target) = output::surface_target(680, 400)?;
+        let renderer = Renderer::from_target(target, &state.frame)?;
+        for (light, name) in [(true, "light"), (false, "dark")] {
+            overlay.set_appearance(if light {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            });
+            state.activate(Action::More);
+            let panel = state.editor.borrow().more.unwrap();
+            let actions = state.actions.borrow().clone();
+            let x = panel.rect.left + 22;
+            let ys: Vec<_> = (panel.rect.top..panel.rect.bottom)
+                .filter(|&y| panel.at(POINT { x, y }, &actions) == Some(Action::Plugin(3)))
+                .collect();
+            let y = ys[ys.len() / 2];
+            state.move_to(POINT { x, y });
+            renderer.draw(
+                &state.frame,
+                &state.selection.borrow(),
+                &state.editor.borrow(),
+                &state.regions,
+                None,
+                actions,
+            )?;
+            let mut preview = state.frame.clone();
+            unsafe {
+                surface.CopyPixels(std::ptr::null(), preview.width * 4, &mut preview.pixels)?
+            };
+            let i = ((y as usize) * 680 + x as usize) * 4;
+            assert_eq!(&preview.pixels[i..i + 4], &[90, 88, 248, 255]);
+            assert_eq!(overlay.image()?.unwrap().pixels, state.frame.pixels);
+            if let Some(dir) = std::env::var_os("ST_MORE_PREVIEW") {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("more-{name}.png")),
+                    output::png_bytes(&preview)?,
+                )?;
+            }
+            state.activate(Action::More);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn more_panel_dismissal_preserves_selection_and_routes_clicks() -> Result<()> {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 900,
+            bottom: 620,
+        };
+        let overlay = test_overlay(screen, screen, screen)?;
+        let state = unsafe { overlay.state.as_ref() };
+        let plugins = ["st.recording", "st.watermark"]
+            .map(|id| crate::plugins::Shortcut {
+                id: id.into(),
+                name: id.into(),
+                icon: crate::plugins::Icon::Extension,
+                pinned: false,
+            })
+            .to_vec();
+        overlay.set_extensions(&Default::default(), plugins);
+        send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+        send_mouse(&overlay, WM_MOUSEMOVE, 800, 260);
+        send_mouse(&overlay, WM_LBUTTONUP, 800, 260);
+        let region = overlay.desktop_selection().unwrap();
+        let layout = state
+            .layout(&state.selection.borrow(), &state.editor.borrow())
+            .unwrap();
+        let y = (layout.bar.top + layout.bar.bottom) / 2;
+        let button = |a| {
+            (layout.bar.left..layout.bar.right)
+                .find(|&x| layout.button_at(POINT { x, y }) == Some(a))
+                .unwrap()
+        };
+        let x = button(Action::More);
+        let click = |x: i32, y: i32| {
+            send_mouse(&overlay, WM_LBUTTONDOWN, x as u16, y as u16);
+            send_mouse(&overlay, WM_LBUTTONUP, x as u16, y as u16);
+        };
+        let key = |v: VIRTUAL_KEY| unsafe {
+            SendMessageW(overlay.hwnd(), WM_KEYDOWN, Some(WPARAM(v.0 as usize)), None)
+        };
+        let event = || unsafe {
+            let mut m = MSG::default();
+            PeekMessageW(&mut m, None, WM_SNIP_DONE, WM_SNIP_DONE, PM_REMOVE)
+                .as_bool()
+                .then_some(m.wParam.0)
+        };
+        let panel = || state.editor.borrow().more.map(|m| m.rect);
+        click(x + 3, y - 6);
+        let rect = panel().unwrap();
+        send_mouse(&overlay, WM_MOUSEMOVE, 10, 10);
+        assert_eq!(panel(), Some(rect));
+        click(x + 14, y);
+        assert!(panel().is_none());
+        click(x + 28, y + 7);
+        assert_eq!(panel(), Some(rect));
+        key(VK_ESCAPE);
+        assert!(panel().is_none());
+        click(x + 14, y);
+        send_mouse(&overlay, WM_RBUTTONUP, 100, 110);
+        assert!(panel().is_none());
+        assert!(event().is_none());
+        send_mouse(&overlay, WM_RBUTTONUP, 100, 110);
+        assert_eq!(event(), Some(0));
+        click(x + 14, y);
+        click(button(Action::Draw(Tool::Pen)) + 8, y);
+        assert_eq!(state.editor.borrow().tool, Some(Tool::Pen));
+        assert!(panel().is_none());
+        click(x + 14, y);
+        send_mouse(&overlay, WM_LBUTTONDOWN, 200, 155);
+        send_mouse(&overlay, WM_MOUSEMOVE, 500, 244);
+        send_mouse(&overlay, WM_LBUTTONUP, 500, 244);
+        assert!(panel().is_none());
+        assert!(state.editor.borrow().marks.is_empty());
+        click(x + 14, y);
+        click(30, 30);
+        assert_eq!(overlay.desktop_selection(), Some(region));
+        assert_eq!(state.editor.borrow().tool, Some(Tool::Pen));
+        assert!(event().is_none());
+        click(x + 14, y);
+        let row = panel().unwrap();
+        let item_x = (row.left + 20) as u16;
+        send_mouse(&overlay, WM_LBUTTONDOWN, item_x, (row.top + 20) as u16);
+        send_mouse(&overlay, WM_LBUTTONUP, item_x, (row.bottom - 20) as u16);
+        assert!(event().is_none());
+        assert_eq!(panel(), Some(row));
+        click(row.left + 20, row.top + 20);
+        assert_eq!(event(), Some(PLUGIN_SELECTION));
+        assert_eq!(overlay.take_plugin().as_deref(), Some("st.recording"));
+        assert!(panel().is_none());
+        click(x + 14, y);
+        key(VK_UP);
+        key(VK_RETURN);
+        assert_eq!(event(), Some(PLUGIN_SELECTION));
+        assert_eq!(overlay.take_plugin().as_deref(), Some("st.watermark"));
+        click(x + 14, y);
+        key(VK_F9);
+        assert!(panel().is_none());
+        assert_eq!(event(), Some(PLUGIN_SELECTION));
+        assert_eq!(overlay.take_plugin().as_deref(), Some("st.recording"));
+        click(x + 14, y);
+        key(VK_ESCAPE);
+        assert!(event().is_none());
+        key(VK_ESCAPE);
+        assert_eq!(event(), Some(0));
         Ok(())
     }
 
