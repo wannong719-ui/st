@@ -279,7 +279,7 @@ impl Canvas {
         let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         use crate::plugins::Icon;
-        if let Some(("st.recording", _)) = plugin {
+        if let Some((id @ ("st.recording" | "st.scroll"), _)) = plugin {
             self.fill(
                 x,
                 y - size / 2.,
@@ -296,8 +296,13 @@ impl Canvas {
                 X: x + size / 2.,
                 Y: y,
             };
-            crate::toolbar::Icon::new(&self.target, &self.brush, center, size / 21.)
-                .recording(rgb(if disabled { t.muted } else { 0x68ffe0 }));
+            let icon = crate::toolbar::Icon::new(&self.target, &self.brush, center, size / 21.);
+            let accent = rgb(if disabled { t.muted } else { 0x68ffe0 });
+            if id == "st.scroll" {
+                icon.scroll(accent);
+            } else {
+                icon.recording(accent);
+            }
             return;
         }
         let icon = match plugin.map(|(_, icon)| icon) {

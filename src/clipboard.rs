@@ -291,7 +291,9 @@ fn image_dib(frame: &Frame) -> Result<HGLOBAL> {
     let header = BITMAPV5HEADER {
         bV5Size: size_of::<BITMAPV5HEADER>() as u32,
         bV5Width: frame.width as i32,
-        bV5Height: -(frame.height as i32),
+        // Chromium/Electron can expose a negative-height DIB as an empty
+        // image.png on paste. Publish a positive-height, bottom-up DIBV5.
+        bV5Height: frame.height as i32,
         bV5Planes: 1,
         bV5BitCount: 32,
         bV5Compression: BI_BITFIELDS,
@@ -316,9 +318,13 @@ fn image_dib(frame: &Frame) -> Result<HGLOBAL> {
             return Err(error);
         }
         destination.cast::<BITMAPV5HEADER>().write(header);
-        destination
-            .add(size_of::<BITMAPV5HEADER>())
-            .copy_from_nonoverlapping(frame.pixels.as_ptr(), frame.pixels.len());
+        let pixels = destination.add(size_of::<BITMAPV5HEADER>());
+        let stride = frame.width as usize * 4;
+        for (y, row) in frame.pixels.rchunks_exact(stride).enumerate() {
+            pixels
+                .add(y * stride)
+                .copy_from_nonoverlapping(row.as_ptr(), stride);
+        }
         let _ = GlobalUnlock(memory);
         Ok(memory)
     }
@@ -364,32 +370,37 @@ mod tests {
     }
 
     #[test]
-    fn copied_dib_preserves_pixels_and_alpha_at_any_desktop_origin() -> Result<()> {
+    fn copied_dib_is_bottom_up_and_preserves_bgra_at_any_origin() -> Result<()> {
         use windows::Win32::Foundation::RECT;
         for (left, top) in [(0, 0), (720, 384), (-1920, -120)] {
             let frame = Frame {
                 bounds: RECT {
                     left,
                     top,
-                    right: left + 1,
+                    right: left + 2,
                     bottom: top + 2,
                 },
-                width: 1,
+                width: 2,
                 height: 2,
-                pixels: vec![0, 0, 255, 255, 255, 0, 0, 80],
+                pixels: vec![0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 80, 1, 2, 3, 40],
             };
             // Exercise the real clipboard payload without replacing the user's clipboard.
             let memory = image_dib(&frame)?;
             let decoded = unsafe {
                 let data = GlobalLock(memory).cast::<u8>();
                 assert!(!data.is_null());
-                let len = size_of::<BITMAPV5HEADER>() + frame.pixels.len();
-                let result = decode_dib(std::slice::from_raw_parts(data, len));
+                let header = size_of::<BITMAPV5HEADER>();
+                let dib = std::slice::from_raw_parts(data, header + frame.pixels.len());
+                // A decoder round trip alone also accepts a top-down DIB.
+                assert_eq!(data.cast::<BITMAPV5HEADER>().read().bV5Height, 2);
+                assert_eq!(&dib[header..header + 8], &frame.pixels[8..]);
+                assert_eq!(&dib[header + 8..], &frame.pixels[..8]);
+                let result = decode_dib(dib);
                 let _ = GlobalUnlock(memory);
                 let _ = GlobalFree(Some(memory));
                 result?
             };
-            assert_eq!((decoded.width, decoded.height), (1, 2));
+            assert_eq!((decoded.width, decoded.height), (2, 2));
             assert_eq!(decoded.pixels, frame.pixels);
         }
         Ok(())

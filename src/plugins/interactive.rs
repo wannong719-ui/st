@@ -174,12 +174,10 @@ impl Manager {
         } else {
             Default::default()
         };
-        if id == "st.recording" {
-            settings.insert(
-                "st_appearance".into(),
-                if light { "light" } else { "dark" }.into(),
-            );
-        }
+        settings.insert(
+            "st_appearance".into(),
+            if light { "light" } else { "dark" }.into(),
+        );
         let data = start(bounds, &settings)?;
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
