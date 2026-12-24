@@ -20,18 +20,12 @@ mod plugin_updates;
 mod plugins;
 mod popup;
 mod protection;
-#[cfg(feature = "legacy-tools")]
-mod recording;
 mod regions;
-#[cfg(feature = "legacy-tools")]
-mod scroll_capture;
 mod selection;
 mod settings;
 mod signature;
 mod startup;
 mod toolbar;
-#[cfg(feature = "legacy-tools")]
-mod translation;
 mod tray;
 mod updates;
 
@@ -40,8 +34,6 @@ use overlay::{
     COPY_SELECTION, OCR_SELECTION, Overlay, PIN_SELECTION, SAVE_SELECTION, THROUGH_CANVAS,
     WM_SNIP_DONE,
 };
-#[cfg(feature = "legacy-tools")]
-use overlay::{LONG_SELECTION, RECORD_SELECTION};
 use regions::RegionSnapshot;
 use settings::PluginActivity;
 use std::{
@@ -76,8 +68,6 @@ const GLOBAL_KEYS: [i32; settings::HOTKEY_COUNT] =
     [HOTKEY_SNIP, HOTKEY_PIN, HOTKEY_HISTORY, HOTKEY_SELECTION];
 const HISTORY_INDEX: usize = 2;
 const SELECTION_INDEX: usize = 3;
-#[cfg(feature = "legacy-tools")]
-const HOTKEY_TRANSLATE: i32 = 4;
 const MENU_SNIP: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_PIN: usize = 3;
@@ -91,12 +81,12 @@ const MENU_PREVIOUS: usize = 10;
 const MENU_REVEAL_PINS: usize = 11;
 const MENU_OCR_IMAGE: usize = 12;
 const MENU_CLIPBOARD: usize = 13;
-#[cfg(feature = "legacy-tools")]
-const MENU_TRANSLATION: usize = 14;
 const MENU_WHITEBOARD: usize = 15;
 const MENU_DESKTOP_CANVAS: usize = 16;
 const MENU_IMAGE_CANVAS: usize = 17;
 const MENU_EXTENSIONS: usize = 18;
+const MENU_STOP: usize = 19;
+const MENU_CANCEL: usize = 20;
 const PIN_BACKUP_TIMER: usize = 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 9;
 const WM_START_MODE: u32 = WM_APP + 10;
@@ -113,12 +103,6 @@ const WM_PLUGIN_READY: u32 = WM_APP + 24;
 // WM_CLOSE remains compatible with older ST releases. This marker lets newer
 // hosts decline setup requests while a capture or edit is in progress.
 const SETUP_CLOSE: usize = 0x5354;
-#[cfg(feature = "legacy-tools")]
-const WM_SCROLL_READY: u32 = WM_APP + 13;
-#[cfg(feature = "legacy-tools")]
-const WM_TRANSLATION_READY: u32 = WM_APP + 18;
-#[cfg(feature = "legacy-tools")]
-const WM_RECORD_READY: u32 = WM_APP + 21;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureMode {
@@ -154,34 +138,11 @@ enum HostEvent {
         action: usize,
         window: isize,
     },
-    #[cfg(feature = "legacy-tools")]
-    TranslateClipboard,
     TranslateOcr(ocr::TranslationRequest),
     ConfigurePlugin(String),
     ExtractImage(&'static str, Arc<Frame>),
     RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
     RetryTranslation(ocr::PluginWindow, Arc<Frame>),
-    #[cfg(feature = "legacy-tools")]
-    TranslationCommand {
-        action: usize,
-        window: isize,
-    },
-    #[cfg(feature = "legacy-tools")]
-    TranslationReady(isize),
-    #[cfg(feature = "legacy-tools")]
-    ScrollCommand {
-        action: usize,
-        window: isize,
-    },
-    #[cfg(feature = "legacy-tools")]
-    ScrollReady,
-    #[cfg(feature = "legacy-tools")]
-    RecordingCommand {
-        action: usize,
-        window: isize,
-    },
-    #[cfg(feature = "legacy-tools")]
-    RecordingReady,
     TrayMenu,
     CaptureReady,
     SnipDone {
@@ -411,6 +372,7 @@ struct ComApartment;
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        popup::rounded::clear_cache();
         unsafe {
             CoUninitialize();
         }
@@ -429,6 +391,7 @@ struct App {
     plugin_updates: plugin_updates::Updates,
     catalog_status: String,
     pending_plugin: Option<PluginJob>,
+    sessions: plugins::interactive::Sessions,
     auto_output: Option<(usize, Arc<Frame>)>,
     translation_queue: VecDeque<ocr::TranslationRequest>,
     picked_translation: ocr::PickedTranslation,
@@ -436,14 +399,6 @@ struct App {
     selection_progress: Option<selection::Progress>,
     installed: Option<updates::Installed>,
     plugin_status: String,
-    #[cfg(feature = "legacy-tools")]
-    pending_scroll: Option<Pending<Frame>>,
-    #[cfg(feature = "legacy-tools")]
-    scroll: Option<scroll_capture::Session>,
-    #[cfg(feature = "legacy-tools")]
-    recording: Option<recording::Session>,
-    #[cfg(feature = "legacy-tools")]
-    pending_recording: Option<Pending<Option<Vec<u8>>>>,
     overlay: Option<Overlay>,
     options: Rc<RefCell<settings::Settings>>,
     settings_window: Option<settings::Window>,
@@ -453,10 +408,6 @@ struct App {
     clipboard_history: Option<clipboard_history::History>,
     clipboard_window: Option<clipboard_history::Window>,
     notice: RefCell<Option<popup::hint::Bubble>>,
-    #[cfg(feature = "legacy-tools")]
-    translation_window: Option<translation::Window>,
-    #[cfg(feature = "legacy-tools")]
-    pending_translation: Option<Pending<String>>,
     pin_backup_ready: bool,
 }
 
@@ -516,7 +467,7 @@ impl<T: Send + 'static> Pending<T> {
 
 struct OcrJob {
     task: Pending<String>,
-    window: Option<ocr::PluginWindow>,
+    window: ocr::PluginWindow,
 }
 
 struct PluginJob {
@@ -583,14 +534,8 @@ impl App {
             Overlay::register(instance)?;
             pin::register(instance)?;
             ocr::register(instance)?;
-            #[cfg(feature = "legacy-tools")]
-            scroll_capture::Session::register(instance)?;
             history::Window::register(instance)?;
             clipboard_history::Window::register(instance)?;
-            #[cfg(feature = "legacy-tools")]
-            translation::Window::register(instance)?;
-            #[cfg(feature = "legacy-tools")]
-            recording::Session::register(instance)?;
             settings::Window::register(instance)?;
 
             let hwnd = CreateWindowExW(
@@ -649,10 +594,6 @@ impl App {
             if options.clipboard_history {
                 register_clipboard_hotkey(hwnd);
             }
-            #[cfg(feature = "legacy-tools")]
-            if options.extensions.translation {
-                register_translation_hotkey(hwnd);
-            }
             let clipboard_history = options
                 .clipboard_history
                 .then(|| clipboard_history::History::open(&options))
@@ -678,6 +619,7 @@ impl App {
                 plugin_updates: Default::default(),
                 catalog_status: String::new(),
                 pending_plugin: None,
+                sessions: Default::default(),
                 auto_output: None,
                 translation_queue: VecDeque::new(),
                 picked_translation: ocr::PickedTranslation::default(),
@@ -685,14 +627,6 @@ impl App {
                 selection_progress: None,
                 installed: None,
                 plugin_status: String::new(),
-                #[cfg(feature = "legacy-tools")]
-                pending_scroll: None,
-                #[cfg(feature = "legacy-tools")]
-                scroll: None,
-                #[cfg(feature = "legacy-tools")]
-                recording: None,
-                #[cfg(feature = "legacy-tools")]
-                pending_recording: None,
                 overlay: None,
                 options,
                 settings_window: None,
@@ -702,10 +636,6 @@ impl App {
                 clipboard_history,
                 clipboard_window: None,
                 notice: RefCell::new(None),
-                #[cfg(feature = "legacy-tools")]
-                translation_window: None,
-                #[cfg(feature = "legacy-tools")]
-                pending_translation: None,
                 pin_backup_ready: pins_restored.is_ok(),
             })
         }
@@ -727,14 +657,6 @@ impl App {
                     self.clipboard_window
                         .as_ref()
                         .map(clipboard_history::Window::hwnd),
-                    #[cfg(feature = "legacy-tools")]
-                    self.scroll.as_ref().map(scroll_capture::Session::hwnd),
-                    #[cfg(feature = "legacy-tools")]
-                    self.translation_window
-                        .as_ref()
-                        .map(translation::Window::hwnd),
-                    #[cfg(feature = "legacy-tools")]
-                    self.recording.as_ref().map(recording::Session::hwnd),
                 ];
                 if !self
                     .settings_window
@@ -791,6 +713,9 @@ impl App {
                         HostEvent::OcrReady => self.ocr_ready(),
                         HostEvent::CheckPluginUpdates => self.check_plugin_updates(),
                         HostEvent::PluginReady => {
+                            self.sessions.reap(|e| {
+                                report_error(Some(self.hwnd), "屏幕采集失败", &e);
+                            });
                             self.catalog_ready();
                             self.plugin_ready();
                         }
@@ -806,8 +731,6 @@ impl App {
                         HostEvent::ClipboardCommand { action, window } => {
                             self.clipboard_command(action, window)
                         }
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::TranslateClipboard => self.translate_clipboard(),
                         HostEvent::ExtractImage(id, frame) => self.extract_image(id, frame),
                         HostEvent::ConfigurePlugin(id) => {
                             self.plugin_task(
@@ -828,27 +751,9 @@ impl App {
                             self.translation_queue.retain(|r| r.current());
                             self.translation_queue.push_back(request);
                         }
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::TranslationCommand { action, window } => {
-                            self.translation_command(action, window)
-                        }
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::TranslationReady(window) => self.translation_ready(window),
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::ScrollCommand { action, window } => {
-                            self.scroll_command(action, window)
-                        }
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::ScrollReady => self.scroll_ready(),
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::RecordingCommand { action, window } => {
-                            self.recording_command(action, window)
-                        }
-                        #[cfg(feature = "legacy-tools")]
-                        HostEvent::RecordingReady => self.recording_ready(),
                         HostEvent::TrayMenu => {
                             let action = self.tray_menu()?;
-                            if action == MENU_EXIT {
+                            if action == MENU_EXIT && self.confirm_exit() {
                                 return Ok(());
                             }
                         }
@@ -895,7 +800,11 @@ impl App {
                                 return Ok(());
                             }
                         }
-                        HostEvent::Quit => return Ok(()),
+                        HostEvent::Quit => {
+                            if self.confirm_exit() {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 self.advance_ocr_translation();
@@ -911,7 +820,7 @@ impl App {
         if let Some(task) = MenuCapture::take_task() {
             self.accept_capture(task);
         }
-        if !self.capture_busy() {
+        if self.overlay.is_none() && self.pending.is_none() && !self.sessions.capturing() {
             MENU_CAPTURE.replace(MenuCapture::Armed);
         }
     }
@@ -921,23 +830,8 @@ impl App {
     }
 
     fn start_capture_with(&mut self, mode: CaptureMode) {
-        #[cfg(feature = "legacy-tools")]
-        if let Some(recording) = &self.recording {
-            recording.show();
-            return;
-        }
-        #[cfg(feature = "legacy-tools")]
-        if self.pending_recording.is_some() {
-            return;
-        }
-        #[cfg(feature = "legacy-tools")]
-        if let Some(scroll) = &self.scroll {
-            if self.pending_scroll.is_none() {
-                scroll.show();
-                unsafe {
-                    let _ = SetForegroundWindow(scroll.hwnd());
-                }
-            }
+        if self.sessions.capturing() {
+            self.notify("正在采集屏幕，请先在插件窗口或托盘中结束采集");
             return;
         }
         if let Some(overlay) = &self.overlay {
@@ -1081,59 +975,38 @@ impl App {
             }
             return;
         }
+        let plugin = (action == overlay::PLUGIN_SELECTION)
+            .then(|| overlay.take_plugin())
+            .flatten();
+        if let Some(id) = plugin
+            .as_deref()
+            .filter(|id| plugins::interactive::supports(id))
+        {
+            let Some(bounds) = overlay.desktop_selection() else {
+                return;
+            };
+            if self.sessions.capturing() {
+                self.notify("正在采集屏幕，请先在插件窗口或托盘中结束采集");
+                return;
+            }
+            if !self.plugins.enabled(id, &self.options.borrow()) {
+                self.notify("请先在扩展管理中启用插件");
+                return;
+            }
+            // Close the overlay before launching the plugin. Do not compose or encode the frame.
+            self.overlay = None;
+            let control = plugins::interactive::Control::default();
+            let signal = control.clone();
+            let manager = self.plugins.clone();
+            let id = id.to_owned();
+            let light = self.options.borrow().appearance.light();
+            match self.plugin_worker(move || manager.interact(&id, bounds, signal, light)) {
+                Ok(task) => self.sessions.add(control, task),
+                Err(e) => report_error(Some(self.hwnd), "无法启动屏幕采集", &e.into()),
+            }
+            return;
+        }
         let overlay = self.overlay.take().unwrap();
-        #[cfg(feature = "legacy-tools")]
-        if action == RECORD_SELECTION {
-            let result = overlay.raw_image().and_then(|image| {
-                let Some(image) = image else {
-                    return Ok(None);
-                };
-                let region = image.bounds;
-                let session = recording::Session::new(self.instance, self.hwnd, region)?;
-                let control = session.control.clone();
-                self.pending_recording = Some(
-                    Pending::start(
-                        "desktop-recording",
-                        Some((self.hwnd, WM_RECORD_READY, 0)),
-                        Box::new(move || recording::record(region, &control)),
-                    )
-                    .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
-                );
-                Ok(Some(session))
-            });
-            match result {
-                Ok(Some(session)) => {
-                    drop(overlay);
-                    self.recording = Some(session);
-                }
-                Ok(None) => self.overlay = Some(overlay),
-                Err(error) => {
-                    report_error(Some(overlay.hwnd()), "无法开始录屏", &error);
-                    self.overlay = Some(overlay);
-                }
-            }
-            return;
-        }
-        #[cfg(feature = "legacy-tools")]
-        if action == LONG_SELECTION {
-            match overlay.raw_image().and_then(|image| {
-                image
-                    .map(|image| scroll_capture::Session::new(self.instance, self.hwnd, image))
-                    .transpose()
-            }) {
-                Ok(Some(scroll)) => {
-                    drop(overlay);
-                    scroll.show();
-                    self.scroll = Some(scroll);
-                }
-                Ok(None) => self.overlay = Some(overlay),
-                Err(error) => {
-                    report_error(Some(overlay.hwnd()), "无法启动长截图", &error);
-                    self.overlay = Some(overlay);
-                }
-            }
-            return;
-        }
         let result = overlay.image().and_then(|image| {
             let Some(image) = image else {
                 return Ok(false);
@@ -1170,14 +1043,13 @@ impl App {
                     self.output_selection(overlay.hwnd(), action, image, None)
                 }
                 overlay::PLUGIN_SELECTION => {
-                    let id = overlay
-                        .take_plugin()
-                        .ok_or_else(|| Error::new(E_FAIL, "找不到选中的插件，请重新截图"))?;
+                    let id =
+                        plugin.ok_or_else(|| Error::new(E_FAIL, "找不到选中的插件，请重新截图"))?;
                     self.run_plugin(id, image)?;
                     Ok(false)
                 }
-                OCR_SELECTION | overlay::TRANSLATE_SELECTION => {
-                    self.start_ocr_for(image, action == overlay::TRANSLATE_SELECTION);
+                OCR_SELECTION => {
+                    self.start_ocr(image);
                     Ok(false)
                 }
                 _ => Ok(false),
@@ -1260,14 +1132,9 @@ impl App {
         }
     }
 
+    // Keep setup, updates and restart blocked until every preview exits.
     fn capture_busy(&self) -> bool {
-        let busy = self.overlay.is_some() || self.pending.is_some();
-        #[cfg(feature = "legacy-tools")]
-        let busy = busy
-            || self.scroll.is_some()
-            || self.recording.is_some()
-            || self.pending_recording.is_some();
-        busy
+        self.overlay.is_some() || self.pending.is_some() || !self.sessions.is_empty()
     }
 
     fn show_canvas(&mut self, transparent: bool, image: bool) {
@@ -1293,135 +1160,6 @@ impl App {
             }
             Ok(None) => {}
             Err(error) => report_error(Some(self.hwnd), "打开演示画布失败", &error),
-        }
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn scroll_command(&mut self, action: usize, window: isize) {
-        let Some(scroll) = self.scroll.as_ref() else {
-            return;
-        };
-        if scroll.hwnd().0 as isize != window || self.pending_scroll.is_some() {
-            return;
-        }
-        if action == scroll_capture::CLOSE {
-            self.scroll = None;
-            return;
-        }
-        if action == scroll_capture::ADD {
-            let region = scroll.region();
-            scroll.hide();
-            match Pending::start(
-                "scroll-capture",
-                Some((self.hwnd, WM_SCROLL_READY, 0)),
-                Box::new(move || scroll_capture::capture_region(region)),
-            ) {
-                Ok(task) => self.pending_scroll = Some(task),
-                Err(error) => {
-                    scroll.show();
-                    report_error(
-                        Some(scroll.hwnd()),
-                        "无法捕获下一屏",
-                        &Error::new(E_FAIL, error.to_string()),
-                    );
-                }
-            }
-            return;
-        }
-        let image = scroll.image().clone();
-        let result = match action {
-            scroll_capture::COPY => clipboard::copy_image(self.hwnd, &image).map(|()| true),
-            scroll_capture::SAVE => {
-                let options = self.options.borrow().clone();
-                output::save_image(
-                    scroll.hwnd(),
-                    &image,
-                    options.format,
-                    &options.save_directory,
-                )
-            }
-            scroll_capture::PIN => pin::show(
-                self.instance,
-                self.hwnd,
-                image.clone(),
-                true,
-                self.options.clone(),
-            )
-            .map(|_| true),
-            _ => Ok(false),
-        };
-        match result {
-            Ok(true) => {
-                self.record_history(&image, "长截图");
-                self.scroll = None;
-            }
-            Ok(false) => {}
-            Err(error) => report_error(Some(scroll.hwnd()), "长截图处理失败", &error),
-        }
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn scroll_ready(&mut self) {
-        let Some(pending) = self.pending_scroll.take() else {
-            return;
-        };
-        let result = pending.finish();
-        let Some(scroll) = self.scroll.as_mut() else {
-            return;
-        };
-        if let Err(error) = result.and_then(|frame| scroll.append(frame)) {
-            report_error(Some(scroll.hwnd()), "追加截图失败", &error);
-        }
-        scroll.show();
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn recording_command(&mut self, action: usize, window: isize) {
-        let Some(session) = &mut self.recording else {
-            return;
-        };
-        if session.hwnd().0 as isize != window {
-            return;
-        }
-        match action {
-            recording::TICK => session.update(),
-            recording::PAUSE => session.pause(),
-            recording::STOP => session.stop(),
-            recording::CANCEL => self.recording = None,
-            recording::SAVE => {
-                if let Some(bytes) = &session.bytes {
-                    match output::save_recording(session.hwnd(), bytes) {
-                        Ok(true) => {
-                            self.recording = None;
-                            self.notify("录屏已保存");
-                        }
-                        Ok(false) => {}
-                        Err(error) => report_error(Some(session.hwnd()), "保存录屏失败", &error),
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn recording_ready(&mut self) {
-        let Some(pending) = self.pending_recording.take() else {
-            return;
-        };
-        let result = pending.finish();
-        let Some(session) = &mut self.recording else {
-            return;
-        };
-        match result {
-            Ok(Some(bytes)) => session.complete(bytes),
-            Err(error) => {
-                report_error(Some(session.hwnd()), "录屏失败", &error);
-                self.recording = None;
-            }
-            _ => {
-                self.recording = None;
-            }
         }
     }
 
@@ -1633,11 +1371,7 @@ impl App {
     }
 
     fn start_ocr(&mut self, frame: Frame) {
-        self.start_ocr_for(frame, false);
-    }
-
-    fn start_ocr_for(&mut self, frame: Frame, translate: bool) {
-        if !translate && !self.options.borrow().extensions.ocr.enabled {
+        if !self.options.borrow().extensions.ocr.enabled {
             return;
         }
         if self.pending_ocr.is_some() {
@@ -1647,15 +1381,11 @@ impl App {
         let manager = self.plugins.clone();
         let engine = manager.recognition(&self.options.borrow());
         let frame = Arc::new(frame);
-        let window = if translate {
-            None
-        } else {
+        let window = {
             let view = ocr::View::recognition(
                 self.options.borrow().appearance.light(),
                 frame.clone(),
-                manager.can_translate(&self.options.borrow())
-                    || (cfg!(feature = "legacy-tools")
-                        && self.options.borrow().extensions.translation),
+                manager.can_translate(&self.options.borrow()),
             );
             match ocr::PluginWindow::open(
                 self.instance,
@@ -1664,7 +1394,7 @@ impl App {
                 "正在本机识别文字…",
                 view,
             ) {
-                Ok(window) => Some(window),
+                Ok(window) => window,
                 Err(err) => {
                     report_error(Some(self.hwnd), "无法打开文字识别", &err);
                     return;
@@ -1685,105 +1415,17 @@ impl App {
         }
     }
 
-    #[cfg(feature = "legacy-tools")]
-    fn translate_clipboard(&mut self) {
-        if !self.options.borrow().extensions.translation {
-            return;
-        }
-        self.show_translation(clipboard::read_text(self.hwnd).map(Option::unwrap_or_default));
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn show_translation(&mut self, input: Result<String>) {
-        if !self.options.borrow().extensions.translation {
-            return;
-        }
-        let result = input.and_then(|input| {
-            if let Some(window) = &self.translation_window {
-                window.focus();
-                if self.pending_translation.is_none() && !input.is_empty() {
-                    window.set_input(&input)?;
-                }
-            } else {
-                self.translation_window =
-                    Some(translation::Window::show(self.instance, self.hwnd, &input)?);
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            report_error(Some(self.hwnd), "打开翻译失败", &error);
-        }
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn translation_command(&mut self, action: usize, id: isize) {
-        let Some(window) = &self.translation_window else {
-            return;
-        };
-        let hwnd = window.hwnd();
-        if hwnd.0 as isize != id {
-            return;
-        }
-        let result = match action {
-            translation::CLOSE => {
-                self.translation_window = None;
-                Ok(())
-            }
-            translation::COPY => window.copy(),
-            translation::RUN if self.pending_translation.is_none() => {
-                window.request().and_then(|request| {
-                    self.pending_translation = Some(
-                        Pending::start(
-                            "text-translation",
-                            Some((self.hwnd, WM_TRANSLATION_READY, id)),
-                            Box::new(move || request.run()),
-                        )
-                        .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
-                    );
-                    window.set_output("正在翻译…")
-                })
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            report_error(Some(hwnd), "翻译失败", &error);
-        }
-    }
-
-    #[cfg(feature = "legacy-tools")]
-    fn translation_ready(&mut self, id: isize) {
-        let Some(pending) = self.pending_translation.take() else {
-            return;
-        };
-        let result = pending.finish();
-        let Some(window) = &self.translation_window else {
-            return;
-        };
-        if window.hwnd().0 as isize != id {
-            return;
-        }
-        if let Err(error) = result.and_then(|text| window.set_output(&text)) {
-            let _ = window.set_output("");
-            report_error(Some(window.hwnd()), "翻译失败", &error);
-        }
-    }
-
     fn ocr_ready(&mut self) {
         let Some(OcrJob { task, window }) = self.pending_ocr.take() else {
             return;
         };
         let result = task.finish();
-        if let Some(window) = window {
-            let display = match result {
-                Ok(text) => window.text_result(&text),
-                Err(err) => window.complete(&user_message(&err), false),
-            };
-            if let Err(err) = display {
-                report_error(Some(self.hwnd), "无法显示识别结果", &err);
-            }
-        } else {
-            #[cfg(feature = "legacy-tools")]
-            self.show_translation(result);
+        let display = match result {
+            Ok(text) => window.text_result(&text),
+            Err(err) => window.complete(&user_message(&err), false),
+        };
+        if let Err(err) = display {
+            report_error(Some(self.hwnd), "无法显示识别结果", &err);
         }
     }
 
@@ -1876,11 +1518,6 @@ impl App {
                 continue;
             }
             if !self.plugins.can_translate(&self.options.borrow()) {
-                #[cfg(feature = "legacy-tools")]
-                if self.options.borrow().extensions.translation {
-                    self.show_translation(request.legacy_text());
-                    continue;
-                }
                 request.complete(Err(Error::new(E_FAIL, "请先在扩展管理中启用 AI 翻译。")));
                 continue;
             }
@@ -2699,19 +2336,11 @@ impl App {
             || old.history_limit != new.history_limit
             || old.history_max_mb != new.history_max_mb;
         let backup = old.restore_pins != new.restore_pins;
-        #[cfg(feature = "legacy-tools")]
-        let rebind_translation = old.extensions.translation != new.extensions.translation;
         let opened_history = if new.clipboard_history && self.clipboard_history.is_none() {
             Some(clipboard_history::History::open(&new)?)
         } else {
             None
         };
-        #[cfg(feature = "legacy-tools")]
-        if rebind_translation && old.extensions.translation {
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TRANSLATE);
-            }
-        }
         if rebind_clipboard && old_clipboard {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
@@ -2771,10 +2400,6 @@ impl App {
             if rebind_clipboard && old_clipboard {
                 register_clipboard_hotkey(self.hwnd);
             }
-            #[cfg(feature = "legacy-tools")]
-            if rebind_translation && old.extensions.translation {
-                register_translation_hotkey(self.hwnd);
-            }
             return Err(error);
         }
         self.hotkey_registered = registered;
@@ -2787,10 +2412,6 @@ impl App {
                 self.clipboard_window = None;
                 self.clipboard_history = None;
             }
-        }
-        #[cfg(feature = "legacy-tools")]
-        if rebind_translation && new.extensions.translation {
-            register_translation_hotkey(self.hwnd);
         }
         if let Some(overlay) = &self.overlay {
             overlay.set_appearance(new.appearance);
@@ -2862,9 +2483,40 @@ impl App {
         }
     }
 
+    fn confirm_exit(&self) -> bool {
+        let count = self.sessions.len();
+        count == 0
+            || popup::dialog::confirm(
+                self.hwnd,
+                "退出 ST？",
+                &format!("退出将关闭全部 {count} 个采集或预览窗口，未保存的内容将丢失。"),
+                "确认退出",
+                true,
+            )
+    }
+
     fn tray_menu(&mut self) -> Result<usize> {
         let options = self.options.borrow().clone();
-        let action = tray::show(self.hwnd, &options)?;
+        let action = tray::show(self.hwnd, &options, self.sessions.tray_target())?;
+        // A capture can stop while the menu is open.
+        if let Some(control) = self.sessions.tray_target() {
+            match action {
+                MENU_STOP => control.stop(),
+                MENU_CANCEL
+                    if !control.stopped()
+                        || popup::dialog::confirm(
+                            self.hwnd,
+                            "丢弃采集结果？",
+                            "未保存的内容将丢失。",
+                            "丢弃",
+                            true,
+                        ) =>
+                {
+                    control.cancel()
+                }
+                _ => {}
+            }
+        }
         match action {
             MENU_SNIP => self.start_capture(),
             MENU_FULLSCREEN => self.start_capture_with(CaptureMode::CurrentMonitor),
@@ -2872,8 +2524,6 @@ impl App {
             MENU_PREVIOUS => self.start_capture_with(CaptureMode::Previous),
             MENU_HISTORY => self.open_history(),
             MENU_CLIPBOARD => self.show_clipboard(),
-            #[cfg(feature = "legacy-tools")]
-            MENU_TRANSLATION => self.translate_clipboard(),
             MENU_DESKTOP_CANVAS => self.show_canvas(true, false),
             MENU_WHITEBOARD => self.show_canvas(false, false),
             MENU_IMAGE_CANVAS => self.show_canvas(false, true),
@@ -2905,6 +2555,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.selection_progress = None;
+        self.sessions.shutdown();
         if self.plugin_updates.installing
             && let Some(task) = self.pending_plugin.take()
         {
@@ -2912,12 +2563,6 @@ impl Drop for App {
         }
         self.backup_pins();
         self.overlay = None;
-        #[cfg(feature = "legacy-tools")]
-        {
-            self.scroll = None;
-            self.recording = None;
-            self.translation_window = None;
-        }
         self.history_window = None;
         self.clipboard_window = None;
         self.settings_window = None;
@@ -2928,19 +2573,9 @@ impl Drop for App {
         if let Some(pending) = self.pending_ocr.take() {
             let _ = pending.task.worker.join();
         }
-        #[cfg(feature = "legacy-tools")]
-        if let Some(pending) = self.pending_scroll.take() {
-            let _ = pending.worker.join();
-        }
-        #[cfg(feature = "legacy-tools")]
-        if let Some(pending) = self.pending_recording.take() {
-            let _ = pending.worker.join();
-        }
         unsafe {
             let _ = RemoveClipboardFormatListener(self.hwnd);
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
-            #[cfg(feature = "legacy-tools")]
-            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TRANSLATE);
             for (id, registered) in GLOBAL_KEYS.into_iter().zip(self.hotkey_registered) {
                 if registered {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
@@ -2982,32 +2617,11 @@ unsafe extern "system" fn host_proc(
             pin::WM_PIN_OCR => HostEvent::PinOcr(lparam.0),
             WM_OCR_READY => HostEvent::OcrReady,
             WM_PLUGIN_READY => HostEvent::PluginReady,
-            #[cfg(feature = "legacy-tools")]
-            translation::WM_COMMAND_TRANSLATION => HostEvent::TranslationCommand {
-                action: wparam.0,
-                window: lparam.0,
-            },
-            #[cfg(feature = "legacy-tools")]
-            WM_TRANSLATION_READY => HostEvent::TranslationReady(lparam.0),
             WM_CLIPBOARDUPDATE => HostEvent::ClipboardChanged,
             clipboard_history::WM_HISTORY_COMMAND => HostEvent::ClipboardCommand {
                 action: wparam.0,
                 window: lparam.0,
             },
-            #[cfg(feature = "legacy-tools")]
-            scroll_capture::WM_SCROLL_COMMAND => HostEvent::ScrollCommand {
-                action: wparam.0,
-                window: lparam.0,
-            },
-            #[cfg(feature = "legacy-tools")]
-            WM_SCROLL_READY => HostEvent::ScrollReady,
-            #[cfg(feature = "legacy-tools")]
-            recording::WM_RECORD_COMMAND => HostEvent::RecordingCommand {
-                action: wparam.0,
-                window: lparam.0,
-            },
-            #[cfg(feature = "legacy-tools")]
-            WM_RECORD_READY => HostEvent::RecordingReady,
             WM_HOTKEY if wparam.0 == HOTKEY_SNIP as usize => {
                 if MENU_CAPTURE.with_borrow(|state| matches!(state, MenuCapture::Armed))
                     && in_native_menu()
@@ -3029,8 +2643,6 @@ unsafe extern "system" fn host_proc(
             WM_HOTKEY if wparam.0 == HOTKEY_HISTORY as usize => HostEvent::ShowHistory,
             WM_HOTKEY if wparam.0 == HOTKEY_SELECTION as usize => HostEvent::TranslateSelection,
             WM_HOTKEY if wparam.0 == HOTKEY_CLIPBOARD as usize => HostEvent::ShowClipboard,
-            #[cfg(feature = "legacy-tools")]
-            WM_HOTKEY if wparam.0 == HOTKEY_TRANSLATE as usize => HostEvent::TranslateClipboard,
             WM_SHOW_SETTINGS => HostEvent::ShowSettings,
             settings::WM_SETTINGS_REQUEST => HostEvent::SettingsRequest(lparam.0),
             WM_START_MODE => match wparam.0 {
@@ -3170,21 +2782,6 @@ fn register_clipboard_hotkey(hwnd: HWND) {
             HOTKEY_CLIPBOARD,
             channel::extension_modifiers(),
             u32::from(b'V'),
-        );
-    }
-}
-
-#[cfg(feature = "legacy-tools")]
-fn register_translation_hotkey(hwnd: HWND) {
-    if !channel::hotkeys_enabled() {
-        return;
-    }
-    unsafe {
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_TRANSLATE,
-            channel::extension_modifiers(),
-            u32::from(b'C'),
         );
     }
 }

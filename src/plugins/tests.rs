@@ -80,6 +80,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
         output: "text".into(),
         entrypoints: vec!["screenshot".into()],
         network: false,
+        permissions: vec![],
         settings: None,
         executable_sha256: "0".repeat(64),
     };
@@ -225,11 +226,11 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
         requests.into_inner(),
         [
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.2/index.sig".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/index.sig".to_owned(),
                 package::SIGNATURE_BYTES,
             ),
             (
-                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.2/index.json".to_owned(),
+                "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/index.json".to_owned(),
                 package::MAX_INDEX,
             ),
         ]
@@ -238,7 +239,7 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
     let requests = std::cell::RefCell::new(Vec::new());
     let result = fetch_catalog(tmp.path(), |_, path, _| {
         requests.borrow_mut().push(path.to_owned());
-        if path.ends_with("v3.2/index.sig") {
+        if path.ends_with("v3.3/index.sig") || path.ends_with("v3.2/index.sig") {
             return Err(Error::from(
                 windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
             ));
@@ -247,8 +248,8 @@ fn refresh_uses_catalog_branch_and_preserves_cache_on_invalid_signature() -> Res
     });
     assert!(result.is_err());
     let requests = requests.into_inner();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[1].ends_with("v3.1/index.sig") && requests[2].ends_with("v3.1/index.json"));
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].ends_with("v3.1/index.sig") && requests[3].ends_with("v3.1/index.json"));
     Ok(())
 }
 
@@ -926,6 +927,11 @@ fn signed_ocr_tiers() -> Result<()> {
         let root = if path.ends_with(".stplugin") {
             fixture.clone()
         } else {
+            if path.ends_with("v3.3/index.sig") {
+                return Err(Error::from(
+                    windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+                ));
+            }
             assert!(path.contains("/v3.2/"));
             fixture.join("v3.2")
         };
@@ -1443,6 +1449,88 @@ fn watermark_timing() -> Result<()> {
             "TIMING {w}x{h} hidden via PNG {:.2}ms",
             before.elapsed().as_secs_f64() * 1000.
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn interactive_scope_is_explicit_and_offline() {
+    let valid = serde_json::json!({
+        "api_version":3,"id":"st.recording","category":"extension","name":"录屏","description":"离线录制",
+        "version":"0.1.0","min_st_version":"0.7.0","author":"ST","platform":"windows-x86_64",
+        "mode":"interactive","input":"region","output":"file","entrypoints":["screenshot"],
+        "network":false,"permissions":["screen_capture","own_window","save_file"],"executable_sha256":"0".repeat(64)
+    });
+    let check = |data| package::validate_manifest(&serde_json::from_value(data).unwrap());
+    check(valid.clone()).unwrap();
+    for (key, value) in [
+        ("id", serde_json::json!("st.qrcode")),
+        ("category", serde_json::json!("ocr")),
+        ("network", serde_json::json!(true)),
+        ("entrypoints", serde_json::json!(["history"])),
+        ("min_st_version", serde_json::json!("0.6.5")),
+        ("input", serde_json::json!("image")),
+        ("output", serde_json::json!("text")),
+        ("mode", serde_json::json!("once")),
+        (
+            "permissions",
+            serde_json::json!(["screen_capture", "own_window"]),
+        ),
+        (
+            "permissions",
+            serde_json::json!(["screen_capture", "own_window", "save_file", "network"]),
+        ),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(check(bad).is_err(), "{key}");
+    }
+}
+
+#[test]
+#[ignore = "run plugin-kit/Test-Plugins.ps1 with an isolated test key"]
+fn signed_interactive() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var_os("ST_PLUGIN_TEST_DIR").unwrap());
+    let temp = tempfile::tempdir()?;
+    crate::data::preview_install(temp.path().to_path_buf());
+    let dir = Manager::directory()?;
+    fs::create_dir_all(&dir)?;
+    let get = |_: &str, path: &str, limit: usize| {
+        let root = if path.ends_with(".stplugin") {
+            fixture.clone()
+        } else {
+            assert!(path.contains("/v3.3/"));
+            fixture.join("v3.3")
+        };
+        package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
+    };
+    fetch_catalog(&dir, get)?;
+    let id = "st.recording";
+    Manager::at(&dir)?.apply(&dir, Command::Download(id.into()), get)?;
+    let manager = Manager::at(&dir)?;
+    assert!(manager.invoke(id, vec![]).is_err());
+    let bounds = windows::Win32::Foundation::RECT {
+        left: -800,
+        top: -50,
+        right: 0,
+        bottom: 400,
+    };
+    for cancel in [false, true] {
+        let control = interactive::Control::default();
+        let signal = control.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if cancel {
+                signal.cancel()
+            } else {
+                signal.stop()
+            }
+        });
+        let now = std::time::Instant::now();
+        manager.interact(id, bounds, control.clone(), true)?;
+        trigger.join().unwrap();
+        assert_eq!(control.stopped(), !cancel);
+        assert!(now.elapsed().as_secs() < 12);
     }
     Ok(())
 }

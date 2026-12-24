@@ -34,8 +34,6 @@ pub enum Action {
     Plugin(usize),
     TextPick,
     Translate,
-    LongCapture,
-    Record,
     More,
     Through,
     Save,
@@ -44,7 +42,7 @@ pub enum Action {
     Copy,
 }
 
-const ACTIONS: [Action; 15] = [
+const ACTIONS: [Action; 12] = [
     Action::Draw(Tool::Rectangle),
     Action::Draw(Tool::Ellipse),
     Action::Draw(Tool::Arrow),
@@ -52,9 +50,6 @@ const ACTIONS: [Action; 15] = [
     Action::Draw(Tool::Mosaic),
     Action::Draw(Tool::Text),
     Action::Recognize,
-    Action::Translate,
-    Action::LongCapture,
-    Action::Record,
     Action::Undo,
     Action::Save,
     Action::Pin,
@@ -81,8 +76,6 @@ impl Action {
             Self::TextPick => "截图取词（F6）",
             Self::Recognize => "文字识别（F7）",
             Self::Translate => "识别并打开翻译",
-            Self::LongCapture => "滚动长截图（F8）",
-            Self::Record => "区域 GIF 录屏（F9）",
             Self::More => "更多扩展",
             Self::Through => "鼠标穿透（Ctrl+B，按截图快捷键恢复）",
             Self::Save => "保存图片（Ctrl+S）",
@@ -111,7 +104,7 @@ impl Actions {
         plugins: Vec<crate::plugins::Shortcut>,
         order: &[String],
     ) -> Self {
-        use crate::extensions::{BUILTINS, rank};
+        use crate::extensions::rank;
         let mut actions = Self {
             visible: Vec::with_capacity(ACTIONS.len() + 4),
             more: Vec::new(),
@@ -119,39 +112,12 @@ impl Actions {
         };
         let mut tools = Vec::new();
         for action in ACTIONS {
-            if canvas.is_some()
-                && matches!(
-                    action,
-                    Action::Draw(Tool::Mosaic)
-                        | Action::LongCapture
-                        | Action::Record
-                        | Action::Translate
-                )
-            {
+            if canvas.is_some() && matches!(action, Action::Draw(Tool::Mosaic)) {
                 continue;
             }
-            if matches!(action, Action::LongCapture) && !crate::extensions::installed(1)
-                || matches!(action, Action::Record) && !crate::extensions::installed(2)
-                || matches!(action, Action::Translate) && !crate::extensions::installed(3)
-            {
-                continue;
-            }
-            let tool = match action {
-                Action::Recognize => Some((BUILTINS[0], prefs.ocr)),
-                Action::Translate => Some((
-                    BUILTINS[3],
-                    crate::extensions::Tool {
-                        enabled: prefs.translation,
-                        pinned: prefs.translation_pinned,
-                    },
-                )),
-                Action::LongCapture => Some((BUILTINS[1], prefs.scroll)),
-                Action::Record => Some((BUILTINS[2], prefs.recording)),
-                _ => None,
-            };
-            if let Some((id, tool)) = tool {
-                if tool.enabled {
-                    tools.push((rank(order, id), action, tool.pinned));
+            if action == Action::Recognize {
+                if prefs.ocr.enabled {
+                    tools.push((rank(order, "ocr"), action, prefs.ocr.pinned));
                 }
                 continue;
             }
@@ -201,6 +167,13 @@ impl Actions {
         self.plugins.iter().any(|p| p.id == "st.translate")
     }
 
+    pub fn plugin_action(&self, id: &str) -> Option<Action> {
+        self.plugins
+            .iter()
+            .position(|plugin| plugin.id == id)
+            .map(Action::Plugin)
+    }
+
     pub fn text_pick(&self) -> bool {
         self.plugins.iter().any(|p| p.id == "st.textpick")
     }
@@ -239,8 +212,6 @@ impl Actions {
                     Action::Recognize => "\u{e8d2}",
                     Action::Translate => "\u{e775}",
                     Action::TextPick => "\u{e8c1}",
-                    Action::LongCapture => "\u{e74b}",
-                    Action::Record => "\u{e714}",
                     Action::Plugin(index)
                         if self.plugins[index].icon == crate::plugins::Icon::Qrcode =>
                     {
@@ -250,10 +221,14 @@ impl Actions {
                 };
                 let (label, key) = match action {
                     Action::Recognize => ("文字识别", "F7"),
-                    Action::LongCapture => ("滚动长截图", "F8"),
-                    Action::Record => ("区域 GIF 录屏", "F9"),
                     Action::Plugin(index) if self.plugin_id(index) == Some("st.textpick") => {
                         ("截图取词", "F6")
+                    }
+                    Action::Plugin(i) if self.plugin_id(i) == Some("st.recording") => {
+                        (self.label(action), "F9")
+                    }
+                    Action::Plugin(i) if self.plugin_id(i) == Some("st.scroll") => {
+                        (self.label(action), "F8")
                     }
                     _ => (self.label(action), ""),
                 };
@@ -493,6 +468,16 @@ pub fn draw(
             scale,
         );
         if let Action::Plugin(i) = action
+            && layout.actions.plugin_id(i) == Some("st.recording")
+        {
+            icon.recording(if enabled {
+                color(248, 88, 90)
+            } else {
+                icon_color
+            });
+            continue;
+        }
+        if let Action::Plugin(i) = action
             && layout
                 .actions
                 .plugins
@@ -671,6 +656,31 @@ impl<'a> Icon<'a> {
         }
     }
 
+    // ST's capture corners with a recording dot, shared by F1 and Extensions.
+    pub(crate) fn recording(&self, dot: D2D1_COLOR_F) {
+        for x in [-1., 1.] {
+            for y in [-1., 1.] {
+                self.path(&[
+                    (x * 4., y * 8.),
+                    (x * 7., y * 8.),
+                    (x * 8., y * 7.),
+                    (x * 8., y * 4.),
+                ]);
+            }
+        }
+        unsafe {
+            self.brush.SetColor(&dot);
+            self.target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: self.point((0., 0.)),
+                    radiusX: 4.3 * self.scale,
+                    radiusY: 4.3 * self.scale,
+                },
+                self.brush,
+            );
+        }
+    }
+
     fn outline(&self) {
         self.path(&[
             (-7.0, -7.0),
@@ -790,27 +800,6 @@ impl<'a> Icon<'a> {
                 self.path(&[(0., 8.), (4.5, -3.), (9., 8.)]);
                 self.path(&[(2., 4.), (7., 4.)]);
             }
-            Action::LongCapture => {
-                self.path(&[
-                    (-6.0, -8.0),
-                    (6.0, -8.0),
-                    (6.0, 8.0),
-                    (-6.0, 8.0),
-                    (-6.0, -8.0),
-                ]);
-                self.path(&[(0.0, -5.0), (0.0, 5.0), (-3.0, 2.0)]);
-                self.path(&[(0.0, 5.0), (3.0, 2.0)]);
-            }
-            Action::Record => {
-                self.path(&[
-                    (-8.0, -6.0),
-                    (4.0, -6.0),
-                    (4.0, 6.0),
-                    (-8.0, 6.0),
-                    (-8.0, -6.0),
-                ]);
-                self.path(&[(4.0, -3.0), (9.0, -6.0), (9.0, 6.0), (4.0, 3.0)]);
-            }
             Action::More => {
                 for x in [-6.0, 0.0, 6.0] {
                     unsafe {
@@ -898,12 +887,7 @@ mod tests {
 
     #[test]
     fn toolbar_and_more_share_extension_order_without_remapping_commands() {
-        let mut prefs = crate::extensions::Preferences {
-            translation: false,
-            ..Default::default()
-        };
-        prefs.scroll.enabled = false;
-        prefs.recording.enabled = false;
+        let mut prefs = crate::extensions::Preferences::default();
         let mut plugins = ["st.qrcode", "st.textpick", "st.translate", "st.new"]
             .map(|id| crate::plugins::Shortcut {
                 id: id.into(),
@@ -966,9 +950,7 @@ mod tests {
     fn compact_toolbar_reserves_only_installed_extensions() {
         let mut prefs = crate::extensions::Preferences::default();
         let actions = Actions::new(prefs, None);
-        let installed = cfg!(feature = "legacy-tools");
-        assert_eq!(actions.visible.len(), if installed { 15 } else { 12 });
-        assert_eq!(actions.available(Action::Translate), installed);
+        assert_eq!(actions.visible.len(), 12);
         assert!(!actions.visible().contains(&Action::Redo));
         assert!(!actions.visible().contains(&Action::Clear));
         assert!(actions.available(Action::Redo) && actions.available(Action::Clear));
@@ -994,19 +976,10 @@ mod tests {
                 Action::Copy,
             ]
         );
-        prefs.translation_pinned = false;
         prefs.ocr.pinned = false;
-        prefs.scroll.pinned = false;
-        prefs.recording.pinned = false;
         let collapsed = Actions::new(prefs, None);
         assert_eq!(collapsed.visible.len(), 12);
-        assert_eq!(collapsed.more.len(), if installed { 4 } else { 1 });
-        assert_eq!(collapsed.available(Action::Translate), installed);
-        prefs.ocr.enabled = false;
-        assert_eq!(
-            Actions::new(prefs, None).available(Action::Translate),
-            installed
-        );
+        assert_eq!(collapsed.more.len(), 1);
     }
 
     #[test]
@@ -1089,34 +1062,17 @@ mod tests {
     fn extension_layout_matches_menu_and_shortcuts() {
         use crate::extensions::Preferences;
         let mut prefs = Preferences::default();
-        let initial = Actions::new(prefs, None);
-        assert_eq!(
-            initial.available(Action::LongCapture),
-            cfg!(feature = "legacy-tools")
-        );
-        assert_eq!(
-            initial.available(Action::Record),
-            cfg!(feature = "legacy-tools")
-        );
         prefs.ocr.pinned = false;
-        prefs.translation = false;
-        prefs.recording.pinned = false;
-        prefs.scroll.enabled = false;
         let actions = Actions::new(prefs, None);
         assert_eq!(actions.visible.len(), 12);
         assert_eq!(actions.visible()[6], Action::More);
         assert!(actions.available(Action::Recognize));
-        assert!(!actions.available(Action::LongCapture));
         assert_eq!(actions.more[0], Action::Recognize);
-        assert_eq!(
-            actions.more.len(),
-            if cfg!(feature = "legacy-tools") { 2 } else { 1 }
-        );
+        assert_eq!(actions.more.len(), 1);
         let canvas = Actions::new(prefs, Some(true));
         assert!(canvas.available(Action::Through));
         assert_eq!(canvas.more.len(), 1);
         prefs.ocr.enabled = false;
-        prefs.recording.enabled = false;
         let basic = Actions::new(prefs, None);
         assert_eq!(basic.visible.len(), 11);
         assert!(!basic.available(Action::More));

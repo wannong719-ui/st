@@ -1,6 +1,6 @@
 [package]
 name = "st"
-version = "0.6.4"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -21,10 +21,6 @@ toml_parser = { opt-level = "s" }
 toml_writer = { opt-level = "s" }
 zip = { opt-level = "s" }
 
-[features]
-# Previous in-process tools, for regression testing only.
-legacy-tools = ["dep:rqrr", "image/gif"]
-
 [build-dependencies]
 ico = "0.6"
 kurbo = "0.13"
@@ -40,7 +36,6 @@ semver = { version = "1", features = ["serde"] }
 tempfile = "3"
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 toml = "1"
-rqrr = { version = "0.11", optional = true }
 windows-numerics = "0.3.1"
 windows = { version = "0.62.2", features = [
     "Data_Text",
@@ -68,6 +63,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_DataExchange",
     "Win32_System_Com",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

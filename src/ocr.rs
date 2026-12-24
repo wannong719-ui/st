@@ -75,53 +75,10 @@ pub fn recognize_content(
     frame: &Frame,
     engine: impl FnOnce(&Frame) -> Result<Option<String>>,
 ) -> Result<String> {
-    #[cfg(feature = "legacy-tools")]
-    let codes = read_qr(frame)?;
-    let text = engine(frame).and_then(|result| match result {
+    engine(frame).and_then(|result| match result {
         Some(text) => Ok(text.replace("\r\n", "\n").replace('\n', "\r\n")),
         None => recognize(frame),
-    });
-    #[cfg(feature = "legacy-tools")]
-    if !codes.is_empty() {
-        let mut results: Vec<_> = codes
-            .into_iter()
-            .enumerate()
-            .map(|(i, code)| format!("二维码 {}\r\n{code}", i + 1))
-            .collect();
-        if let Ok(text) = text
-            && !text.trim().is_empty()
-        {
-            results.push(format!("识别文字\r\n{text}"));
-        }
-        return Ok(results.join("\r\n\r\n"));
-    }
-    text
-}
-
-#[cfg(feature = "legacy-tools")]
-fn read_qr(frame: &Frame) -> Result<Vec<String>> {
-    let grayscale = image::GrayImage::from_vec(
-        frame.width,
-        frame.height,
-        frame
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| {
-                ((u32::from(pixel[2]) * 77 + u32::from(pixel[1]) * 150 + u32::from(pixel[0]) * 29)
-                    >> 8) as u8
-            })
-            .collect(),
-    )
-    .ok_or_else(|| Error::new(E_FAIL, "图片像素数据无效"))?;
-    let mut prepared = rqrr::PreparedImage::prepare(grayscale);
-    let codes: Vec<_> = prepared
-        .detect_grids()
-        .into_iter()
-        .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
-        .collect();
-    Ok(codes)
+    })
 }
 
 #[cfg(test)]

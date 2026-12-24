@@ -20,7 +20,6 @@ pub struct Identity {
     pub pin: &'static str,
     pub history: &'static str,
     pub clipboard: &'static str,
-    pub translation: &'static str,
 }
 
 pub const ID: Identity = if DEV {
@@ -35,7 +34,6 @@ pub const ID: Identity = if DEV {
         pin: "Ctrl+Shift+F3",
         history: "Ctrl+Shift+H",
         clipboard: "Shift+Alt+V",
-        translation: "Shift+Alt+C",
     }
 } else if STABLE {
     Identity {
@@ -49,7 +47,6 @@ pub const ID: Identity = if DEV {
         pin: "F3",
         history: "Ctrl+Alt+H",
         clipboard: "Alt+V",
-        translation: "Alt+C",
     }
 } else {
     Identity {
@@ -63,7 +60,6 @@ pub const ID: Identity = if DEV {
         pin: "Ctrl+F3",
         history: "Alt+Shift+H",
         clipboard: "Ctrl+Alt+V",
-        translation: "Ctrl+Alt+C",
     }
 };
 

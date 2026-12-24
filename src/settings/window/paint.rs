@@ -269,7 +269,7 @@ impl Canvas {
 
     fn extension_icon(
         &self,
-        id: Option<crate::plugins::Icon>,
+        plugin: Option<(&str, crate::plugins::Icon)>,
         builtin: usize,
         disabled: bool,
         x: f32,
@@ -279,7 +279,28 @@ impl Canvas {
         let t = self.theme;
         // Native Segoe MDL2 Assets glyphs keep icon rendering independent of image decoders.
         use crate::plugins::Icon;
-        let icon = match id {
+        if let Some(("st.recording", _)) = plugin {
+            self.fill(
+                x,
+                y - size / 2.,
+                size,
+                size,
+                size * 0.23,
+                if disabled { t.hover } else { 0x3048de },
+            );
+            unsafe {
+                self.brush
+                    .SetColor(&rgb(if disabled { t.muted } else { WHITE }));
+            }
+            let center = windows_numerics::Vector2 {
+                X: x + size / 2.,
+                Y: y,
+            };
+            crate::toolbar::Icon::new(&self.target, &self.brush, center, size / 21.)
+                .recording(rgb(if disabled { t.muted } else { 0x68ffe0 }));
+            return;
+        }
+        let icon = match plugin.map(|(_, icon)| icon) {
             Some(Icon::Translate) => 3,
             Some(Icon::Textpick) => 8,
             Some(Icon::Ocr) => 0,
@@ -427,7 +448,9 @@ impl Canvas {
     fn row(&mut self, item: &Entry, y: f32, index: usize, activity: Option<&PluginActivity>) {
         let t = self.theme;
         self.extension_icon(
-            item.plugin.as_ref().map(|p| p.profile.icon),
+            item.plugin
+                .as_ref()
+                .map(|p| (p.id.as_str(), p.profile.icon)),
             item.id,
             item.installed && !item.active,
             239.,
@@ -445,11 +468,9 @@ impl Canvas {
                 // Pack visible actions from the switch leftwards. Use the same
                 // positions for drawing, native hit targets and text clipping.
                 let actions = [
-                    (p.tool.enabled || !crate::plugins::development()).then_some((
-                        base,
-                        Action::More(p.update),
-                        activity.is_none(),
-                    )),
+                    (!crate::plugins::development()
+                        || p.tool.enabled && !crate::plugins::interactive::supports(&p.id))
+                    .then_some((base, Action::More(p.update), activity.is_none())),
                     (p.tool.enabled && item.pinnable).then_some((
                         base + 1,
                         Action::Pin(p.tool.pinned),
@@ -1954,7 +1975,14 @@ impl Canvas {
         let height = 306. + text_height;
         let y = self.prompt_frame(title, height);
         let bottom = y + height;
-        self.extension_icon(Some(prompt.profile.icon), 7, false, 214., y + 88., 46.);
+        self.extension_icon(
+            Some((prompt.id.as_str(), prompt.profile.icon)),
+            7,
+            false,
+            214.,
+            y + 88.,
+            46.,
+        );
         self.text(&prompt.name, NAME, 274., y + 77., 360., t.text);
         self.text(&meta, VERSION, 274., y + 100., 360., t.muted);
         self.draw_paragraph(&paragraph, 214., y + 125., t.text);
@@ -1964,7 +1992,9 @@ impl Canvas {
         self.text("\u{ea18}", 5, 226., info + 22., 22., t.accent);
         self.text("运行权限", 0, 255., info + 22., 350., t.text);
         self.text(
-            if engine {
+            if crate::plugins::interactive::supports(&prompt.id) {
+                "可采集屏幕、显示窗口及保存文件。普通权限，无沙箱。"
+            } else if engine {
                 "引擎以普通用户权限运行，未使用沙箱，可访问文件和网络。"
             } else {
                 "扩展以普通用户权限运行，未使用沙箱，可访问文件和网络。"
@@ -1978,6 +2008,9 @@ impl Canvas {
         let usage = match prompt.id.as_str() {
             "st.translate" => "扩展会读取图片或选中文字，将文字发送给配置的翻译服务。",
             "st.textpick" => "使用取词时，扩展会在本机处理截图。",
+            id if crate::plugins::interactive::supports(id) => {
+                "框选后仅传递区域坐标和设置，插件自行离线采集。"
+            }
             _ if engine => "识别时，引擎会收到截图选区或所选图片。",
             _ => "使用时，扩展会收到截图选区或所选图片。",
         };

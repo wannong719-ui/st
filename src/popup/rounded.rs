@@ -118,12 +118,17 @@ impl Painter {
     }
 }
 
+// One reusable target per UI thread. Release it before the UI apartment exits.
+thread_local! { static CACHE: RefCell<Option<Painter>> = const { RefCell::new(None) }; }
+
+pub(crate) fn clear_cache() {
+    CACHE.take();
+}
+
 pub(crate) fn paint(dc: HDC, r: RECT, radius: i32, rgb: u32, stroke: i32) -> Result<()> {
     if r.right <= r.left || r.bottom <= r.top || !unsafe { RectVisible(dc, &r) }.as_bool() {
         return Ok(());
     }
-    // One reusable target per UI thread. Let callers use GDI during a device reset.
-    thread_local! { static CACHE: RefCell<Option<Painter>> = const { RefCell::new(None) }; }
     CACHE.with(|cache| {
         let mut slot = cache.try_borrow_mut().map_err(|_| Error::empty())?;
         if slot.is_none() {

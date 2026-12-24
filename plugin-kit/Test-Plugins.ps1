@@ -65,7 +65,18 @@ try {
     $sample = Get-PluginRelease 'watermark-v0.1.1'
     $sample.File = 'st.watermark.stplugin'
     $null = New-PluginPackage $sample "$plugins/plugins/watermark/target/debug/st-watermark.exe" $store $rsa
-    foreach ($test in 'signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
+    # Exercise a region-only session without capturing the user's screen.
+    $protocol = "$plugins/plugins/common/protocol"
+    cargo build --locked --manifest-path "$protocol/Cargo.toml" --example session
+    $sample = [pscustomobject]@{
+        File = 'recording-0.1.0.stplugin'
+        Manifest = Get-Content -Raw "$protocol/examples/manifest.json" | ConvertFrom-Json -AsHashtable
+    }
+    $file = New-PluginPackage $sample "$protocol/target/debug/examples/session.exe" $root $rsa
+    $item = Read-PluginPackage $sample $file $pub
+    $null = Merge-PluginCatalog $item $root $rsa $pub -Channel 'v3.3'
+    cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact plugins::worker::tests::interactive_worker --nocapture
+    foreach ($test in 'signed_interactive','signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture
     }
 } finally {
