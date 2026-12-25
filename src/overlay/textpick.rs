@@ -3,7 +3,7 @@ mod bar;
 mod scan;
 #[cfg(test)]
 mod tests;
-use crate::plugins::{LayoutReply, configuration};
+use crate::plugins::{LayoutReply, Recognition, configuration};
 use bar::Bar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -176,7 +176,26 @@ impl Options {
     }
 }
 
+#[derive(PartialEq)]
+struct Source {
+    provider: String,
+    engine: Recognition,
+}
+
+// Owned by one frozen overlay. Move words between views, never clone the image
+// or carry a selection, copied text or button state over to a new interaction.
+pub(super) struct Saved {
+    source: Source,
+    area: RECT,
+    words: Vec<Word>,
+}
+
+fn scan_interval(area: RECT, monitor: RECT) -> u32 {
+    if area == monitor { 33 } else { 16 }
+}
+
 pub(super) struct Pick {
+    source: Option<Source>,
     id: usize,
     area: RECT,
     scanning_since: Option<Instant>,
@@ -202,14 +221,47 @@ impl Overlay {
             .take()
     }
 
-    pub fn start_text_pick(&self, provider: &str) -> Result<(usize, Frame)> {
-        self.start_text_pick_with(|| configuration::load(provider))
+    pub fn clear_pick_cache(&self) {
+        let state = unsafe { self.state.as_ref() };
+        state.last_pick.take();
+        if let Some(pick) = state.text_pick.borrow_mut().as_mut() {
+            pick.source = None;
+        }
     }
 
+    pub fn scanning(&self, id: usize) -> bool {
+        unsafe { self.state.as_ref() }
+            .text_pick
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.scanning_since.is_some())
+    }
+
+    pub fn start_text_pick(
+        &self,
+        provider: &str,
+        engine: &Recognition,
+    ) -> Result<Option<(usize, Frame)>> {
+        let source = (!crate::plugins::development()).then(|| Source {
+            provider: provider.into(),
+            engine: engine.clone(),
+        });
+        self.begin_pick(source, || configuration::load(provider))
+    }
+
+    #[cfg(test)]
     pub(super) fn start_text_pick_with(
         &self,
         load: impl FnOnce() -> Result<Option<configuration::Values>>,
     ) -> Result<(usize, Frame)> {
+        Ok(self.begin_pick(None, load)?.unwrap())
+    }
+
+    fn begin_pick(
+        &self,
+        source: Option<Source>,
+        load: impl FnOnce() -> Result<Option<configuration::Values>>,
+    ) -> Result<Option<(usize, Frame)>> {
         let state = unsafe { self.state.as_ref() };
         if state.presentation.is_some() || !state.actions.borrow().text_pick() {
             return Err(Error::new(E_FAIL, "请先启用截图取词插件"));
@@ -232,10 +284,19 @@ impl Overlay {
                     })
                     .bounds
             });
-        let image = output::compose_on(&state.frame, area, &[], false)?;
+        let cached = state
+            .last_pick
+            .take()
+            .filter(|s| s.area == area && Some(&s.source) == source.as_ref());
+        let image = if cached.is_none() {
+            Some(output::compose_on(&state.frame, area, &[], false)?)
+        } else {
+            None
+        };
         let monitor = state.regions.monitor_for(area);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        state.text_pick.replace(Some(Pick {
+        let mut pick = Pick {
+            source,
             id,
             area,
             scanning_since: Some(Instant::now()),
@@ -256,40 +317,43 @@ impl Overlay {
                 options.multi_pick,
             ),
             options,
-        }));
-        unsafe {
-            SetTimer(Some(state.hwnd), SCAN_TIMER, 16, None);
+        };
+        if let Some(saved) = cached {
+            pick.scanning_since = None;
+            pick.show_words(state.hwnd, saved.words);
+        } else {
+            unsafe {
+                SetTimer(
+                    Some(state.hwnd),
+                    SCAN_TIMER,
+                    scan_interval(area, monitor.bounds),
+                    None,
+                );
+            }
         }
+        state.text_pick.replace(Some(pick));
         state.repaint();
-        Ok((id, image))
+        Ok(image.map(|frame| (id, frame)))
     }
 
     pub fn text_pick_ready(&self, id: usize, result: Result<LayoutReply>) {
         let state = unsafe { self.state.as_ref() };
         let mut slot = state.text_pick.borrow_mut();
-        let Some(pick) = slot.as_mut().filter(|pick| pick.id == id) else {
+        let Some(pick) = slot
+            .as_mut()
+            .filter(|pick| pick.id == id && pick.scanning_since.is_some())
+        else {
             return;
         };
         pick.stop_scan(state.hwnd);
+        if result.as_ref().is_ok_and(|reply| reply.fallback) {
+            pick.source = None;
+        }
         match result.map(|reply| Word::from_layout(reply, pick.area, &state.frame)) {
             Ok(words) if words.is_empty() => {
                 pick.status = "未识别到文字，请框选更清晰的区域".into()
             }
-            Ok(words) => {
-                pick.words = words;
-                if !INTRO_SHOWN.swap(true, Ordering::Relaxed) {
-                    pick.intro =
-                        unsafe { SetTimer(Some(state.hwnd), NOTICE_TIMER, 2600, None) != 0 };
-                }
-                pick.status = if pick.options.multi_pick {
-                    "Ctrl 多选  ·  双击选行  ·  Ctrl+A 全选"
-                } else if pick.options.auto_copy {
-                    "拖选文字  ·  松开鼠标自动复制并退出"
-                } else {
-                    "单击选词  ·  双击选行  ·  Ctrl+A 全选"
-                }
-                .into();
-            }
+            Ok(words) => pick.show_words(state.hwnd, words),
             Err(e) => pick.status = crate::user_message(&e),
         }
         state.repaint();
@@ -297,6 +361,21 @@ impl Overlay {
 }
 
 impl Pick {
+    fn show_words(&mut self, hwnd: HWND, words: Vec<Word>) {
+        self.words = words;
+        if !INTRO_SHOWN.swap(true, Ordering::Relaxed) {
+            self.intro = unsafe { SetTimer(Some(hwnd), NOTICE_TIMER, 2600, None) != 0 };
+        }
+        self.status = if self.options.multi_pick {
+            "Ctrl 多选  ·  双击选行  ·  Ctrl+A 全选"
+        } else if self.options.auto_copy {
+            "拖选文字  ·  松开鼠标自动复制并退出"
+        } else {
+            "单击选词  ·  双击选行  ·  Ctrl+A 全选"
+        }
+        .into();
+    }
+
     fn stop_scan(&mut self, hwnd: HWND) {
         if self.scanning_since.take().is_some() {
             unsafe {
@@ -615,6 +694,15 @@ impl OverlayState {
         let mode = match button {
             Back => {
                 pick.stop_scan(self.hwnd);
+                if !pick.words.is_empty()
+                    && let Some(source) = pick.source.take()
+                {
+                    self.last_pick.replace(Some(Saved {
+                        source,
+                        area: pick.area,
+                        words: std::mem::take(&mut pick.words),
+                    }));
+                }
                 *slot = None;
                 drop(slot);
                 unsafe {

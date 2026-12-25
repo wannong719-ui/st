@@ -1,0 +1,13 @@
+batch,engine,round,cancel_ms,retry_ms
+A,st.paddleocr,1,12.334,1423.181
+A,st.paddleocr,2,32.718,1340.137
+A,st.paddleocr,3,29.484,1355.420
+A,st.paddleocr-tiny,1,39.121,653.361
+A,st.paddleocr-tiny,2,30.924,619.022
+A,st.paddleocr-tiny,3,38.632,601.100
+B,st.paddleocr,1,34.933,1603.174
+B,st.paddleocr,2,33.144,1370.367
+B,st.paddleocr,3,39.468,1493.082
+B,st.paddleocr-tiny,1,31.428,672.098
+B,st.paddleocr-tiny,2,31.577,764.176
+B,st.paddleocr-tiny,3,36.154,694.953

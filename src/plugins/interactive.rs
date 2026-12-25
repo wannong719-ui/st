@@ -187,7 +187,8 @@ impl Manager {
             )
         })?;
         if let Some(token) = user.token() {
-            return worker::request(&user, token, expected, bytes, data, Some(&control)).map(drop);
+            return worker::request(&user, token, expected, bytes, data, Some(&control), None)
+                .map(drop);
         }
         let (command, _dir) = runtime::signed_command(bytes, expected)?;
         run(command, data, &mut |stopped| control.poll(stopped))

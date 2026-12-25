@@ -254,6 +254,7 @@ mod tests {
                     bytes.clone(),
                     super::super::Request::Image(data.to_vec()).encode(&Default::default())?,
                     None,
+                    None,
                 )
             };
             if id == crate::plugins::PADDLE {
@@ -279,6 +280,7 @@ mod tests {
                     &tampered,
                     bytes,
                     super::super::Request::Image(png.clone()).encode(&Default::default())?,
+                    None,
                     None,
                 )
                 .unwrap_err();

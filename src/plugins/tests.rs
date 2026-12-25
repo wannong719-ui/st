@@ -39,10 +39,11 @@ fn elevated_signed_qrcode() -> Result<()> {
         ))
     })?;
     assert!(crate::admin::elevated());
-    let reply = runtime::installed(
+    let reply = programs::Cache::default().signed(
         &path,
         &manifest,
         Request::Image(png).encode(&Default::default())?,
+        None,
     )?;
     assert_eq!(runtime::text(&reply)?, "ST local plugin test");
     assert!(crate::admin::elevated());
@@ -65,11 +66,8 @@ fn published_catalog_refresh() -> Result<()> {
     })
 }
 
-#[test]
-fn installing_paddle_enables_it_and_selects_it_only_on_install() {
-    use crate::settings::OcrEngine;
-    let mut before = Manager::default();
-    let manifest = Manifest {
+pub(super) fn paddle_manifest() -> Manifest {
+    Manifest {
         capability: Capability::Ocr,
         category: Some(Category::Ocr),
         icon: Some(Icon::Ocr),
@@ -90,7 +88,14 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
         permissions: vec![],
         settings: None,
         executable_sha256: "0".repeat(64),
-    };
+    }
+}
+
+#[test]
+fn installing_paddle_enables_it_and_selects_it_only_on_install() {
+    use crate::settings::OcrEngine;
+    let mut before = Manager::default();
+    let manifest = paddle_manifest();
     before.catalog.insert(
         PADDLE.into(),
         Release {
@@ -875,10 +880,11 @@ fn signed_plugin_lifecycle() -> Result<()> {
     let png = fs::read(std::env::var_os("ST_QR_FIXTURE").unwrap())?;
     let frame = output::decode_image(&png, image::ImageFormat::Png)?;
     assert_eq!(
-        runtime::text(&runtime::installed(
+        runtime::text(&current.programs.signed(
             &path,
             &current.installed[&id],
-            Request::Image(output::png_bytes(&frame)?).encode(&Default::default())?
+            Request::Image(output::png_bytes(&frame)?).encode(&Default::default())?,
+            None
         )?)?,
         "ST local plugin test"
     );
