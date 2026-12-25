@@ -32,16 +32,29 @@ impl Manager {
         }
     }
 
+    #[cfg(test)]
     pub fn text_layout(
         &self,
         provider: &str,
         frame: Frame,
         engine: Recognition,
     ) -> Result<LayoutReply> {
+        self.pick_layout(provider, frame, engine, None)
+    }
+
+    pub(crate) fn pick_layout(
+        &self,
+        provider: &str,
+        frame: Frame,
+        engine: Recognition,
+        check: runtime::Check,
+    ) -> Result<LayoutReply> {
         let layout = |id: &str| {
-            let raw = self.invoke(
+            runtime::check(check)?;
+            let raw = self.invoke_checked(
                 id,
                 Request::Layout(output::png_bytes(&frame)?).encode(&Default::default())?,
+                check,
             )?;
             let protocol::Reply::Layout(bytes) = protocol::parse(&raw)? else {
                 return Err(error("插件未返回文字位置"));
@@ -58,7 +71,10 @@ impl Manager {
         if !self.is(provider, super::Capability::Textpick) {
             return Err(error("取词扩展不可用"));
         }
-        layout(provider)
+        let mut result = layout(provider)?;
+        // Never pin a transient fallback as the selected engine's result.
+        result.fallback = !matches!(engine, Recognition::Windows);
+        Ok(result)
     }
 }
 
@@ -89,6 +105,8 @@ type LayoutWord = (i32, i32, i32, i32, bool, String);
 #[derive(serde::Deserialize)]
 pub(crate) struct LayoutReply {
     pub lines: Vec<Vec<LayoutWord>>,
+    #[serde(skip)]
+    pub(crate) fallback: bool,
 }
 
 impl LayoutReply {

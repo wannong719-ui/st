@@ -238,19 +238,29 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
         return Err(error("下载的插件包与签名目录不一致"));
     }
     let mut input = Cursor::new(data);
-    let mut zip = archive(&mut input).map_err(error)?;
-    let raw = signed_manifest(&mut zip)?;
-    let manifest = current_manifest(&raw, zip.len(), data.len())?;
+    let (manifest, mut zip) = signed_archive(&mut input)?;
     if expected.is_some_and(|r| r.manifest != manifest) {
         return Err(error("插件元数据不匹配"));
     }
+    let exe = executable(&mut zip, &manifest)?;
+    Ok((manifest, exe))
+}
+
+pub(super) fn signed_archive<'a>(input: &'a mut Cursor<&[u8]>) -> Result<(Manifest, Archive<'a>)> {
+    let size = input.get_ref().len();
+    let mut zip = archive(input).map_err(error)?;
+    let raw = signed_manifest(&mut zip)?;
+    Ok((current_manifest(&raw, zip.len(), size)?, zip))
+}
+
+pub(super) fn executable(zip: &mut Archive<'_>, manifest: &Manifest) -> Result<Vec<u8>> {
     let limit = limit(&manifest.id);
-    let exe = entry(&mut zip, "plugin.exe", limit)?;
+    let exe = entry(zip, "plugin.exe", limit)?;
     if digest(&exe)? != manifest.executable_sha256 {
         return Err(error("插件程序校验失败"));
     }
     check_program(&exe)?;
-    Ok((manifest, exe))
+    Ok(exe)
 }
 
 pub(super) fn check_program(exe: &[u8]) -> Result<()> {

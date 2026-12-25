@@ -82,6 +82,7 @@ struct OverlayState {
     plugin: RefCell<Option<String>>,
     armed: RefCell<Option<String>>,
     text_pick: RefCell<Option<textpick::Pick>>,
+    last_pick: RefCell<Option<textpick::Saved>>,
     presentation: Option<bool>,
     layer: Option<crate::pin::Surface>,
 }
@@ -232,6 +233,7 @@ impl Overlay {
         plugins: Vec<crate::plugins::Shortcut>,
     ) {
         let state = unsafe { self.state.as_ref() };
+        self.clear_pick_cache();
         // A refresh may reorder plugin indices while a row is pressed.
         {
             let mut editor = state.editor.borrow_mut();
@@ -340,6 +342,7 @@ impl Overlay {
                 plugin: RefCell::default(),
                 armed: RefCell::default(),
                 text_pick: RefCell::default(),
+                last_pick: RefCell::default(),
                 presentation,
                 layer,
             });
@@ -3860,7 +3863,9 @@ mod tests {
         let mut frame = output::decode_image(&std::fs::read(fixture)?, image::ImageFormat::Png)?;
         let overlay = test_overlay(frame.bounds, frame.bounds, frame.bounds)?;
         overlay.set_extensions(&Default::default(), manager.shortcuts(&Default::default()));
-        let (id, _) = overlay.start_text_pick("st.textpick")?;
+        let (id, _) = overlay
+            .start_text_pick("st.textpick", &manager.recognition(&Default::default()))?
+            .unwrap();
         overlay.text_pick_ready(
             id,
             manager.text_layout(

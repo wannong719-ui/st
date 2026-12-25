@@ -540,18 +540,7 @@ pub(super) fn remove(dir: &Path, m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn invoke(expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
-    let (command, _dir) = command(expected)?;
-    runtime::invoke(
-        &expected.id,
-        command,
-        data,
-        expected.output == "image",
-        expected.capability,
-    )
-}
-
-pub(super) fn command(expected: &Manifest) -> Result<(std::process::Command, tempfile::TempDir)> {
+pub(super) fn snapshot(expected: &Manifest) -> Result<Vec<u8>> {
     normal()?;
     let dir = Manager::directory()?;
     let (id, hash) = key(&expected.id).unwrap();
@@ -559,14 +548,22 @@ pub(super) fn command(expected: &Manifest) -> Result<(std::process::Command, tem
     if package::digest(&bytes)? != hash || approved(&dir, id)? != *expected {
         return Err(error("本地扩展已变更或卸载，请重新导入可信版本"));
     }
+    Ok(bytes)
+}
+
+pub(super) fn executable(bytes: &[u8], expected: &Manifest) -> Result<Vec<u8>> {
+    let (_, hash) = key(&expected.id).unwrap();
     let Checked {
         manifest: m, exe, ..
-    } = inspect(&bytes, hash)?;
+    } = inspect(bytes, hash)?;
     if m != *expected {
         return Err(error("本地扩展清单不匹配"));
     }
-    drop(bytes);
-    runtime::temporary_command(exe)
+    Ok(exe)
+}
+
+pub(super) fn command(expected: &Manifest) -> Result<(std::process::Command, tempfile::TempDir)> {
+    runtime::temporary_command(executable(&snapshot(expected)?, expected)?)
 }
 
 #[cfg(test)]
@@ -778,6 +775,13 @@ mod tests {
             panic!()
         };
         assert_eq!(greeting, "你好，ST");
+        // A warm cache must never substitute for the protected import approval.
+        let approval = receipt(&dir, key(&hello).unwrap().0);
+        let saved = fs::read(&approval)?;
+        fs::remove_file(&approval)?;
+        assert!(manager.run_text(&hello, "ST").is_err());
+        fs::write(&approval, saved)?;
+        assert!(matches!(manager.run_text(&hello, "ST")?, Outcome::Text(_, s) if s == greeting));
         let frame = Frame {
             bounds: Default::default(),
             width: 2,

@@ -12,6 +12,7 @@ pub(crate) mod imports;
 pub(crate) mod interactive;
 mod layers;
 mod package;
+mod programs;
 mod reusable;
 pub(crate) use layers::{WATERMARK, image_tools};
 mod protocol;
@@ -268,6 +269,7 @@ fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
 #[derive(Clone, Default)]
 pub struct Manager {
     layers: std::sync::Arc<layers::Cache>,
+    programs: std::sync::Arc<programs::Cache>,
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
@@ -374,7 +376,20 @@ impl Manager {
             updated.catalog = std::mem::take(&mut self.catalog);
         }
         updated.layers = Default::default();
+        self.programs.clear();
+        updated.programs = Default::default();
         *self = updated;
+    }
+
+    pub fn invalidate_programs(&self, old: &Settings, new: &Settings) {
+        if old.ocr_engine != new.ocr_engine
+            || self
+                .installed
+                .keys()
+                .any(|id| self.enabled(id, old) != self.enabled(id, new))
+        {
+            self.programs.clear();
+        }
     }
 
     // Only a fresh installation applies the package default. Preserve user choices on upgrades.
@@ -765,18 +780,20 @@ impl Manager {
     }
 
     fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.invoke_checked(id, data, None)
+    }
+
+    fn invoke_checked(&self, id: &str, data: Vec<u8>, check: runtime::Check) -> Result<Vec<u8>> {
+        runtime::check(check)?;
         if self.is(id, Capability::Interactive) {
             return Err(error("请先截图框选屏幕区域"));
         }
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return local.invoke(id, data);
+            return local.invoke(id, data, check);
         }
         let m = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
-        if imports::key(id).is_some() {
-            return imports::invoke(m, data);
-        }
-        runtime::installed(&Self::directory()?.join(format!("{id}.stplugin")), m, data)
+        self.programs.invoke(m, data, check)
     }
 
     pub fn translator(&self, settings: &Settings) -> Option<String> {

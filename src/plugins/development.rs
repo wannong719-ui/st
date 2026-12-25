@@ -189,7 +189,7 @@ impl Catalog {
             .stderr(Stdio::inherit());
         Ok(command)
     }
-    pub(super) fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+    pub(super) fn invoke(&self, id: &str, data: Vec<u8>, check: runtime::Check) -> Result<Vec<u8>> {
         let command = self.command(id)?;
         runtime::invoke(
             id,
@@ -197,6 +197,7 @@ impl Catalog {
             data,
             self.plugins[id].output.as_deref() == Some("image"),
             self.plugins[id].capability,
+            check,
         )
     }
 }

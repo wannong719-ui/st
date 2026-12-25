@@ -292,6 +292,7 @@ impl App {
                 match self.plugin_worker(move || manager.apply_update(&item, bytes)) {
                     Ok(task) => {
                         self.pending_plugin = Some(PluginJob {
+                            pick: None,
                             task,
                             activity,
                             editor_owner: None,

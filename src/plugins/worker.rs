@@ -118,9 +118,10 @@ impl Pipe {
         Ok(())
     }
 
-    fn accept(&mut self, token: HANDLE) -> Result<()> {
+    fn accept(&mut self, token: HANDLE, cancel: runtime::Check) -> Result<()> {
         let handle = HANDLE(self.file.as_raw_handle());
         loop {
+            runtime::check(cancel)?;
             match unsafe { ConnectNamedPipe(handle, None) } {
                 Ok(()) => break,
                 Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => break,
@@ -143,9 +144,14 @@ impl Pipe {
     }
 
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        self.send_checked(bytes, None)
+    }
+
+    fn send_checked(&mut self, bytes: &[u8], cancel: runtime::Check) -> Result<()> {
         let size = u32::try_from(bytes.len()).map_err(|_| error("插件数据过大"))?;
         for mut buf in [&size.to_le_bytes()[..], bytes] {
             while !buf.is_empty() {
+                runtime::check(cancel)?;
                 match self.file.write(&buf[..buf.len().min(CHUNK)])? {
                     0 => self.wait()?,
                     n => buf = &buf[n..],
@@ -246,6 +252,7 @@ pub(super) fn request(
     package: Vec<u8>,
     data: Vec<u8>,
     control: Option<&interactive::Control>,
+    cancel: runtime::Check,
 ) -> Result<Vec<u8>> {
     if (expected.mode == "interactive") != control.is_some() {
         return Err(error("插件模式不匹配"));
@@ -258,19 +265,24 @@ pub(super) fn request(
         crate::log_error("创建插件通信管道失败", &err);
         error("无法创建插件通信管道，请以普通用户身份重启 ST")
     })?;
+    runtime::check(cancel)?;
     launch(&id).map_err(|err| {
         crate::log_error("通过桌面启动插件进程失败", &err);
         error("无法启动普通权限插件进程，请以普通用户身份重启 ST")
     })?;
-    pipe.accept(token).map_err(|err| {
+    if let Err(err) = pipe.accept(token, cancel) {
+        runtime::check(cancel)?;
         crate::log_error("连接或核对插件进程失败", &err);
-        error("无法连接同一账户的普通权限插件进程，请以普通用户身份重启 ST")
-    })?;
+        return Err(error(
+            "无法连接同一账户的普通权限插件进程，请以普通用户身份重启 ST",
+        ));
+    }
     let header = serde_json::to_vec(expected).map_err(error)?;
+    runtime::check(cancel)?;
     pipe.send(&header)?;
-    pipe.send(&package)?;
+    pipe.send_checked(&package, cancel)?;
     drop(package);
-    pipe.send(&data)?;
+    pipe.send_checked(&data, cancel)?;
     drop(data);
     // The normal-user worker enforces handshake, heartbeat and exit deadlines.
     // Closing either end also aborts the session on the other side.
@@ -278,6 +290,11 @@ pub(super) fn request(
         pipe.wait_for_session(control)?
     } else {
         pipe.deadline = Instant::now() + runtime::timeout(&expected.id) + TRANSFER;
+        // Dropping the host endpoint signals the ordinary-user worker.
+        while cancel.is_some() && pipe.available()? == 0 {
+            runtime::check(cancel)?;
+            pipe.wait()?;
+        }
         pipe.receive(1)?
     };
     match status.as_slice() {
@@ -319,7 +336,8 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         })
         .map(|_| Vec::new())
     } else {
-        runtime::run_signed(bytes, &expected, pipe.receive(MAX_INPUT)?)
+        let data = pipe.receive(MAX_INPUT)?;
+        runtime::run_signed(bytes, &expected, data, Some(&|| pipe.available().map(drop)))
     };
     pipe.deadline = Instant::now() + TRANSFER;
     match result {
@@ -385,6 +403,22 @@ mod tests {
     #[test]
     fn rejects_paths() {
         assert!(pipe_name(r"..\unsafe").is_err());
+    }
+
+    #[test]
+    fn cancelled_transfer_sends_nothing_and_disconnect_reaches_worker() -> Result<()> {
+        let id = format!("{:032x}", unsafe { CoCreateGuid()? }.to_u128());
+        let mut server = Pipe::listen(&id)?;
+        let worker = Pipe::open(&id)?;
+        assert!(
+            server
+                .send_checked(b"image", Some(&|| Err(error("cancelled"))))
+                .is_err()
+        );
+        assert_eq!(worker.available()?, 0);
+        drop(server);
+        assert!(worker.available().is_err());
+        Ok(())
     }
 
     #[test]

@@ -58,6 +58,97 @@ fn has_append(bar: &Bar) -> bool {
 }
 
 #[test]
+fn scan_rate_follows_the_selected_monitor() {
+    let screen = RECT {
+        left: 1920,
+        top: 0,
+        right: 3840,
+        bottom: 1080,
+    };
+    assert_eq!(scan_interval(screen, screen), 33);
+    assert_eq!(
+        scan_interval(
+            RECT {
+                left: 1921,
+                ..screen
+            },
+            screen
+        ),
+        16
+    );
+}
+
+#[test]
+fn only_the_same_frozen_area_and_engine_reuse_successful_words() -> Result<()> {
+    let overlay = enabled_overlay(false)?;
+    let state = unsafe { overlay.state.as_ref() };
+    let start = |provider: &str, engine: Recognition| {
+        overlay.begin_pick(
+            Some(Source {
+                provider: provider.into(),
+                engine,
+            }),
+            || Ok(None),
+        )
+    };
+    let begin = || start("st.textpick", Recognition::Windows);
+    let back = || state.pick_action(Button::Back, |_| unreachable!());
+    let sample = || LayoutReply::parse(br#"{"lines":[[[10,10,60,30,false,"Hello"]]]}"#, 1000, 600);
+    let (id, _) = begin()?.unwrap();
+    assert!(overlay.scanning(id));
+    overlay.text_pick_ready(id, sample());
+    assert!(!overlay.scanning(id));
+    state.text_pick.borrow_mut().as_mut().unwrap().select_all();
+    back();
+    assert!(begin()?.is_none());
+    overlay.text_pick_ready(id, Err(Error::new(E_FAIL, "old")));
+    {
+        let slot = state.text_pick.borrow();
+        let pick = slot.as_ref().unwrap();
+        assert_eq!(pick.words[0].text, "Hello");
+        assert!(pick.text().is_empty() && pick.scanning_since.is_none());
+    }
+    back();
+    let (id, _) = start("other", Recognition::Windows)?.unwrap();
+    overlay.text_pick_ready(id, sample());
+    back();
+    let (id, _) = start(
+        "other",
+        Recognition::Plugin {
+            id: "test".into(),
+            fallback: true,
+        },
+    )?
+    .unwrap();
+    let mut fallback = sample()?;
+    fallback.fallback = true;
+    overlay.text_pick_ready(id, Ok(fallback));
+    back();
+    assert!(state.last_pick.borrow().is_none());
+    let (id, _) = begin()?.unwrap();
+    overlay.text_pick_ready(id, sample());
+    overlay.clear_pick_cache();
+    back();
+    let (id, _) = begin()?.unwrap();
+    overlay.text_pick_ready(id, sample());
+    back();
+    send_mouse(&overlay, WM_LBUTTONDOWN, 100, 100);
+    send_mouse(&overlay, WM_MOUSEMOVE, 800, 400);
+    send_mouse(&overlay, WM_LBUTTONUP, 800, 400);
+    let (id, crop) = begin()?.unwrap();
+    assert_eq!(crop.width, 700);
+    back();
+    assert!(!overlay.scanning(id));
+    let (next, _) = begin()?.unwrap();
+    overlay.text_pick_ready(id, sample());
+    assert!(overlay.scanning(next));
+    overlay.text_pick_ready(next, LayoutReply::parse(br#"{"lines":[]}"#, 700, 300));
+    back();
+    assert!(begin()?.is_some());
+    Ok(())
+}
+
+#[test]
 fn bar_prefers_outside_selection_and_clamps_to_monitor_work_area() {
     let work = RECT {
         left: 1000,

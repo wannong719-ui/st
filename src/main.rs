@@ -41,7 +41,10 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
 };
 use windows::{
@@ -405,6 +408,7 @@ struct App {
     plugin_updates: plugin_updates::Updates,
     catalog_status: String,
     pending_plugin: Option<PluginJob>,
+    cancelled_picks: Vec<JoinHandle<()>>,
     sessions: plugins::interactive::Sessions,
     auto_output: Option<(usize, Arc<Frame>)>,
     translation_queue: VecDeque<ocr::TranslationRequest>,
@@ -485,12 +489,28 @@ struct OcrJob {
 }
 
 struct PluginJob {
+    pick: Option<(usize, Arc<AtomicBool>)>,
     task: Pending<plugins::Outcome>,
     activity: PluginActivity,
     // A gear click belongs to an existing window. An unconfigured tool may
     // instead need to open settings from a capture or a global shortcut.
     editor_owner: Option<HWND>,
     comparison: Option<ocr::TranslationRequest>,
+}
+
+impl PluginJob {
+    // Keep unrelated extensions and the currently visible scan running.
+    fn retire_pick(
+        slot: &mut Option<Self>,
+        active: impl FnOnce(usize) -> bool,
+    ) -> Option<JoinHandle<()>> {
+        let (id, signal) = slot.as_ref()?.pick.as_ref()?;
+        if active(*id) {
+            return None;
+        }
+        signal.store(true, Ordering::Release);
+        Some(slot.take()?.task.worker)
+    }
 }
 
 struct CaptureScene {
@@ -642,6 +662,7 @@ impl App {
                 plugin_updates: Default::default(),
                 catalog_status: String::new(),
                 pending_plugin: None,
+                cancelled_picks: Vec::new(),
                 sessions: Default::default(),
                 auto_output: None,
                 translation_queue: VecDeque::new(),
@@ -708,6 +729,7 @@ impl App {
                     // Both dispatch and host events can run modal menus. Adopt
                     // their worker before handling a queued WM_CAPTURE_READY.
                     self.sync_menu_capture();
+                    self.cancel_closed_pick();
                     let Some(event) = HOST_EVENTS.with_borrow_mut(VecDeque::pop_front) else {
                         break;
                     };
@@ -973,6 +995,21 @@ impl App {
         }
     }
 
+    fn cancel_closed_pick(&mut self) {
+        if let Some(worker) = PluginJob::retire_pick(&mut self.pending_plugin, |id| {
+            self.overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.scanning(id))
+        }) {
+            // Release the UI slot immediately. A detached Pending cannot publish
+            // into the result slot of the next request.
+            self.cancelled_picks.retain(|worker| !worker.is_finished());
+            self.cancelled_picks.push(worker);
+            self.plugin_status.clear();
+            self.sync_settings();
+        }
+    }
+
     fn snip_done(&mut self, action: usize, window: isize) {
         let Some(overlay) = &self.overlay else { return };
         if overlay.hwnd().0 as isize != window {
@@ -1021,22 +1058,35 @@ impl App {
             }) else {
                 return;
             };
-            match overlay.start_text_pick(&provider) {
-                Ok((id, frame)) => {
-                    let engine = self.plugins.recognition(&self.options.borrow());
+            let engine = self.plugins.recognition(&self.options.borrow());
+            match overlay.start_text_pick(&provider, &engine) {
+                Ok(None) => {}
+                Ok(Some((id, frame))) => {
+                    let signal = Arc::new(AtomicBool::new(false));
+                    let stop = signal.clone();
                     self.plugin_task(
                         PluginActivity::Row(provider.clone(), "识别中…"),
                         "正在识别截图文字…",
                         move |manager| {
+                            let check = || {
+                                if stop.load(Ordering::Acquire) {
+                                    Err(Error::new(E_FAIL, "已取消取词"))
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            // Rapid retries must not decompress multiple large OCR packages at once.
+                            static PICK: Mutex<()> = Mutex::new(());
+                            let _guard = PICK.lock().unwrap_or_else(|e| e.into_inner());
                             Ok(plugins::Outcome::Layout(
                                 id,
-                                manager.text_layout(&provider, frame, engine),
+                                manager.pick_layout(&provider, frame, engine, Some(&check)),
                             ))
                         },
                     );
-                    if self.pending_plugin.is_none()
-                        && let Some(overlay) = &self.overlay
-                    {
+                    if let Some(job) = self.pending_plugin.as_mut() {
+                        job.pick = Some((id, signal));
+                    } else if let Some(overlay) = &self.overlay {
                         overlay.text_pick_ready(id, Err(Error::new(E_FAIL, "无法启动取词任务")));
                     }
                 }
@@ -1103,6 +1153,7 @@ impl App {
                     })
                     .ok_or_else(|| Error::new(E_FAIL, "无法启动图片处理插件，已取消输出"))?;
                 self.pending_plugin = Some(PluginJob {
+                    pick: None,
                     task,
                     activity,
                     editor_owner: None,
@@ -1620,6 +1671,7 @@ impl App {
             match task {
                 Ok(task) => {
                     self.pending_plugin = Some(PluginJob {
+                        pick: None,
                         task,
                         activity: PluginActivity::Row(provider.clone(), "翻译中…"),
                         comparison: Some(request),
@@ -1808,6 +1860,7 @@ impl App {
     ) {
         if let Some(task) = self.spawn_plugin_task(job) {
             self.pending_plugin = Some(PluginJob {
+                pick: None,
                 task,
                 activity,
                 editor_owner: None,
@@ -1823,6 +1876,7 @@ impl App {
             && let Some(task) = self.spawn_plugin_task(move |m| m.open_editor(&id))
         {
             self.pending_plugin = Some(PluginJob {
+                pick: None,
                 task,
                 activity: PluginActivity::Background,
                 editor_owner: Some(window.hwnd()),
@@ -2613,6 +2667,12 @@ impl App {
         }
         popup::set_appearance(new.appearance);
         let schedule = new.plugin_updates != old.plugin_updates;
+        if (old.ocr_engine != new.ocr_engine || old.ocr_fallback != new.ocr_fallback)
+            && let Some(overlay) = &self.overlay
+        {
+            overlay.clear_pick_cache();
+        }
+        self.plugins.invalidate_programs(&old, &new);
         self.options.replace(new);
         if schedule {
             self.schedule_plugin_updates();
@@ -2731,6 +2791,12 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.selection_progress = None;
+        if let Some(worker) = PluginJob::retire_pick(&mut self.pending_plugin, |_| false) {
+            self.cancelled_picks.push(worker);
+        }
+        for worker in self.cancelled_picks.drain(..) {
+            let _ = worker.join();
+        }
         self.sessions.shutdown();
         if self.plugin_updates.installing
             && let Some(task) = self.pending_plugin.take()
@@ -2988,6 +3054,36 @@ fn set_tray_tip(tray: &mut NOTIFYICONDATAW, options: &settings::Settings) {
 #[cfg(test)]
 mod tray_tests {
     use super::*;
+
+    #[test]
+    fn cancelling_only_releases_the_closed_pick_and_discards_its_late_reply() -> Result<()> {
+        let make = |pick, reply: &'static str| -> Result<PluginJob> {
+            Ok(PluginJob {
+                pick,
+                task: Pending::start(
+                    "pick",
+                    None,
+                    Box::new(move || Ok(plugins::Outcome::Text("test".into(), reply.into()))),
+                )?,
+                activity: PluginActivity::Background,
+                editor_owner: None,
+                comparison: None,
+            })
+        };
+        let signal = Arc::new(AtomicBool::new(false));
+        let mut slot = Some(make(Some((7, signal.clone())), "late")?);
+        assert!(PluginJob::retire_pick(&mut slot, |id| id == 7).is_none());
+        assert!(!signal.load(Ordering::Acquire));
+        let old = PluginJob::retire_pick(&mut slot, |_| false).unwrap();
+        assert!(slot.is_none() && signal.load(Ordering::Acquire));
+        slot = Some(make(None, "current")?);
+        assert!(PluginJob::retire_pick(&mut slot, |_| false).is_none());
+        old.join().unwrap();
+        assert!(
+            matches!(slot.unwrap().task.finish()?,plugins::Outcome::Text(_,text) if text=="current")
+        );
+        Ok(())
+    }
 
     #[test]
     fn background_results_are_independent_and_taken_once() -> Result<()> {
