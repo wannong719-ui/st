@@ -231,7 +231,8 @@ fn fetch_until(
         }
         get(host, path, limit)
     };
-    for channel in ["v3.3", "v3.2", "v3.1"] {
+    {
+        let channel = "v3.4";
         let mut failure = None;
         let mut retry = None;
         let mut sources = SOURCES.into_iter();

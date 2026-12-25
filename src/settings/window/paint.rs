@@ -462,16 +462,32 @@ impl Canvas {
 
     fn row(&mut self, item: &Entry, y: f32, index: usize, activity: Option<&PluginActivity>) {
         let t = self.theme;
-        self.extension_icon(
-            item.plugin
-                .as_ref()
-                .map(|p| (p.id.as_str(), p.profile.icon)),
-            item.id,
-            item.installed && !item.active,
-            239.,
-            y,
-            36.,
-        );
+        if !item
+            .plugin
+            .as_ref()
+            .and_then(|p| p.local.as_ref()?.icon.as_ref())
+            .is_some_and(|icon| {
+                crate::toolbar::custom_icon(
+                    &self.target,
+                    icon,
+                    257.,
+                    y,
+                    32.,
+                    if item.active { 1. } else { 0.62 },
+                )
+            })
+        {
+            self.extension_icon(
+                item.plugin
+                    .as_ref()
+                    .map(|p| (p.id.as_str(), p.profile.icon)),
+                item.id,
+                item.installed && !item.active,
+                239.,
+                y,
+                36.,
+            );
+        }
         if let Some(p) = &item.plugin {
             let base = PLUGIN + index * 3;
             let progress = activity.and_then(|task| task.label_for(&p.id));
@@ -483,9 +499,11 @@ impl Canvas {
                 // Pack visible actions from the switch leftwards. Use the same
                 // positions for drawing, native hit targets and text clipping.
                 let actions = [
-                    (!crate::plugins::development()
-                        || p.tool.enabled && !crate::plugins::interactive::supports(&p.id))
-                    .then_some((base, Action::More(p.update), activity.is_none())),
+                    (!crate::plugins::development() || p.tool.enabled).then_some((
+                        base,
+                        Action::More(p.update),
+                        activity.is_none(),
+                    )),
                     (p.tool.enabled && item.pinnable).then_some((
                         base + 1,
                         Action::Pin(p.tool.pinned),
@@ -791,7 +809,7 @@ impl Canvas {
             ("截图", "框选屏幕区域并标注", &s.capture_hotkey),
             ("贴图", "将剪贴板图片置顶显示", &s.pin_hotkey),
             ("截图历史", "查看和管理最近的截图", &s.history_hotkey),
-            ("划词翻译", "启用 AI 翻译插件后生效", &s.selection_hotkey),
+            ("划词翻译", "设置默认翻译扩展后生效", &s.selection_hotkey),
         ]
         .iter()
         .enumerate()
@@ -867,6 +885,7 @@ impl Canvas {
             t.muted,
         );
         self.text("扩展快捷键", 6, 209., 409., 300., t.muted);
+        self.link(EXTENSION_KEYS, "管理扩展快捷键", 688., 403., 130.);
         self.card(423., 120.);
         self.line(483.);
         for (i, (title, detail, key, on)) in [
@@ -898,7 +917,7 @@ impl Canvas {
             );
         }
         self.text(
-            "可在「扩展管理」中启用或停用文字识别（F7）等功能。",
+            "全局快捷键用于框选或处理选中文字，截图内快捷键只在截图时生效。",
             0,
             210.,
             565.,
@@ -941,13 +960,27 @@ impl Canvas {
         })
     }
 
-    fn engine_title(&self, row: &EngineRow, name: &str, meta: &str, top: f32) {
+    fn engine_title(
+        &self,
+        row: &EngineRow,
+        name: &str,
+        meta: &str,
+        top: f32,
+        icon: Option<&Vec<u8>>,
+    ) {
         let y = if row.description.is_some() {
             top + 21.
         } else {
             top + row.height / 2.
         };
-        self.name_with_meta(name, meta, 230., y, 460.);
+        let offset = if icon.is_some_and(|pixels| {
+            crate::toolbar::custom_icon(&self.target, pixels, 241., y, 20., 1.)
+        }) {
+            28.
+        } else {
+            0.
+        };
+        self.name_with_meta(name, meta, 230. + offset, y, 460. - offset);
         if let Some(layout) = &row.description {
             self.draw_paragraph(layout, 230., top + 33., self.theme.muted);
         }
@@ -976,7 +1009,7 @@ impl Canvas {
             t.text,
         );
         self.text(
-            "截图取词（F6）、文字识别（F7）和图片翻译共用所选引擎。",
+            "截图取词、文字识别（F7）和图片翻译共用所选引擎。",
             0,
             209.,
             107.,
@@ -1008,6 +1041,11 @@ impl Canvas {
             used += row.height;
         }
         let pages = starts.len();
+        if let Some(index) = state.focus_engine.take() {
+            state
+                .plugin_page
+                .set(starts.partition_point(|&i| i <= index).saturating_sub(1));
+        }
         let page = state.plugin_page.get().min(pages - 1);
         state.plugin_page.set(page);
         let range = starts[page]..starts.get(page + 1).copied().unwrap_or(engines.len());
@@ -1034,7 +1072,7 @@ impl Canvas {
         }
         let bottom = TOP + windows.height + layouts.iter().map(|r| r.height).sum::<f32>();
         self.card(TOP, bottom - TOP);
-        self.engine_title(&windows, "Windows OCR", "系统内置", TOP);
+        self.engine_title(&windows, "Windows OCR", "系统内置", TOP, None);
         self.ocr_radio(
             OCR_WINDOWS,
             "Windows OCR",
@@ -1045,7 +1083,17 @@ impl Canvas {
         let activity = state.plugin_activity.borrow();
         for (i, (p, row)) in rows.iter().zip(layouts).enumerate() {
             self.line(top);
-            self.engine_title(row, &p.name, &format!("v{}", p.version), top);
+            self.engine_title(
+                row,
+                &p.name,
+                &format!(
+                    "v{}{}",
+                    p.version,
+                    if p.local.is_some() { " · 本地" } else { "" }
+                ),
+                top,
+                p.local.as_ref().and_then(|i| i.icon.as_deref()),
+            );
             let y = top + row.height / 2.;
             top += row.height;
             let more_x = END_X - ACTION_SPACING;
@@ -1086,7 +1134,7 @@ impl Canvas {
             bottom + 26.
         };
         self.text(
-            "使用 AI 翻译时，识别出的文字会发送到你配置的翻译服务。",
+            "识别引擎会收到截图。使用翻译时，翻译扩展会收到识别出的文字。",
             0,
             210.,
             note_y,
@@ -1683,33 +1731,37 @@ impl Canvas {
         let items = state.items.borrow();
         let enabled = items.iter().filter(|e| e.active).count();
         let installed = items.iter().filter(|e| e.installed).count();
-        self.text(
-            &format!("已启用 {enabled} / {installed} 项"),
-            0,
-            318.,
-            45.,
-            180.,
-            t.muted,
-        );
+        if state.recording.get() != Some(HOTKEY_COUNT) {
+            self.text(
+                &format!("已启用 {enabled} / {installed} 项"),
+                0,
+                318.,
+                45.,
+                180.,
+                t.muted,
+            );
+        }
         let dev = crate::plugins::development();
         let loading = state.editor_load.get();
         let activity = state.plugin_activity.borrow();
         let activity = activity.as_ref().filter(|_| loading == EditorLoad::Idle);
-        if !dev {
-            self.action(
-                EXTENSIONS_MORE,
-                "扩展管理",
-                802.,
-                44.,
-                Action::More(false),
-                true,
-            );
-        } else {
-            self.text("本地开发", 3, 605., 44., 99., t.accent);
-            if state.plugin_access_error.is_none() && activity.is_none() {
-                self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
+        if state.recording.get() != Some(HOTKEY_COUNT) {
+            if !dev {
+                self.action(
+                    EXTENSIONS_MORE,
+                    "扩展管理",
+                    802.,
+                    44.,
+                    Action::More(false),
+                    true,
+                );
             } else {
-                self.text("重载配置", 4, 715., 44., 103., t.muted);
+                self.text("本地开发", 3, 605., 44., 99., t.accent);
+                if state.plugin_access_error.is_none() && activity.is_none() {
+                    self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
+                } else {
+                    self.text("重载配置", 4, 715., 44., 103., t.muted);
+                }
             }
         }
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
@@ -2045,7 +2097,7 @@ impl Canvas {
         self.text("\u{ea18}", 5, 226., info + 22., 22., t.accent);
         self.text("运行权限", 0, 255., info + 22., 350., t.text);
         self.text(
-            if crate::plugins::interactive::supports(&prompt.id) {
+            if prompt.profile.capability == crate::plugins::Capability::Interactive {
                 "可采集屏幕、显示窗口及保存文件。普通权限，无沙箱。"
             } else if engine {
                 "引擎以普通用户权限运行，未使用沙箱，可访问文件和网络。"
@@ -2058,10 +2110,12 @@ impl Canvas {
             388.,
             t.muted,
         );
-        let usage = match prompt.id.as_str() {
-            "st.translate" => "扩展会读取图片或选中文字，将文字发送给配置的翻译服务。",
-            "st.textpick" => "使用取词时，扩展会在本机处理截图。",
-            id if crate::plugins::interactive::supports(id) => {
+        let usage = match prompt.profile.capability {
+            crate::plugins::Capability::Translate => {
+                "扩展会读取图片或选中文字，将文字发送给配置的翻译服务。"
+            }
+            crate::plugins::Capability::Textpick => "使用取词时，扩展会在本机处理截图。",
+            crate::plugins::Capability::Interactive => {
                 "框选后仅传递区域坐标和设置，插件自行离线采集。"
             }
             _ if engine => "识别时，引擎会收到截图选区或所选图片。",
@@ -2463,8 +2517,33 @@ impl Canvas {
         }
         self.notes = None;
         self.text(nav[page as usize].1, 2, 208., 44., 280., t.text);
-        self.update_actions(state);
-        if let Some(message) = state
+        let recording_extension = state.recording.get() == Some(HOTKEY_COUNT);
+        if !recording_extension {
+            self.update_actions(state);
+        }
+        if recording_extension {
+            let pending = state.binding.borrow();
+            if let Some((id, global)) = pending.as_ref() {
+                let name = state
+                    .items
+                    .borrow()
+                    .iter()
+                    .filter_map(|e| e.plugin.as_ref())
+                    .find(|p| p.id == *id)
+                    .map(|p| p.name.chars().take(8).collect::<String>())
+                    .unwrap_or_default();
+                let scope = if *global { "全局" } else { "截图内" };
+                self.fill(336., 25., 482., 38., 8., t.tint);
+                self.text(
+                    &format!("{name} · {scope}　请按键　Delete 清除　Esc 取消"),
+                    3,
+                    338.,
+                    44.,
+                    478.,
+                    t.accent,
+                );
+            }
+        } else if let Some(message) = state
             .feedback
             .borrow()
             .as_ref()

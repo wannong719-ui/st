@@ -1,5 +1,5 @@
 //! A bounded cache of a single transparent stamp and its placement list.
-//! Only the official watermark plugin can opt in to automatic screenshot output.
+//! Explicit automatic actions run in user order, with original history retained.
 use super::{
     Manager, Request, Settings,
     configuration::{self, Values},
@@ -15,9 +15,8 @@ use windows::core::Result;
 
 pub(crate) const WATERMARK: &str = "st.watermark";
 // Optional actions on the original image. An ordinary image plugin only
-// gets the standard editor. The signed plugin ID gates additional operations.
+// gets the standard editor. Watermark providers also expose preview and extraction.
 pub(crate) struct ImageTools {
-    pub id: &'static str,
     pub extract: &'static str,
     pub progress: &'static str,
     pub menu: &'static str,
@@ -27,9 +26,8 @@ pub(crate) struct ImageTools {
     switch: &'static str,
 }
 
-pub(crate) fn image_tools(id: &str) -> Option<&'static ImageTools> {
-    (id == WATERMARK).then_some(&ImageTools {
-        id: WATERMARK,
+pub(crate) fn image_tools(cap: super::Capability) -> Option<&'static ImageTools> {
+    (cap == super::Capability::Watermark).then_some(&ImageTools {
         extract: "提取原图水印",
         menu: "提取隐藏水印…",
         progress: "正在提取隐藏水印…",
@@ -41,10 +39,6 @@ pub(crate) fn image_tools(id: &str) -> Option<&'static ImageTools> {
 }
 
 impl ImageTools {
-    pub fn extract_image(&self, manager: &Manager, frame: &Frame) -> Result<super::Outcome> {
-        manager.extract_watermark(frame)
-    }
-
     pub fn can_reveal(&self, values: &Values) -> bool {
         values.get(self.switch).is_some_and(|v| v == "true")
     }
@@ -73,7 +67,7 @@ pub(super) fn invalidate() {
 
 // Automatic access is granted here, never by a plugin's settings schema.
 pub(crate) struct AutomaticImage {
-    pub id: &'static str,
+    pub id: String,
     pub activity: &'static str,
     pub values: Arc<Values>,
 }
@@ -86,6 +80,7 @@ pub(super) struct Cache {
 }
 
 struct Layer {
+    owner: String,
     size: (u32, u32),
     settings: Values,
     stamp: Frame,
@@ -117,6 +112,7 @@ impl Layer {
             positions.push((x as usize, y as usize));
         }
         Ok(Self {
+            owner: String::new(),
             size,
             settings: settings.clone(),
             stamp,
@@ -160,41 +156,82 @@ fn image_reply(raw: &[u8]) -> Result<Reply<'_>> {
 }
 
 impl Manager {
-    pub(crate) fn automatic_image(&self, options: &Settings) -> Result<Option<AutomaticImage>> {
-        if !self.outputs_image(WATERMARK) || !self.enabled(WATERMARK, options) {
-            return Ok(None);
+    pub(crate) fn automatic_actions(&self, options: &Settings) -> Result<Vec<AutomaticImage>> {
+        let mut list = Vec::new();
+        for id in &options.automatic {
+            if !self.enabled(id, options) {
+                continue;
+            }
+            if !self.outputs_image(id) || list.iter().any(|a: &AutomaticImage| a.id == *id) {
+                return Err(error("自动处理列表已变化，请检查扩展设置"));
+            }
+            if id == WATERMARK && self.configurable(id) {
+                list.push(self.automatic_watermark()?);
+                continue;
+            }
+            let values = if self.configurable(id) {
+                self.schema(id)?
+                    .prepare(&configuration::load(id)?.unwrap_or_default())?
+            } else {
+                Values::new()
+            };
+            list.push(AutomaticImage {
+                id: id.clone(),
+                activity: "正在自动处理截图…",
+                values: Arc::new(values),
+            });
         }
-        let revision = REVISION.load(Ordering::Acquire);
-        let mut cache = self.layers.automatic.lock().unwrap();
-        if cache.0 != revision {
-            let saved = configuration::load(WATERMARK)?
-                .filter(|s| s.get("auto").is_some_and(|v| v == "true"));
-            let values = saved
-                .map(|v| self.schema(WATERMARK)?.prepare(&v))
-                .transpose()?;
-            *cache = (revision, values.map(Arc::new));
-        }
-        Ok(cache.1.clone().map(|values| AutomaticImage {
-            id: WATERMARK,
-            activity: "正在添加水印…",
-            values,
-        }))
+        Ok(list)
     }
 
-    fn pixel_request(&self, frame: &Frame, values: &Values) -> Result<Vec<u8>> {
+    pub(crate) fn apply_actions(
+        &self,
+        actions: &[AutomaticImage],
+        source: &Frame,
+    ) -> Result<Frame> {
+        let mut result = None;
+        for action in actions {
+            result = Some(self.render_image(
+                &action.id,
+                result.as_ref().unwrap_or(source),
+                &action.values,
+            )?);
+        }
+        result.ok_or_else(|| error("没有可用的自动处理扩展"))
+    }
+
+    fn automatic_watermark(&self) -> Result<AutomaticImage> {
+        let revision = REVISION.load(Ordering::Acquire);
+        let mut cache = self.layers.automatic.lock().unwrap();
+        if cache.0 != revision || cache.1.is_none() {
+            let saved = configuration::load(WATERMARK)?.unwrap_or_default();
+            *cache = (
+                revision,
+                Some(Arc::new(self.schema(WATERMARK)?.prepare(&saved)?)),
+            );
+        }
+        Ok(AutomaticImage {
+            id: WATERMARK.into(),
+            activity: "正在添加水印…",
+            values: cache.1.clone().unwrap(),
+        })
+    }
+
+    fn pixel_request(&self, id: &str, frame: &Frame, values: &Values) -> Result<Vec<u8>> {
         let req = if frame.pixels.len() <= 64 * 1024 * 1024 {
             Request::Bgra(frame)
         } else {
             Request::Image(output::png_bytes(frame)?)
         };
-        self.watermark_request(req.encode(values)?)
+        self.watermark_request(id, req.encode(values)?)
     }
 
-    pub(crate) fn extract_watermark(&self, frame: &Frame) -> Result<super::Outcome> {
-        if !self.outputs_image(WATERMARK) {
+    pub(crate) fn extract_watermark(&self, id: &str, frame: &Frame) -> Result<super::Outcome> {
+        if !self.is(id, super::Capability::Watermark) {
             return Err(error("水印插件不可用"));
         }
         let raw = self.pixel_request(
+            id,
             frame,
             &Values::from([("st_action".into(), "extract".into())]),
         )?;
@@ -209,10 +246,15 @@ impl Manager {
         }
     }
 
-    pub(crate) fn apply_watermark(&self, frame: &Frame, values: &Values) -> Result<Frame> {
+    pub(crate) fn apply_watermark(
+        &self,
+        id: &str,
+        frame: &Frame,
+        values: &Values,
+    ) -> Result<Frame> {
         let size = (frame.width, frame.height);
         if values.get("hidden").is_some_and(|v| v == "true") {
-            let mut raw = self.pixel_request(frame, values)?;
+            let mut raw = self.pixel_request(id, frame, values)?;
             match image_reply(&raw)? {
                 Reply::Bgra(bytes) if bytes.len() == frame.pixels.len() => {
                     let off = raw.len() - bytes.len();
@@ -236,7 +278,7 @@ impl Manager {
                 _ => return Err(error("插件未返回有效的水印图片")),
             }
         }
-        self.draw_layer(frame, values)
+        self.draw_layer(id, frame, values)
     }
 
     // A temporary layer has no access to the source pixels. It is never
@@ -247,37 +289,36 @@ impl Manager {
         frame: &Frame,
         mut values: Values,
     ) -> Result<Frame> {
-        if !image_tools(id).is_some_and(|tools| tools.can_reveal(&values)) {
+        if !self.is(id, super::Capability::Watermark)
+            || !image_tools(super::Capability::Watermark)
+                .unwrap()
+                .can_reveal(&values)
+        {
             return Err(error("插件不支持图层预览"));
         }
-        if self
-            .installed
-            .get(id)
-            .is_some_and(|m| m.version == semver::Version::new(0, 1, 0))
-        {
-            // v0.1.0 only accepts visible layer requests.
-            for (k, v) in [("hidden", "false"), ("color", "灰色"), ("opacity", "60%")] {
-                values.insert(k.into(), v.into());
-            }
-        } else {
-            values.insert("st_action".into(), "preview".into());
-        }
-        self.draw_layer(frame, &values)
+        values.insert("st_action".into(), "preview".into());
+        self.draw_layer(id, frame, &values)
     }
 
-    fn draw_layer(&self, frame: &Frame, values: &Values) -> Result<Frame> {
+    fn draw_layer(&self, id: &str, frame: &Frame, values: &Values) -> Result<Frame> {
         let size = (frame.width, frame.height);
         let cached = self.layers.last.lock().unwrap().clone();
-        let layer = if let Some(prev) = cached.filter(|l| l.size == size && l.settings == *values) {
+        let layer = if let Some(prev) = cached
+            .filter(|l| id == WATERMARK && l.owner == id && l.size == size && l.settings == *values)
+        {
             prev
         } else {
             let req = Request::Layer(size.0, size.1).encode(values)?;
-            let raw = self.watermark_request(req)?;
+            let raw = self.watermark_request(id, req)?;
             let Reply::Layer(data) = image_reply(&raw)? else {
                 return Err(error("插件未返回图层"));
             };
-            let new = Arc::new(Layer::parse(data, size, values)?);
-            if new.stamp.pixels.len() + new.positions.len() * 16 <= 4 * 1024 * 1024 {
+            let mut layer = Layer::parse(data, size, values)?;
+            layer.owner = id.into();
+            let new = Arc::new(layer);
+            if id == WATERMARK
+                && new.stamp.pixels.len() + new.positions.len() * 16 <= 4 * 1024 * 1024
+            {
                 self.layers.last.lock().unwrap().replace(new.clone());
             }
             new

@@ -41,10 +41,9 @@ type Page = Vec<(String, PathBuf)>;
 type Thumb = (String, Option<Frame>);
 
 fn thumbnail(path: &Path) -> Option<Frame> {
-    let mut reader = image::ImageReader::open(path).ok()?;
-    reader.set_format(image::ImageFormat::Png);
-    reader.limits(output::image_limits());
-    let image = reader.decode().ok()?.into_rgba8();
+    let image = output::read_image(path, Some(image::ImageFormat::Png))
+        .ok()?
+        .into_rgba8();
     let ratio = (168.0 / image.width() as f32)
         .min(104.0 / image.height() as f32)
         .min(1.);

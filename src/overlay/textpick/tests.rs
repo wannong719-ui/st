@@ -18,6 +18,9 @@ fn enabled_overlay(translate: bool) -> Result<Overlay> {
         plugins
             .into_iter()
             .map(|id| crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture(id),
+                bitmap: None,
+                key: crate::settings::Settings::default().binding(id).capture,
                 icon: crate::plugins::Profile::fixture(id).icon,
                 id: id.into(),
                 name: id.into(),
@@ -352,7 +355,13 @@ fn closing_translation_then_reentering_pick_only_opens_one_result() -> Result<()
         assert_eq!(event(), Some(TRANSLATE_PICKED));
         let text = overlay.take_picked_translation().unwrap();
         assert_eq!(text, "world");
-        let hwnd = picked.show(instance, HWND::default(), &text, true)?;
+        let hwnd = picked.show(
+            instance,
+            HWND::default(),
+            &text,
+            true,
+            "st.translate".into(),
+        )?;
         let Some(HostEvent::TranslateOcr(request)) = HOST_EVENTS.with_borrow_mut(|q| q.pop_front())
         else {
             panic!("expected the shared translation window");

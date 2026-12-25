@@ -2,15 +2,10 @@ use super::*;
 use crate::popup::Theme;
 
 impl Actions {
-    fn row(&self, action: Action) -> (&str, &'static str) {
+    fn row(&self, action: Action) -> (&str, &str) {
         match action {
             Action::Recognize => ("文字识别", "F7"),
-            Action::Plugin(i) => match self.plugin_id(i) {
-                Some("st.textpick") => ("截图取词", "F6"),
-                Some("st.scroll") => (self.label(action), "F8"),
-                Some("st.recording") => (self.label(action), "F9"),
-                _ => (self.label(action), ""),
-            },
+            Action::Plugin(i) => (&self.plugins[i].name, &self.plugins[i].key),
             _ => (self.label(action), ""),
         }
     }
@@ -66,7 +61,12 @@ impl MorePanel {
                     .chars()
                     .map(|c| if c.is_ascii() { 8.5 } else { 14. })
                     .sum();
-                px(name_width + if key.is_empty() { 60. } else { 96. })
+                px(name_width
+                    + if key.is_empty() {
+                        60.
+                    } else {
+                        68. + key.len() as f32 * 8.
+                    })
             })
             .max()?
             .max(px(176.))
@@ -257,8 +257,9 @@ impl MorePanel {
             let label_end = if key.is_empty() {
                 end
             } else {
-                text(key, end - 30. * s, end, theme.muted, true);
-                end - 36. * s
+                let width = (key.len() as f32 * 8.).max(30.);
+                text(key, end - width * s, end, theme.muted, true);
+                end - (width + 6.) * s
             };
             text(label, panel.left + 40. * s, label_end, theme.text, false);
         }
@@ -288,6 +289,11 @@ mod tests {
     fn list(n: usize) -> std::rc::Rc<Actions> {
         let plugins = (0..n)
             .map(|i| crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture("st.demo"),
+                bitmap: None,
+                key: crate::settings::Settings::default()
+                    .binding("st.demo")
+                    .capture,
                 id: format!("st.test{i}"),
                 name: format!("扩展 {i}"),
                 icon: crate::plugins::Icon::Extension,

@@ -1,11 +1,7 @@
 use super::{Manager, Outcome, User, error, package, valid_id};
 use crate::{output, protection::protect};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 use windows::core::Result;
 
 pub const MAX_FIELDS: usize = 10;
@@ -83,7 +79,7 @@ fn clean(text: &str, len: usize) -> bool {
 }
 fn valid_options(list: &[String]) -> bool {
     (1..=256).contains(&list.len())
-        && list.iter().collect::<BTreeSet<_>>().len() == list.len()
+        && super::unique(list.iter().map(String::as_str).collect())
         && list.iter().all(|v| !v.trim().is_empty() && clean(v, 160))
 }
 
@@ -187,7 +183,6 @@ impl Schema {
     pub(super) fn parse(bytes: &[u8], image: bool) -> Result<Self> {
         let invalid = || error("插件配置声明无效");
         let schema: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        let mut keys = BTreeSet::new();
         let inline: Vec<_> = schema
             .fields
             .iter()
@@ -211,7 +206,9 @@ impl Schema {
             return Err(invalid());
         }
         for (index, f) in schema.fields.iter().enumerate() {
-            if !keys.insert(&f.key)
+            if schema.fields[..index]
+                .iter()
+                .any(|previous| previous.key == f.key)
                 || !f.valid_display()
                 || f.preview
                     && (!image
@@ -258,7 +255,7 @@ impl Schema {
         if let Some(group) = &schema.require_one
             && (group.len() < 2
                 || group.len() > MAX_FIELDS
-                || group.iter().collect::<BTreeSet<_>>().len() != group.len()
+                || !super::unique(group.iter().map(String::as_str).collect())
                 || group.iter().any(|key| {
                     !schema
                         .fields
@@ -270,7 +267,10 @@ impl Schema {
         }
         if let Some(rule) = &schema.variation
             && (!image
-                || keys.iter().any(|key| key.as_str() == "st_variation")
+                || schema
+                    .fields
+                    .iter()
+                    .any(|field| field.key == "st_variation")
                 || !rule.valid(&schema.fields)
                 || !schema.fields.iter().any(|f| {
                     f.key == rule.field && f.kind == Kind::Choice && f.show_when.is_none()
@@ -525,7 +525,7 @@ impl Manager {
     pub fn preview_editor(&self, id: &str) -> Result<Option<Editor>> {
         let mut schema = self.schema(id)?;
         // An individual image cannot alter the automatic output policy.
-        if id == super::WATERMARK
+        if self.is(id, super::Capability::Watermark)
             && let Some(field) = schema.fields.iter_mut().find(|f| f.key == "auto")
         {
             field.preview = false;

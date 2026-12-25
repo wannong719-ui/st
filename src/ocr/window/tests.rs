@@ -341,7 +341,8 @@ fn picked_translation_reuses_one_window_and_discards_closed_or_superseded_replie
     let instance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
     register(instance)?;
     let mut picked = PickedTranslation::default();
-    let mut show = |text: &str| picked.show(instance, HWND::default(), text, true);
+    let mut show =
+        |text: &str| picked.show(instance, HWND::default(), text, true, "st.translate".into());
     let configured = || next_translation().complete(Ok(Outcome::Editor(translation_editor())));
     let reply = |text: &str| {
         Ok(Outcome::Translation {
@@ -546,6 +547,7 @@ fn capture_translation_setup_keeps_image_and_retries_in_place() -> Result<()> {
         let mut view = View::plain(light);
         view.image = Some(image.clone());
         view.image_translation = true;
+        view.translator = Some("st.translate".into());
         view.translate = true;
         view.label = "翻译结果";
         let hwnd = create(

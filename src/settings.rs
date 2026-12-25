@@ -67,6 +67,10 @@ impl OcrEngine {
 pub struct Settings {
     pub appearance: Appearance,
     pub ocr_engine: OcrEngine,
+    pub translator: Option<String>,
+    pub automatic: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bindings: std::collections::BTreeMap<String, Bindings>,
     pub ocr_fallback: bool,
     pub capture_hotkey: String,
     pub pin_hotkey: String,
@@ -94,6 +98,9 @@ impl Default for Settings {
         Self {
             appearance: Appearance::default(),
             ocr_engine: OcrEngine::default(),
+            translator: None,
+            automatic: vec![],
+            bindings: Default::default(),
             ocr_fallback: true,
             capture_hotkey: crate::channel::ID.capture.to_owned(),
             pin_hotkey: crate::channel::ID.pin.to_owned(),
@@ -120,6 +127,42 @@ impl Default for Settings {
 pub struct Hotkey {
     pub modifiers: HOT_KEY_MODIFIERS,
     pub key: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Bindings {
+    pub capture: String,
+    pub global: String,
+}
+impl Settings {
+    pub(crate) fn replace_extension(&mut self, old: &str, new: Option<&str>) {
+        if self.ocr_engine.id() == Some(old) {
+            self.ocr_engine = OcrEngine::Windows;
+        }
+        if self.translator.as_deref() == Some(old) {
+            // An explicit provider was removed. Don't silently send text elsewhere.
+            self.translator = Some(String::new());
+        }
+        self.automatic.retain(|id| id != old);
+        if let Some(keys) = self.bindings.remove(old)
+            && let Some(id) = new
+        {
+            self.bindings.insert(id.into(), keys);
+        }
+    }
+    pub fn binding(&self, id: &str) -> Bindings {
+        self.bindings.get(id).cloned().unwrap_or_else(|| Bindings {
+            capture: match id {
+                "st.textpick" => "F6",
+                "st.scroll" => "F8",
+                "st.recording" => "F9",
+                _ => "",
+            }
+            .into(),
+            global: String::new(),
+        })
+    }
 }
 
 pub const HOTKEY_NAMES: [&str; 4] = ["截图", "贴图", "截图历史", "划词翻译"];
@@ -170,6 +213,15 @@ impl Settings {
             Err(e) => return Err(win_error(e)),
         };
         let mut settings: Self = toml::from_str(&text).map_err(win_error)?;
+        // Once saved, even an empty list overrides the old watermark toggle.
+        if !text
+            .lines()
+            .any(|l| l.trim_start().starts_with("automatic"))
+            && let Ok(Some(values)) = crate::plugins::configuration::load(crate::plugins::WATERMARK)
+            && values.get("auto").is_some_and(|v| v == "true")
+        {
+            settings.automatic.push(crate::plugins::WATERMARK.into());
+        }
         // Older builds stored the engine preference only in textpick.
         if !text
             .lines()
@@ -244,7 +296,7 @@ fn win_error(error: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, error.to_string())
 }
 
-fn parse_hotkey(text: &str) -> Result<Option<Hotkey>> {
+pub(crate) fn parse_hotkey(text: &str) -> Result<Option<Hotkey>> {
     let text = text.trim().to_ascii_uppercase();
     if text.is_empty() {
         return Ok(None);

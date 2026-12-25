@@ -1,3 +1,5 @@
+mod capability;
+pub(crate) use capability::Capability;
 pub(crate) mod configuration;
 #[cfg(st_channel = "dev")]
 mod development;
@@ -117,6 +119,8 @@ pub enum Icon {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
+    pub capability: Capability,
+    pub image_output: bool,
     pub category: Category,
     pub icon: Icon,
     pub default_enabled: bool,
@@ -133,6 +137,8 @@ impl Profile {
             _ => Icon::Extension,
         };
         Self {
+            capability: Capability::fixture(id),
+            image_output: id == "st.watermark",
             category: if icon == Icon::Ocr {
                 Category::Ocr
             } else {
@@ -154,6 +160,7 @@ impl Profile {
 #[derive(Clone, Deserialize, serde::Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    pub capability: Capability,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -184,6 +191,8 @@ pub struct Manifest {
 impl Manifest {
     fn profile(&self) -> Profile {
         Profile {
+            capability: self.capability,
+            image_output: self.output == "image",
             category: self.category.unwrap_or(Category::Extension),
             icon: self.icon.unwrap_or(Icon::Extension),
             default_enabled: self.default_enabled.unwrap_or(true),
@@ -214,6 +223,13 @@ fn catalog(bytes: &[u8]) -> Result<BTreeMap<String, Release>> {
     parse_index(data)
 }
 
+// Validate borrowed strings without cloning IDs or building separate trees
+// for the catalog, option lists and grouped settings.
+fn unique(mut values: Vec<&str>) -> bool {
+    values.sort_unstable();
+    values.windows(2).all(|pair| pair[0] != pair[1])
+}
+
 fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -226,14 +242,20 @@ fn parse_index(data: &[u8]) -> Result<BTreeMap<String, Release>> {
         return Err(error("需要 v3 插件目录"));
     }
     let mut items = BTreeMap::new();
-    let mut seen = std::collections::BTreeSet::new();
+    // Detect duplicate IDs even when one release needs a newer host.
+    if !unique(
+        index
+            .plugins
+            .iter()
+            .map(|r| r.manifest.id.as_str())
+            .collect(),
+    ) {
+        return Err(error("插件目录条目无效或 ID 重复"));
+    }
     for r in index.plugins {
         let id = &r.manifest.id;
         package::validate_manifest(&r.manifest)?;
-        if !package::valid_digest(&r.sha256)
-            || !(1..=package::limit(id)).contains(&r.size)
-            || !seen.insert(id.clone())
-        {
+        if !package::valid_digest(&r.sha256) || !(1..=package::limit(id)).contains(&r.size) {
             return Err(error("插件目录条目无效或 ID 重复"));
         }
         if package::compatible(&r.manifest) {
@@ -249,6 +271,8 @@ pub struct Manager {
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
+    old_imports: BTreeMap<String, (String, Version, String)>,
+    icons: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
     incompatible: BTreeMap<String, package::Legacy>,
     catalog: BTreeMap<String, Release>,
     // A backup newer than the active version records a deliberate rollback.
@@ -307,6 +331,9 @@ pub enum Outcome {
 
 #[derive(Clone)]
 pub struct Shortcut {
+    pub capability: Capability,
+    pub bitmap: Option<std::sync::Arc<Vec<u8>>>,
+    pub key: String,
     pub icon: Icon,
     pub id: String,
     pub name: String,
@@ -368,14 +395,32 @@ impl Manager {
                 return Some(next);
             }
             let profile = m.profile();
+            if profile.capability == Capability::Translate && next.translator.is_none() {
+                next.translator = previous.translator(current);
+            }
+            let preferred = next.binding(&m.id).capture;
+            if !preferred.is_empty()
+                && previous.bindings(current, false).is_ok_and(|v| {
+                    v.iter().any(|(_, key)| {
+                        crate::settings::parse_hotkey(&preferred).ok().flatten() == Some(*key)
+                    })
+                })
+            {
+                next.bind(&m.id, false, String::new());
+            }
             if let Some((id, _)) = imports::key(&m.id) {
                 // A new digest needs fresh consent. Keep the toolbar position.
-                if let Some(old) = previous.imported(id) {
-                    let mut tool = next.plugins.remove(&old.id).unwrap_or_default();
+                if let Some(old) = previous
+                    .imported(id)
+                    .map(|m| &m.id)
+                    .or_else(|| previous.old_imports.get(id).map(|t| &t.0))
+                {
+                    next.replace_extension(old, Some(&m.id));
+                    let mut tool = next.plugins.remove(old).unwrap_or_default();
                     tool.enabled = false;
                     next.plugins.insert(m.id.clone(), tool);
                     for slot in &mut next.toolbar_order {
-                        if *slot == old.id {
+                        if slot == old {
                             slot.clone_from(&m.id);
                         }
                     }
@@ -393,6 +438,15 @@ impl Manager {
             }
             if profile.category == Category::Ocr && profile.default_enabled {
                 next.ocr_engine = OcrEngine::plugin(&m.id);
+            }
+        } else if let Some(id) = previous
+            .installed
+            .keys()
+            .find(|id| !self.installed.contains_key(*id))
+        {
+            next.replace_extension(id, None);
+            if &next == current {
+                return None;
             }
         } else if let Some(id) = current.ocr_engine.id()
             && previous.is_engine(id)
@@ -502,19 +556,21 @@ impl Manager {
             else {
                 continue;
             };
-            if let Ok(manifest) = package::metadata(&path)
-                && manifest.id == id
-            {
-                let backup = path.with_extension("backup");
-                if backup.is_file()
-                    && let Ok(old) = package::metadata(&backup)
-                    && old.id == id
-                {
-                    state.backups.insert(id.into(), old.version);
+            match package::metadata(&path) {
+                Ok(package::Metadata::Current(manifest)) if manifest.id == id => {
+                    let backup = path.with_extension("backup");
+                    if backup.is_file()
+                        && let Ok(package::Metadata::Current(old)) = package::metadata(&backup)
+                        && old.id == id
+                    {
+                        state.backups.insert(id.into(), old.version);
+                    }
+                    state.installed.insert(manifest.id.clone(), *manifest);
                 }
-                state.installed.insert(manifest.id.clone(), manifest);
-            } else if let Some(old) = package::legacy(&path, id) {
-                state.incompatible.insert(id.into(), old);
+                Ok(package::Metadata::Legacy(old)) if old.id == id => {
+                    state.incompatible.insert(id.into(), old);
+                }
+                _ => {}
             }
         }
         imports::restore(dir, &mut state)?;
@@ -547,7 +603,20 @@ impl Manager {
             .map(|old| old.name.as_str())
             .collect::<Vec<_>>()
             .join("、");
-        (!names.is_empty()).then(|| format!("{names}版本过旧，请更新后使用"))
+        let mut notices = Vec::new();
+        if !names.is_empty() {
+            notices.push(format!("{names}版本过旧，请更新后使用"));
+        }
+        if category == Category::Extension && !self.old_imports.is_empty() {
+            let local = self
+                .old_imports
+                .values()
+                .map(|v| v.2.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            notices.push(format!("{local} 清单过旧，请导入新版扩展"));
+        }
+        (!notices.is_empty()).then(|| notices.join("。"))
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {
@@ -568,7 +637,7 @@ impl Manager {
                     .map(|r| &r.manifest),
             )
             .map(|m| Row {
-                local: imports::Inputs::for_manifest(m),
+                local: imports::Inputs::for_manifest(m, self.icons.get(&m.id).cloned()),
                 profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
@@ -645,6 +714,9 @@ impl Manager {
         let make = |id: &String, name: &String, profile: Profile| {
             let tool = profile.tool(s, id);
             (tool.enabled && profile.category == Category::Extension).then(|| Shortcut {
+                capability: profile.capability,
+                bitmap: self.icons.get(id).cloned(),
+                key: s.binding(id).capture,
                 icon: profile.icon,
                 id: id.clone(),
                 name: name.clone(),
@@ -661,7 +733,10 @@ impl Manager {
         }
         self.installed
             .values()
-            .filter(|m| m.entrypoints.iter().any(|e| e == "screenshot") || valid_id(&m.id))
+            .filter(|m| {
+                m.entrypoints.iter().any(|e| e == "screenshot")
+                    || m.capability == Capability::Translate
+            })
             .filter_map(|m| make(&m.id, &imports::title(m), m.profile()))
             .collect()
     }
@@ -690,7 +765,7 @@ impl Manager {
     }
 
     fn invoke(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
-        if interactive::supports(id) {
+        if self.is(id, Capability::Interactive) {
             return Err(error("请先截图框选屏幕区域"));
         }
         #[cfg(st_channel = "dev")]
@@ -704,21 +779,60 @@ impl Manager {
         runtime::installed(&Self::directory()?.join(format!("{id}.stplugin")), m, data)
     }
 
-    pub fn can_translate(&self, settings: &Settings) -> bool {
-        self.configurable("st.translate") && self.enabled("st.translate", settings)
+    pub fn translator(&self, settings: &Settings) -> Option<String> {
+        let available = |id: &str| self.is(id, Capability::Translate) && self.enabled(id, settings);
+        if let Some(id) = &settings.translator {
+            return available(id).then(|| id.clone());
+        }
+        let mut ids = self.extension_ids().filter(|id| available(id));
+        let id = ids.next()?;
+        ids.next().is_none().then(|| id.to_owned())
     }
 
-    pub fn translate_selection(&self, request: crate::selection::Request) -> Result<Outcome> {
-        const ID: &str = "st.translate";
-        let Some(values) = configuration::load(ID)? else {
-            return self.open_editor(ID);
-        };
+    pub(crate) fn can_capture(&self, id: &str) -> bool {
+        #[cfg(st_channel = "dev")]
+        if let Some(local) = &self.local {
+            return local.plugins.get(id).is_some_and(|p| {
+                !matches!(p.profile().capability, Capability::Ocr | Capability::Text)
+            });
+        }
+        self.installed.get(id).is_some_and(|m| {
+            m.capability != Capability::Ocr
+                && (m.capability == Capability::Translate
+                    || m.entrypoints.iter().any(|e| e == "screenshot"))
+        })
+    }
+    pub(crate) fn extension_ids(&self) -> impl Iterator<Item = &str> {
+        #[cfg(st_channel = "dev")]
+        let dev = self
+            .local
+            .iter()
+            .flat_map(|c| c.plugins.keys().map(String::as_str));
+        #[cfg(not(st_channel = "dev"))]
+        let dev = std::iter::empty();
+        self.installed.keys().map(String::as_str).chain(dev)
+    }
+
+    pub fn can_translate(&self, settings: &Settings) -> bool {
+        self.translator(settings).is_some()
+    }
+
+    pub fn translate_selection(
+        &self,
+        id: &str,
+        request: crate::selection::Request,
+    ) -> Result<Outcome> {
+        let values = configuration::load(id)?.unwrap_or_default();
+        if self.schema(id)?.prepare(&values).is_err() {
+            return self.open_editor(id);
+        }
         let replace = values
             .get("auto_replace")
             .is_none_or(|value| value == "true");
         request
             .translate(replace, |text, editable| {
                 self.translate_text(
+                    id,
                     &values,
                     text,
                     if editable {
@@ -734,6 +848,7 @@ impl Manager {
 
     fn translate_text(
         &self,
+        id: &str,
         values: &configuration::Values,
         text: &str,
         mode: Translation,
@@ -741,14 +856,19 @@ impl Manager {
         if text.len() > 48 * 1024 || text.trim().is_empty() {
             return Err(error("请选择有效文字，最多 48 KiB"));
         }
-        let values = self.schema("st.translate")?.prepare(values)?;
+        let values = self.schema(id)?.prepare(values)?;
         let data = Request::Text(text, mode).encode(&values)?;
-        runtime::text_reply(&self.invoke("st.translate", data)?)
+        runtime::text_reply(&self.invoke(id, data)?)
     }
 
-    pub fn translate_ocr(&self, text: &str, source: String, target: String) -> Result<Outcome> {
-        let mut values = configuration::load("st.translate")?
-            .ok_or_else(|| error("请先在扩展管理中配置 AI 翻译"))?;
+    pub fn translate_ocr(
+        &self,
+        id: &str,
+        text: &str,
+        source: String,
+        target: String,
+    ) -> Result<Outcome> {
+        let mut values = configuration::load(id)?.unwrap_or_default();
         // Only this invocation uses the window's language choices.
         let mode = if source == "自动检测" {
             Translation::Detect
@@ -757,7 +877,7 @@ impl Manager {
         };
         values.insert("source".into(), source);
         values.insert("target".into(), target);
-        let translated = self.translate_text(&values, text, mode)?;
+        let translated = self.translate_text(id, &values, text, mode)?;
         Ok(Outcome::Translation {
             text: translated.text,
             detected_source: translated.detected_source,
@@ -775,30 +895,34 @@ impl Manager {
         engine: Recognition,
         index: u32,
     ) -> Result<Outcome> {
-        if interactive::supports(id) {
+        if self.is(id, Capability::Interactive) {
             return Err(error("请先截图框选屏幕区域"));
         }
         let name = self.plugin_name(id)?;
         let image = self.outputs_image(id);
+        if self.is(id, Capability::Textpick)
+            && let Some(original) = engine.text(self, frame)?
+        {
+            return Ok(Outcome::Text(name, original));
+        }
         let mut variation = None;
         let values = if self.configurable(id) {
             let values = match configuration::load(id)? {
                 Some(values) => values,
-                None if image || matches!(id, "st.textpick" | "st.translate") => {
+                None if image
+                    || self.is(id, Capability::Textpick)
+                    || self.is(id, Capability::Translate) =>
+                {
                     configuration::Values::new()
                 }
                 None => return self.open_editor(id),
             };
             // Keep the capture open and ask for setup before OCR or a network request.
             // Local services may not require an API key.
-            if id == "st.translate"
-                && ["base_url", "model"]
-                    .iter()
-                    .any(|key| values.get(*key).is_none_or(|v| v.trim().is_empty()))
-            {
+            if self.is(id, Capability::Translate) && self.schema(id)?.prepare(&values).is_err() {
                 return Ok(Outcome::TranslationSetup);
             }
-            if id == "st.translate" {
+            if self.is(id, Capability::Translate) {
                 // Use the same local OCR and two-pane workflow as F7. Never
                 // re-run OCR after a translation error or send the image.
                 let source = match engine.text(self, frame)? {
@@ -806,11 +930,6 @@ impl Manager {
                     None => crate::ocr::recognize(frame)?,
                 };
                 return Ok(Outcome::Text(name, source));
-            }
-            if id == "st.textpick"
-                && let Some(original) = engine.text(self, frame)?
-            {
-                return Ok(Outcome::Text(name, original));
             }
             let schema = self.schema(id)?;
             let mut prepared = schema.prepare(&values)?;
@@ -848,8 +967,8 @@ impl Manager {
         frame: &Frame,
         values: &configuration::Values,
     ) -> Result<Frame> {
-        if id == WATERMARK {
-            return self.apply_watermark(frame, values);
+        if self.is(id, Capability::Watermark) {
+            return self.apply_watermark(id, frame, values);
         }
         let raw = self.invoke_image(id, frame, values)?;
         let protocol::Reply::Image(bytes, format) = protocol::parse(&raw)? else {
@@ -900,6 +1019,7 @@ impl Manager {
                 if imports::key(&id).is_some() {
                     let msg = format!("已卸载本地扩展 {}", m.name);
                     imports::remove(dir, m)?;
+                    self.icons.remove(&id);
                     self.installed.remove(&id);
                     return Ok(Outcome::Updated(self, msg));
                 }

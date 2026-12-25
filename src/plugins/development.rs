@@ -20,6 +20,7 @@ struct Config {
 #[serde(deny_unknown_fields)]
 pub(super) struct Plugin {
     pub(super) id: String,
+    capability: super::Capability,
     pub(super) name: String,
     description: String,
     version: Version,
@@ -59,15 +60,16 @@ impl Manager {
             if p.api_version != 3 {
                 return Err(error("开发插件必须声明 api_version = 3"));
             }
-            if !package::valid_contract(
-                &p.id,
+            if !p.capability.valid(
                 p.profile().category,
                 p.mode.as_deref().unwrap_or("once"),
-                p.input.as_deref().unwrap_or(if p.id == "st.translate" {
-                    "text"
-                } else {
-                    "image"
-                }),
+                p.input
+                    .as_deref()
+                    .unwrap_or(if p.capability == super::Capability::Translate {
+                        "text"
+                    } else {
+                        "image"
+                    }),
                 p.output.as_deref().unwrap_or("text"),
                 &p.permissions,
             ) {
@@ -87,10 +89,10 @@ impl Manager {
                     &bytes,
                     p.output.as_deref() == Some("image"),
                 )?;
-                super::interactive::check_settings(&p.id, &schema)?;
+                p.capability.schema(&schema)?;
                 p.schema = Some(bytes);
             }
-            if p.id == "st.translate" && p.schema.is_none() {
+            if p.capability == super::Capability::Translate && p.schema.is_none() {
                 return Err(error("翻译插件缺少配置清单"));
             }
             if plugins.contains_key(&p.id) {
@@ -114,6 +116,8 @@ impl Manager {
 impl Plugin {
     pub(super) fn profile(&self) -> super::Profile {
         super::Profile {
+            capability: self.capability,
+            image_output: self.output.as_deref() == Some("image"),
             category: self.category.unwrap_or(super::Category::Extension),
             icon: self.icon.unwrap_or(super::Icon::Extension),
             default_enabled: self.default_enabled.unwrap_or(true),
@@ -192,6 +196,7 @@ impl Catalog {
             command,
             data,
             self.plugins[id].output.as_deref() == Some("image"),
+            self.plugins[id].capability,
         )
     }
 }

@@ -123,10 +123,10 @@ impl Manager {
         Worker::start(cmd, Some(dir))
     }
 
-    pub(super) fn watermark_request(&self, data: Vec<u8>) -> Result<Vec<u8>> {
+    pub(super) fn watermark_request(&self, id: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         // Retain the existing restricted-token broker for an elevated ST.
-        if crate::admin::elevated() {
-            return self.invoke(WATERMARK, data);
+        if id != WATERMARK || crate::admin::elevated() {
+            return self.invoke(id, data);
         }
         let mut slot = self.layers.session.0.lock().unwrap();
         let mut job = data;
@@ -212,13 +212,13 @@ fn idle_worker_exits_and_restarts() -> Result<()> {
             .child
             .clone()
     };
-    let marked = manager.apply_watermark(&src, &values)?;
+    let marked = manager.apply_watermark(WATERMARK, &src, &values)?;
     let first = worker();
-    manager.extract_watermark(&marked)?;
+    manager.extract_watermark(WATERMARK, &marked)?;
     assert!(Arc::ptr_eq(&first, &worker()));
     std::thread::sleep(IDLE + Duration::from_secs(1));
     assert!(first.lock().unwrap().try_wait()?.is_some());
-    manager.extract_watermark(&marked)?;
+    manager.extract_watermark(WATERMARK, &marked)?;
     assert!(!Arc::ptr_eq(&first, &worker()));
     Ok(())
 }

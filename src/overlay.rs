@@ -80,6 +80,7 @@ struct OverlayState {
     appearance: std::cell::Cell<Appearance>,
     actions: RefCell<std::rc::Rc<Actions>>,
     plugin: RefCell<Option<String>>,
+    armed: RefCell<Option<String>>,
     text_pick: RefCell<Option<textpick::Pick>>,
     presentation: Option<bool>,
     layer: Option<crate::pin::Surface>,
@@ -184,6 +185,39 @@ impl Overlay {
         }
     }
 
+    // RegisterHotKey consumes the ordinary keydown. Give an explicit
+    // capture binding priority while the screenshot surface has focus.
+    pub fn capture_hotkey(&self, message: &MSG) -> bool {
+        if message.message != WM_HOTKEY || unsafe { GetForegroundWindow() } != self.hwnd {
+            return false;
+        }
+        let state = unsafe { self.state.as_ref() };
+        let key = crate::settings::Hotkey {
+            key: (message.lParam.0 as u32) >> 16,
+            modifiers: HOT_KEY_MODIFIERS(message.lParam.0 as u32 & 0xffff) | MOD_NOREPEAT,
+        };
+        state.bound_shortcut(key, false)
+    }
+
+    pub fn activate_extension(&self, id: &str) {
+        let state = unsafe { self.state.as_ref() };
+        if state.picking()
+            || state.text_pick.borrow().is_some()
+            || state.presentation.is_some()
+            || state.editor.borrow().text_draft().is_some()
+        {
+            return;
+        }
+        let action = state.actions.borrow().plugin_action(id);
+        if let Some(action) = action {
+            state.activate(action);
+            state.repaint();
+        }
+    }
+    pub fn arm(&self, id: String) {
+        let state = unsafe { self.state.as_ref() };
+        state.armed.replace(Some(id));
+    }
     pub fn take_plugin(&self) -> Option<String> {
         unsafe { self.state.as_ref() }.plugin.take()
     }
@@ -304,6 +338,7 @@ impl Overlay {
                 appearance: Default::default(),
                 actions: RefCell::new(Actions::new(Default::default(), presentation).into()),
                 plugin: RefCell::default(),
+                armed: RefCell::default(),
                 text_pick: RefCell::default(),
                 presentation,
                 layer,
@@ -465,7 +500,53 @@ fn canvas_frame(transparent: bool, image: Option<Frame>) -> Result<(Frame, Regio
     ))
 }
 
+fn pressed_key(wparam: WPARAM) -> crate::settings::Hotkey {
+    unsafe {
+        let mut modifiers = MOD_NOREPEAT;
+        for (vk, flag) in [
+            (VK_CONTROL, MOD_CONTROL),
+            (VK_SHIFT, MOD_SHIFT),
+            (VK_MENU, MOD_ALT),
+            (VK_LWIN, MOD_WIN),
+            (VK_RWIN, MOD_WIN),
+        ] {
+            if GetKeyState(vk.0 as i32) < 0 {
+                modifiers |= flag;
+            }
+        }
+        crate::settings::Hotkey {
+            modifiers,
+            key: wparam.0 as u32,
+        }
+    }
+}
+
 impl OverlayState {
+    fn bound_shortcut(&self, key: crate::settings::Hotkey, repeat: bool) -> bool {
+        if self.picking()
+            || self.presentation.is_some()
+            || self.editor.borrow().text_draft().is_some()
+            || unsafe { GetCapture() } == self.hwnd
+        {
+            return false;
+        }
+        let action = self.actions.borrow().bound(key);
+        let Some(action) = action else {
+            return false;
+        };
+        if self.text_pick.borrow().is_some() {
+            if !repeat && matches!(action,Action::Plugin(i) if self.actions.borrow().is_pick(i)) {
+                self.pick_message(WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+            }
+            return true;
+        }
+        if !repeat {
+            self.activate(action);
+            self.repaint();
+        }
+        true
+    }
+
     fn can_refine(&self) -> bool {
         self.presentation.is_none()
             && matches!(self.selection.borrow().mode, SelectionMode::Hover)
@@ -833,12 +914,12 @@ impl OverlayState {
                     &self.regions,
                     &selection,
                     previous,
-                    self.actions.borrow().text_pick(),
+                    self.actions.borrow().default_pick_hint(),
                 ) != hints::placement(
                     &self.regions,
                     &selection,
                     Some(point),
-                    self.actions.borrow().text_pick(),
+                    self.actions.borrow().default_pick_hint(),
                 ))
     }
 
@@ -861,6 +942,11 @@ impl OverlayState {
             editor.commit();
         }
         selection.release(&self.regions, point);
+        if selection.locked().is_some()
+            && let Some(id) = self.armed.take()
+        {
+            return self.actions.borrow().plugin_action(&id);
+        }
         None
     }
 
@@ -896,7 +982,7 @@ impl OverlayState {
                     self.activate(action);
                 }
             }
-            VK_F6 | VK_F7 | VK_F8 | VK_F9 => return false,
+            VK_F7 => return false,
             _ if control && matches!(key, VK_C | VK_S | VK_B | VK_Z | VK_Y) => return false,
             _ => {}
         }
@@ -921,9 +1007,11 @@ impl OverlayState {
         }
         self.editor.borrow_mut().more = None;
         if let Action::Plugin(index) = action
-            && actions.plugin_id(index) == Some("st.textpick")
+            && actions.is_pick(index)
         {
             self.editor.borrow_mut().commit();
+            self.plugin
+                .replace(actions.plugin_id(index).map(str::to_owned));
             self.finish(TEXT_PICK);
             return;
         }
@@ -1815,6 +1903,11 @@ unsafe extern "system" fn window_proc(
         }
 
         let taking_text = overlay.text_pick.borrow().is_some();
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && overlay.bound_shortcut(pressed_key(wparam), lparam.0 & (1 << 30) != 0)
+        {
+            return LRESULT(0);
+        }
         if taking_text && overlay.pick_message(message, wparam, lparam) {
             return LRESULT(1);
         }
@@ -1966,32 +2059,8 @@ unsafe extern "system" fn window_proc(
                     overlay.activate(Action::Copy);
                 } else if control && key == u16::from(b'S') {
                     overlay.activate(Action::Save);
-                } else if key == VK_F6.0
-                    && !text_active
-                    && !repeat
-                    && overlay.presentation.is_none()
-                    && GetCapture() != hwnd
-                    && overlay.actions.borrow().text_pick()
-                {
-                    overlay.editor.borrow_mut().more = None;
-                    overlay.finish(TEXT_PICK);
                 } else if key == VK_F7.0 && !text_active {
                     overlay.activate(Action::Recognize);
-                } else if (key == VK_F8.0 || key == VK_F9.0)
-                    && !text_active
-                    && !repeat
-                    && overlay.presentation.is_none()
-                    && GetCapture() != hwnd
-                {
-                    let id = if key == VK_F9.0 {
-                        "st.recording"
-                    } else {
-                        "st.scroll"
-                    };
-                    let action = overlay.actions.borrow().plugin_action(id);
-                    if let Some(action) = action {
-                        overlay.activate(action);
-                    }
                 } else if key == u16::from(b'B')
                     && control
                     && !text_active
@@ -2224,7 +2293,12 @@ impl Renderer {
         );
         let hints =
             if presentation.is_none() && editor.draft.is_none() && editor.object_drag.is_none() {
-                hints::placement(regions, selection, editor.pointer, actions.text_pick())
+                hints::placement(
+                    regions,
+                    selection,
+                    editor.pointer,
+                    actions.default_pick_hint(),
+                )
             } else {
                 None
             };
@@ -3463,6 +3537,9 @@ mod tests {
                 ("st.watermark", "水印"),
             ]
             .map(|(id, name)| crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture(id),
+                bitmap: None,
+                key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: name.into(),
                 icon: crate::plugins::Profile::fixture(id).icon,
@@ -3526,6 +3603,9 @@ mod tests {
         let state = unsafe { overlay.state.as_ref() };
         let plugins = ["st.recording", "st.watermark"]
             .map(|id| crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture(id),
+                bitmap: None,
+                key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: id.into(),
                 icon: crate::plugins::Icon::Extension,
@@ -3645,6 +3725,9 @@ mod tests {
             overlay.set_extensions(
                 &Default::default(),
                 vec![crate::plugins::Shortcut {
+                    capability: crate::plugins::Capability::fixture(id),
+                    bitmap: None,
+                    key: crate::settings::Settings::default().binding(id).capture,
                     icon: crate::plugins::Icon::Extension,
                     id: id.into(),
                     name: id.into(),
@@ -3690,6 +3773,11 @@ mod tests {
         overlay.set_extensions(
             &Default::default(),
             vec![crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture("st.textpick"),
+                bitmap: None,
+                key: crate::settings::Settings::default()
+                    .binding("st.textpick")
+                    .capture,
                 icon: crate::plugins::Profile::fixture("st.textpick").icon,
                 id: "st.textpick".into(),
                 name: "截图取词".into(),
@@ -3772,10 +3860,14 @@ mod tests {
         let mut frame = output::decode_image(&std::fs::read(fixture)?, image::ImageFormat::Png)?;
         let overlay = test_overlay(frame.bounds, frame.bounds, frame.bounds)?;
         overlay.set_extensions(&Default::default(), manager.shortcuts(&Default::default()));
-        let (id, _) = overlay.start_text_pick()?;
+        let (id, _) = overlay.start_text_pick("st.textpick")?;
         overlay.text_pick_ready(
             id,
-            manager.text_layout(frame.clone(), manager.recognition(&Default::default())),
+            manager.text_layout(
+                "st.textpick",
+                frame.clone(),
+                manager.recognition(&Default::default()),
+            ),
         );
         let state = unsafe { overlay.state.as_ref() };
         send_mouse(&overlay, WM_LBUTTONDOWN, 107, 100);
@@ -3812,6 +3904,9 @@ mod tests {
             &Default::default(),
             ["st.qrcode", "st.translate", "st.textpick"]
                 .map(|id| crate::plugins::Shortcut {
+                    capability: crate::plugins::Capability::fixture(id),
+                    bitmap: None,
+                    key: crate::settings::Settings::default().binding(id).capture,
                     icon: crate::plugins::Profile::fixture(id).icon,
                     id: id.into(),
                     name: id.into(),
