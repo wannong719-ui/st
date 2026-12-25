@@ -76,7 +76,7 @@ try {
     } finally { $zip.Dispose() }
     $bytes = $zipBytes.ToArray()
     $zipBytes.Dispose()
-    $directory = Join-Path $OutputDirectory 'v3'
+    $directory = Join-Path $OutputDirectory 'v3.4'
     $null = [IO.Directory]::CreateDirectory($directory)
     $indexPath = Join-Path $directory 'index.json'
     $sigPath = Join-Path $directory 'index.sig'
@@ -86,7 +86,7 @@ try {
         $old = [IO.File]::ReadAllBytes($indexPath)
         if (!$rsa.VerifyData($old,[IO.File]::ReadAllBytes($sigPath),'SHA256',[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw '原目录签名无效' }
         $index = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($old)) -AsHashtable
-        if ($index.schema_version -ne 3 -or $index.Count -ne 2 -or @($index.plugins | Where-Object { $_.manifest.api_version -ne 3 }).Count) { throw '目录版本不兼容' }
+        if ($index.schema_version -ne 3 -or $index.Count -ne 2 -or @($index.plugins | Where-Object { $_.manifest.api_version -ne 3 -or !$_.manifest.Contains("capability") }).Count) { throw '目录版本不兼容' }
         $plugins = @($index.plugins | Where-Object { $_.manifest.id -ne $Id })
     }
     $plugins += [ordered]@{manifest=$manifest;sha256=(Get-PluginHash $bytes);size=$bytes.Length}

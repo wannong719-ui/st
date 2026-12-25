@@ -356,7 +356,9 @@ mod tests {
     fn interactive_worker() -> Result<()> {
         let dir = std::path::PathBuf::from(std::env::var_os("ST_PLUGIN_TEST_DIR").unwrap());
         let package = dir.join("recording-0.1.0.stplugin");
-        let manifest = package::metadata(&package)?;
+        let package::Metadata::Current(manifest) = package::metadata(&package)? else {
+            panic!("expected current package")
+        };
         let header = serde_json::to_vec(&manifest).unwrap();
         let bytes = package::read(&package, package::MAX_PACKAGE)?;
         for action in [1, 2] {

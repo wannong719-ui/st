@@ -25,7 +25,7 @@ use windows::{
     core::{Error, PCWSTR, PWSTR, Result, w},
 };
 
-pub fn image_limits() -> image::Limits {
+fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
@@ -56,13 +56,44 @@ pub fn from_image(image: image::DynamicImage) -> Result<Frame> {
     })
 }
 
-pub fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Frame> {
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+// Keep the decoder implementation shared across buffered files, clipboard
+// payloads and plugin replies. File inputs stay streamed and memory inputs borrowed.
+pub(crate) trait ImageSource: io::BufRead + io::Seek {}
+impl<T: io::BufRead + io::Seek> ImageSource for T {}
+
+fn decode(
+    source: &mut dyn ImageSource,
+    format: Option<image::ImageFormat>,
+) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(source);
+    if let Some(format) = format {
+        reader.set_format(format);
+    }
     reader.limits(image_limits());
     reader
         .decode()
         .map_err(|error| Error::new(E_FAIL, error.to_string()))
-        .and_then(from_image)
+}
+
+pub fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Frame> {
+    from_image(decode(&mut io::Cursor::new(bytes), Some(format))?)
+}
+
+pub(crate) fn read_image(
+    path: &Path,
+    format: Option<image::ImageFormat>,
+) -> Result<image::DynamicImage> {
+    let mut reader =
+        image::ImageReader::open(path).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    if let Some(format) = format {
+        reader.set_format(format);
+    } else {
+        reader = reader
+            .with_guessed_format()
+            .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    }
+    let format = reader.format();
+    decode(&mut reader.into_inner(), format)
 }
 
 fn dialog_error(code: u32) -> Error {
@@ -77,44 +108,58 @@ pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
     let Some(path) = open_path(
         owner,
         w!("打开图片"),
-        "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0",
+        w!("图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0"),
     )?
     else {
         return Ok(None);
     };
-    let mut reader = image::ImageReader::open(path)
-        .and_then(|reader| reader.with_guessed_format())
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    reader.limits(image_limits());
-    let decoded = reader
-        .decode()
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    from_image(decoded).map(Some)
+    from_image(read_image(&path, None)?).map(Some)
 }
 
 pub(crate) fn open_plugin(owner: HWND) -> Result<Option<PathBuf>> {
     open_path(
         owner,
         w!("导入本地扩展"),
-        "ST 扩展包 (*.stplugin)\0*.stplugin\0\0",
+        w!("ST 扩展包 (*.stplugin)\0*.stplugin\0"),
     )
 }
 
-fn open_path(owner: HWND, title: PCWSTR, filter: &str) -> Result<Option<PathBuf>> {
-    let mut name = [0u16; 32768];
-    let filter: Vec<u16> = filter.encode_utf16().collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+fn open_path(owner: HWND, title: PCWSTR, filter: PCWSTR) -> Result<Option<PathBuf>> {
+    let dialog = OPENFILENAMEW {
         hwndOwner: owner,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(name.as_mut_ptr()),
-        nMaxFile: name.len() as u32,
         lpstrTitle: title,
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrFilter: filter,
         ..Default::default()
     };
+    Ok(choose_path(dialog, None)?.map(|(path, _)| path))
+}
+
+// A suggested name selects Save As. Both save workflows ask for overwrite
+// confirmation only after resolving the final file extension.
+fn choose_path(
+    mut dialog: OPENFILENAMEW,
+    suggestion: Option<&str>,
+) -> Result<Option<(PathBuf, u32)>> {
+    let mut name = [0u16; 32768];
+    if let Some(text) = suggestion {
+        let capacity = name.len() - 1;
+        for (unit, value) in name[..capacity].iter_mut().zip(text.encode_utf16()) {
+            *unit = value;
+        }
+    } else {
+        dialog.Flags |= OFN_FILEMUSTEXIST;
+    }
+    dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFile = PWSTR(name.as_mut_ptr());
+    dialog.nMaxFile = name.len() as u32;
+    dialog.Flags |= OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     unsafe {
-        if !GetOpenFileNameW(&mut dialog).as_bool() {
+        let accepted = if suggestion.is_some() {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        };
+        if !accepted.as_bool() {
             let code = CommDlgExtendedError();
             if code.0 == 0 {
                 return Ok(None);
@@ -126,7 +171,10 @@ fn open_path(owner: HWND, title: PCWSTR, filter: &str) -> Result<Option<PathBuf>
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
-    Ok(Some(PathBuf::from(OsString::from_wide(&name[..length]))))
+    Ok(Some((
+        PathBuf::from(OsString::from_wide(&name[..length])),
+        dialog.nFilterIndex,
+    )))
 }
 
 pub fn draw_bitmap(
@@ -335,23 +383,15 @@ impl Format {
 }
 
 pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) -> Result<bool> {
-    let mut name = [0u16; 32768];
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let prefix: Vec<u16> = format!("Screenshot-{timestamp}").encode_utf16().collect();
-    name[..prefix.len()].copy_from_slice(&prefix);
-    let filter: Vec<u16> = "PNG 图片 (*.png)\0*.png\0JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0\0"
-        .encode_utf16()
-        .collect();
+    let suggestion = format!("Screenshot-{timestamp}");
     let initial: Vec<u16> = directory.encode_utf16().chain(Some(0)).collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+    let dialog = OPENFILENAMEW {
         hwndOwner: owner,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(name.as_mut_ptr()),
-        nMaxFile: name.len() as u32,
+        lpstrFilter: w!("PNG 图片 (*.png)\0*.png\0JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0"),
         lpstrTitle: w!("保存截图"),
         nFilterIndex: default.index(),
         lpstrInitialDir: if directory.is_empty() {
@@ -359,30 +399,18 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
         } else {
             PCWSTR(initial.as_ptr())
         },
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
-    unsafe {
-        if !GetSaveFileNameW(&mut dialog).as_bool() {
-            let code = CommDlgExtendedError();
-            if code.0 == 0 {
-                return Ok(false);
-            }
-            return Err(dialog_error(code.0));
-        }
-    }
-    let length = name
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(name.len());
-    let mut path = PathBuf::from(OsString::from_wide(&name[..length]));
+    let Some((mut path, index)) = choose_path(dialog, Some(&suggestion))? else {
+        return Ok(false);
+    };
     let explicit = path
         .extension()
         .and_then(|value| value.to_str())
         .and_then(Format::from_extension);
     let output = explicit.unwrap_or_else(|| {
         Format::ALL
-            .get(dialog.nFilterIndex.saturating_sub(1) as usize)
+            .get(index.saturating_sub(1) as usize)
             .copied()
             .unwrap_or(default)
     });
@@ -398,57 +426,20 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
 }
 
 pub fn save_text(owner: HWND, text: &str) -> Result<bool> {
-    save_bytes(
-        owner,
-        text.as_bytes(),
-        w!("保存文字识别结果"),
-        "OCR-result.txt",
-        "文本文件 (*.txt)\0*.txt\0\0",
-        w!("txt"),
-    )
-}
-
-fn save_bytes(
-    owner: HWND,
-    bytes: &[u8],
-    title: PCWSTR,
-    suggestion: &str,
-    filter: &str,
-    extension: PCWSTR,
-) -> Result<bool> {
-    let mut name = [0u16; 32768];
-    let suggestion: Vec<u16> = suggestion.encode_utf16().collect();
-    name[..suggestion.len()].copy_from_slice(&suggestion);
-    let filter: Vec<u16> = filter.encode_utf16().collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+    let dialog = OPENFILENAMEW {
         hwndOwner: owner,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(name.as_mut_ptr()),
-        nMaxFile: name.len() as u32,
-        lpstrTitle: title,
-        lpstrDefExt: extension,
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrTitle: w!("保存文字识别结果"),
+        lpstrFilter: w!("文本文件 (*.txt)\0*.txt\0"),
+        lpstrDefExt: w!("txt"),
         ..Default::default()
     };
-    unsafe {
-        if !GetSaveFileNameW(&mut dialog).as_bool() {
-            let error = CommDlgExtendedError();
-            if error.0 == 0 {
-                return Ok(false);
-            }
-            return Err(dialog_error(error.0));
-        }
-    }
-    let count = name
-        .iter()
-        .position(|&value| value == 0)
-        .unwrap_or(name.len());
-    let path = PathBuf::from(OsString::from_wide(&name[..count]));
+    let Some((path, _)) = choose_path(dialog, Some("OCR-result.txt"))? else {
+        return Ok(false);
+    };
     if !confirm_overwrite(owner, &path)? {
         return Ok(false);
     }
-    write_image(&path, bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    write_image(&path, text.as_bytes()).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     Ok(true)
 }
 
@@ -572,6 +563,48 @@ fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::annotation::{Style, Tool};
+
+    #[test]
+    fn file_and_memory_decoders_agree_even_with_misleading_suffixes() -> Result<()> {
+        use image::ImageFormat::*;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("图片.dat");
+        let sample = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(13, 17, |x, y| {
+            image::Rgb([x as u8, y as u8, 213])
+        }));
+        for kind in [Png, Jpeg, Bmp] {
+            sample.save_with_format(&path, kind).unwrap();
+            let bytes = fs::read(&path)?;
+            let expected = image::load_from_memory_with_format(&bytes, kind).unwrap();
+            assert_eq!(read_image(&path, None)?, expected);
+            assert_eq!(read_image(&path, Some(kind))?, expected);
+            assert_eq!(
+                decode_image(&bytes, kind)?.pixels,
+                from_image(expected)?.pixels
+            );
+            let wrong = if kind == Png { Jpeg } else { Png };
+            assert!(read_image(&path, Some(wrong)).is_err());
+            assert!(decode_image(&bytes, wrong).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_and_memory_decoders_enforce_dimension_limits() -> Result<()> {
+        use image::ImageFormat::*;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("oversize.bmp");
+        for kind in [Png, Bmp] {
+            for (width, height) in [(16385, 1), (1, 16385)] {
+                image::DynamicImage::new_rgb8(width, height)
+                    .save_with_format(&path, kind)
+                    .unwrap();
+                assert!(read_image(&path, None).is_err());
+                assert!(decode_image(&fs::read(&path)?, kind).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn noisy_png_stays_close_to_raw_size_and_roundtrips() -> Result<()> {

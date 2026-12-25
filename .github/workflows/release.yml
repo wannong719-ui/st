@@ -119,9 +119,6 @@ jobs:
           cargo +stable clippy --release --locked --all-targets -- -D warnings
           cargo +stable test --release --locked
           cargo +stable check --release --locked --all-features --all-targets
-          if (Test-Path plugin-kit/qrcode/Cargo.toml) {
-            cargo +stable test --release --manifest-path plugin-kit/qrcode/Cargo.toml --locked
-          }
           cargo +stable build --release --locked
           $file = if ($env:ST_RELEASE_TAG) { 'st.exe' } else { 'st-beta.exe' }
           $info = (Get-Item 'target/release/st.exe').VersionInfo

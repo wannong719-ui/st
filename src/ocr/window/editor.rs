@@ -4,7 +4,6 @@ use crate::Pending;
 use crate::plugins::{
     Manager,
     configuration::{self, ChoiceDisplay, Editor, Kind, MAX_FIELDS, Values},
-    image_tools,
 };
 use windows::Win32::Foundation::E_FAIL;
 
@@ -97,7 +96,9 @@ impl ImageEditor {
     }
 
     fn can_reveal(&self) -> bool {
-        image_tools(&self.editor.id).is_some_and(|tools| tools.can_reveal(&self.values.borrow()))
+        self.manager
+            .tools(&self.editor.id)
+            .is_some_and(|tools| tools.can_reveal(&self.values.borrow()))
     }
 
     pub(super) fn controls(&self) -> Vec<(usize, &str)> {
@@ -119,7 +120,7 @@ impl ImageEditor {
             controls.push((BASE + i, f.label.as_str()));
         }
         controls.push((DEFAULT, "设为默认"));
-        if let Some(tools) = image_tools(&self.editor.id) {
+        if let Some(tools) = self.manager.tools(&self.editor.id) {
             controls.push((EXTRACT, tools.extract));
             controls.push((REVEAL, tools.reveal));
         }
@@ -172,7 +173,7 @@ impl ImageEditor {
     ) -> Result<()> {
         let left = w - WIDTH;
         place(DEFAULT, 16, h - 55, 112, 38)?;
-        if image_tools(&self.editor.id).is_some() {
+        if self.manager.tools(&self.editor.id).is_some() {
             place(EXTRACT, 138, h - 55, 144, 38)?;
             place(
                 REVEAL,
@@ -268,7 +269,7 @@ impl ImageEditor {
                 false,
             );
             c.text(
-                match (id, image_tools(&self.editor.id)) {
+                match (id, self.manager.tools(&self.editor.id)) {
                     (EXTRACT, Some(tools)) => tools.extract,
                     (REVEAL, Some(_)) if active => "返回实际效果",
                     (REVEAL, Some(tools)) => tools.reveal,
@@ -375,7 +376,7 @@ impl ImageEditor {
                     match reply {
                         Ok(rendered) => {
                             self.result.replace(Some(rendered));
-                            let hint = match image_tools(&self.editor.id) {
+                            let hint = match self.manager.tools(&self.editor.id) {
                                 Some(tools) if self.reveal.get() => tools.preview_hint,
                                 Some(tools) if self.can_reveal() => tools.hint,
                                 _ => "仅应用于当前图片",
@@ -457,7 +458,7 @@ impl ImageEditor {
         if code != 0 {
             return Ok(());
         }
-        if let Some(tools) = image_tools(&self.editor.id) {
+        if let Some(tools) = self.manager.tools(&self.editor.id) {
             if id == REVEAL && self.can_reveal() {
                 self.reveal.set(!self.reveal.get());
                 unsafe {
@@ -476,7 +477,10 @@ impl ImageEditor {
             if id == EXTRACT {
                 let source = state.view.image.clone().unwrap();
                 crate::HOST_EVENTS.with_borrow_mut(|q| {
-                    q.push_back(crate::HostEvent::ExtractImage(tools.id, source))
+                    q.push_back(crate::HostEvent::ExtractImage(
+                        self.editor.id.clone(),
+                        source,
+                    ))
                 });
                 return Ok(());
             }
@@ -585,7 +589,7 @@ fn edit_watermark_in_place() -> Result<()> {
             SetWindowTextW(child(INPUT), w!("第一次"))?;
             mark.tick(&state, hwnd)?;
             SetWindowTextW(child(INPUT), w!("内部资料"))?;
-            SetWindowTextW(child(INPUT + 6), w!("32"))?;
+            SetWindowTextW(child(INPUT + 5), w!("32"))?;
             if mark.values.borrow()["hidden"] == "false" {
                 click(BASE + 1);
             }
@@ -598,15 +602,15 @@ fn edit_watermark_in_place() -> Result<()> {
             );
             let image = mark.output().unwrap();
             let crate::plugins::Outcome::Image(_, mask, None) =
-                manager.extract_watermark(&image)?
+                manager.extract_watermark(WATERMARK, &image)?
             else {
                 panic!()
             };
             assert_eq!((mask.width, mask.height), (source.width, source.height));
             assert!(mask.pixels.as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
             let shown = |id| GetWindowLongW(child(id), GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
-            assert!(shown(REVEAL) && shown(INPUT + 6) && shown(BASE + 3) && shown(BASE + 5));
-            assert!(!shown(BASE + 7) && !shown(BASE + 8));
+            assert!(shown(REVEAL) && shown(INPUT + 5) && shown(BASE + 2) && shown(BASE + 4));
+            assert!(!shown(BASE + 6) && !shown(BASE + 7));
             assert!(Arc::ptr_eq(&image, &mark.display().unwrap()));
             super::tests::export_result(hwnd, "watermark-editor", light, "-hidden")?;
             click(REVEAL);
@@ -620,23 +624,27 @@ fn edit_watermark_in_place() -> Result<()> {
             assert_eq!(source.pixels, state.view.image.as_ref().unwrap().pixels);
             if light {
                 assert!(configuration::load(WATERMARK)?.is_none());
-                assert!(GetDlgItem(Some(hwnd), (BASE + 2) as i32).is_err());
-                let mut defaults = mark.editor.values.clone();
-                defaults.insert("auto".into(), "true".into());
-                configuration::save(WATERMARK, defaults)?;
                 click(DEFAULT);
-                assert_eq!(configuration::load(WATERMARK)?.unwrap()["auto"], "true");
+                assert!(
+                    !configuration::load(WATERMARK)?
+                        .unwrap()
+                        .contains_key("auto")
+                );
                 assert_eq!(configuration::load(WATERMARK)?.unwrap()["text"], "内部资料");
             }
             click(EXTRACT);
             assert!(
-                matches!(crate::HOST_EVENTS.with_borrow_mut(|q|q.pop_front()),Some(crate::HostEvent::ExtractImage(WATERMARK,frame)) if frame.pixels==source.pixels)
+                matches!(crate::HOST_EVENTS.with_borrow_mut(|q|q.pop_front()),Some(crate::HostEvent::ExtractImage(id,frame)) if id==WATERMARK && frame.pixels==source.pixels)
             );
             click(BASE + 1);
             wait_for_preview(&state, hwnd)?;
             assert!(mark.output().is_some());
-            assert!(!shown(REVEAL) && shown(INPUT + 6) && shown(BASE + 7) && shown(BASE + 8));
-            assert!(manager.extract_watermark(&mark.output().unwrap()).is_err());
+            assert!(!shown(REVEAL) && shown(INPUT + 5) && shown(BASE + 6) && shown(BASE + 7));
+            assert!(
+                manager
+                    .extract_watermark(WATERMARK, &mark.output().unwrap())
+                    .is_err()
+            );
             super::tests::export_result(hwnd, "watermark-editor", light, "")?;
             click(BASE + 1);
             click(REVEAL);

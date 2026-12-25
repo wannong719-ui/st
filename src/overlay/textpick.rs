@@ -202,8 +202,8 @@ impl Overlay {
             .take()
     }
 
-    pub fn start_text_pick(&self) -> Result<(usize, Frame)> {
-        self.start_text_pick_with(|| configuration::load("st.textpick"))
+    pub fn start_text_pick(&self, provider: &str) -> Result<(usize, Frame)> {
+        self.start_text_pick_with(|| configuration::load(provider))
     }
 
     pub(super) fn start_text_pick_with(
@@ -763,7 +763,7 @@ impl OverlayState {
                 WM_KEYDOWN if l.0 & (1 << 30) == 0 => {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) < 0 };
                     action = match VIRTUAL_KEY(key) {
-                        VK_ESCAPE | VK_F6 => Some(Button::Back),
+                        VK_ESCAPE => Some(Button::Back),
                         VK_A if ctrl => Some(Button::All),
                         VK_C if ctrl && shift => Some(Button::Append),
                         VK_C if ctrl => Some(Button::Copy),

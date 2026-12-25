@@ -7,6 +7,7 @@ mod channel;
 mod clipboard;
 mod clipboard_history;
 mod data;
+mod extension_keys;
 mod extensions;
 mod history;
 mod icon;
@@ -117,6 +118,7 @@ enum HostEvent {
     PastePin,
     PinHotkey,
     TranslateSelection,
+    ExtensionHotkey(i32),
     CaptureMode(CaptureMode),
     ShowSettings,
     ShowExtensions,
@@ -141,7 +143,7 @@ enum HostEvent {
     TranslateOcr(ocr::TranslationRequest),
     LocalText(String, String),
     ConfigurePlugin(String),
-    ExtractImage(&'static str, Arc<Frame>),
+    ExtractImage(String, Arc<Frame>),
     RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
     RetryTranslation(ocr::PluginWindow, Arc<Frame>),
     TrayMenu,
@@ -394,6 +396,8 @@ struct App {
     hwnd: HWND,
     tray: NOTIFYICONDATAW,
     hotkey_registered: [bool; settings::HOTKEY_COUNT],
+    extension_keys: extension_keys::Global,
+    armed: Option<String>,
     pending: Option<Pending<CaptureScene>>,
     pending_ocr: Option<OcrJob>,
     plugins: plugins::Manager,
@@ -612,6 +616,13 @@ impl App {
                         .inspect_err(|error| eprintln!("Clipboard history: {error}"))
                         .ok()
                 });
+            let mut extension_keys = extension_keys::Global::default();
+            if let Err(err) = plugins
+                .bindings(&options, true)
+                .and_then(|keys| extension_keys.sync(hwnd, &keys, false))
+            {
+                report_error(Some(hwnd), "扩展快捷键注册失败", &err);
+            }
             let options = Rc::new(RefCell::new(options));
             let pins_restored = pin::restore_all(instance, hwnd, options.clone());
             if let Err(error) = &pins_restored {
@@ -622,6 +633,8 @@ impl App {
                 hwnd,
                 tray,
                 hotkey_registered,
+                extension_keys,
+                armed: None,
                 pending: None,
                 pending_ocr: None,
                 plugins,
@@ -672,6 +685,10 @@ impl App {
                     .settings_window
                     .as_ref()
                     .is_some_and(|window| window.handle_key(&message))
+                    && !self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.capture_hotkey(&message))
                     && !dialogs
                         .into_iter()
                         .flatten()
@@ -708,6 +725,7 @@ impl App {
                                 self.pin_from_clipboard();
                             }
                         }
+                        HostEvent::ExtensionHotkey(slot) => self.extension_hotkey(slot),
                         HostEvent::TranslateSelection => self.translate_selection(),
                         HostEvent::CaptureMode(mode) => self.start_capture_with(mode),
                         HostEvent::ShowSettings => self.show_settings(settings::Page::General),
@@ -741,7 +759,7 @@ impl App {
                         HostEvent::ClipboardCommand { action, window } => {
                             self.clipboard_command(action, window)
                         }
-                        HostEvent::ExtractImage(id, frame) => self.extract_image(id, frame),
+                        HostEvent::ExtractImage(id, frame) => self.extract_image(&id, frame),
                         HostEvent::LocalText(id, text) => {
                             let key = id.clone();
                             if let Err(e) = self.run_plugin_window(
@@ -846,6 +864,28 @@ impl App {
         }
     }
 
+    fn extension_hotkey(&mut self, slot: i32) {
+        let Some(id) = self.extension_keys.resolve(slot) else {
+            return;
+        };
+        if !self.plugins.can_bind(&self.options.borrow(), &id, true)
+            || self.pending_plugin.is_some()
+        {
+            return;
+        }
+        if let Some(overlay) = &self.overlay {
+            overlay.activate_extension(&id);
+        } else if self.plugins.is(&id, plugins::Capability::Translate)
+            || self.plugins.is(&id, plugins::Capability::Text)
+        {
+            self.translate_with(id);
+        } else if self.pending.is_none() && !self.sessions.capturing() {
+            self.start_capture();
+            if self.pending.is_some() {
+                self.armed = Some(id);
+            }
+        }
+    }
     fn start_capture(&mut self) {
         self.start_capture_with(CaptureMode::Region)
     }
@@ -909,6 +949,7 @@ impl App {
             return;
         };
         let result = pending.finish();
+        let armed = self.armed.take();
         match result.and_then(|scene| {
             // The frozen desktop already includes the history panel.
             self.history_window = None;
@@ -923,6 +964,9 @@ impl App {
         }) {
             Ok(overlay) => {
                 self.configure_overlay(&overlay);
+                if let Some(id) = armed {
+                    overlay.arm(id);
+                }
                 self.overlay = Some(overlay);
             }
             Err(error) => report_error(Some(self.hwnd), "截图失败", &error),
@@ -950,14 +994,18 @@ impl App {
                 return;
             };
             let options = self.options.borrow();
-            if self.plugins.can_translate(&options)
-                && let Err(error) = self.picked_translation.show(
-                    self.instance,
-                    self.hwnd,
-                    &text,
-                    options.appearance.light(),
-                )
-            {
+            let Some(provider) = self.plugins.translator(&options) else {
+                drop(options);
+                self.notify("请在扩展管理中选择默认翻译扩展");
+                return;
+            };
+            if let Err(error) = self.picked_translation.show(
+                self.instance,
+                self.hwnd,
+                &text,
+                options.appearance.light(),
+                provider,
+            ) {
                 report_error(Some(self.hwnd), "无法翻译选中文字", &error);
             }
             return;
@@ -967,16 +1015,22 @@ impl App {
                 self.notify("已有插件任务正在运行，请稍后再试");
                 return;
             }
-            match overlay.start_text_pick() {
+            let Some(provider) = overlay.take_plugin().filter(|id| {
+                self.plugins.is(id, plugins::Capability::Textpick)
+                    && self.plugins.enabled(id, &self.options.borrow())
+            }) else {
+                return;
+            };
+            match overlay.start_text_pick(&provider) {
                 Ok((id, frame)) => {
                     let engine = self.plugins.recognition(&self.options.borrow());
                     self.plugin_task(
-                        PluginActivity::Row("st.textpick".into(), "识别中…"),
+                        PluginActivity::Row(provider.clone(), "识别中…"),
                         "正在识别截图文字…",
                         move |manager| {
                             Ok(plugins::Outcome::Layout(
                                 id,
-                                manager.text_layout(frame, engine),
+                                manager.text_layout(&provider, frame, engine),
                             ))
                         },
                     );
@@ -1001,7 +1055,7 @@ impl App {
             .flatten();
         if let Some(id) = plugin
             .as_deref()
-            .filter(|id| plugins::interactive::supports(id))
+            .filter(|id| self.plugins.is(id, plugins::Capability::Interactive))
         {
             let Some(bounds) = overlay.desktop_selection() else {
                 return;
@@ -1033,17 +1087,18 @@ impl App {
                 return Ok(false);
             };
             if matches!(action, COPY_SELECTION | SAVE_SELECTION | PIN_SELECTION)
-                && let Some(effect) = self.plugins.automatic_image(&self.options.borrow())?
+                && let effects = self.plugins.automatic_actions(&self.options.borrow())?
+                && !effects.is_empty()
             {
                 if self.pending_plugin.is_some() {
                     return Err(Error::new(E_FAIL, "正在处理其他插件任务，请稍后再试"));
                 }
                 let original = Arc::new(image);
                 let source = original.clone();
-                let activity = PluginActivity::Row(effect.id.into(), effect.activity);
+                let activity = PluginActivity::Row(effects[0].id.clone(), effects[0].activity);
                 let task = self
                     .spawn_plugin_task(move |manager| {
-                        let output = manager.render_image(effect.id, &source, &effect.values)?;
+                        let output = manager.apply_actions(&effects, &source)?;
                         Ok(plugins::Outcome::Image(String::new(), output, None))
                     })
                     .ok_or_else(|| Error::new(E_FAIL, "无法启动图片处理插件，已取消输出"))?;
@@ -1520,6 +1575,10 @@ impl App {
                 register_startup_hotkeys(self.hwnd, keys)[SELECTION_INDEX];
         }
         self.plugins.update_installed(manager);
+        let keys = self.plugins.bindings(&options, true);
+        if let Err(err) = keys.and_then(|keys| self.extension_keys.sync(self.hwnd, &keys, false)) {
+            self.plugin_status = err.message();
+        }
         if let Some(overlay) = &self.overlay {
             self.configure_overlay(overlay)
         }
@@ -1539,12 +1598,22 @@ impl App {
             if !request.current() {
                 continue;
             }
-            if !self.plugins.can_translate(&self.options.borrow()) {
-                request.complete(Err(Error::new(E_FAIL, "请先在扩展管理中启用 AI 翻译。")));
+            let Some(provider) = request
+                .provider()
+                .or_else(|| self.plugins.translator(&self.options.borrow()))
+                .filter(|id| {
+                    self.plugins.is(id, plugins::Capability::Translate)
+                        && self.plugins.enabled(id, &self.options.borrow())
+                })
+            else {
+                request.complete(Err(Error::new(
+                    E_FAIL,
+                    "请在扩展管理中启用翻译扩展并设为默认。",
+                )));
                 continue;
-            }
+            };
             let manager = self.plugins.clone();
-            let task = request.work().and_then(|work| {
+            let task = request.work(provider.clone()).and_then(|work| {
                 self.plugin_worker(move || work(manager))
                     .map_err(Error::from)
             });
@@ -1552,7 +1621,7 @@ impl App {
                 Ok(task) => {
                     self.pending_plugin = Some(PluginJob {
                         task,
-                        activity: PluginActivity::Row("st.translate".into(), "翻译中…"),
+                        activity: PluginActivity::Row(provider.clone(), "翻译中…"),
                         comparison: Some(request),
                         editor_owner: None,
                     });
@@ -1566,11 +1635,16 @@ impl App {
     }
 
     fn translate_selection(&mut self) {
-        if !self.hotkey_registered[SELECTION_INDEX]
-            || !self.plugins.can_translate(&self.options.borrow())
-        {
+        if !self.hotkey_registered[SELECTION_INDEX] {
             return;
         }
+        let provider = self.plugins.translator(&self.options.borrow());
+        if let Some(provider) = provider {
+            self.translate_with(provider);
+        }
+    }
+
+    fn translate_with(&mut self, provider: String) {
         if self.pending_plugin.is_some() {
             self.notify("已有插件任务正在运行");
             return;
@@ -1578,9 +1652,24 @@ impl App {
         match selection::Progress::start() {
             Ok((progress, request)) => {
                 self.plugin_task(
-                    PluginActivity::Row("st.translate".into(), "翻译中…"),
+                    PluginActivity::Row(provider.clone(), "翻译中…"),
                     "正在翻译选中文字…",
-                    move |m| m.translate_selection(request),
+                    move |m| {
+                        if m.is(&provider, plugins::Capability::Text) {
+                            request
+                                .translate(false, |text, _| {
+                                    let plugins::Outcome::Text(_, result) =
+                                        m.run_text(&provider, text)?
+                                    else {
+                                        return Err(Error::new(E_FAIL, "扩展未返回文字"));
+                                    };
+                                    Ok(result)
+                                })
+                                .map(plugins::Outcome::Selection)
+                        } else {
+                            m.translate_selection(&provider, request)
+                        }
+                    },
                 );
                 if self.pending_plugin.is_some() {
                     self.selection_progress = Some(progress);
@@ -1591,11 +1680,12 @@ impl App {
     }
 
     fn extract_image(&mut self, id: &str, frame: Arc<Frame>) {
-        let Some(tools) = plugins::image_tools(id) else {
+        let provider = id.to_owned();
+        let Some(tools) = self.plugins.tools(id) else {
             return;
         };
         if let Err(e) = self.run_plugin_window(id, tools.progress, None, move |manager| {
-            tools.extract_image(&manager, &frame)
+            manager.extract_watermark(&provider, &frame)
         }) {
             report_error(Some(self.hwnd), "提取失败", &e);
         }
@@ -1616,7 +1706,7 @@ impl App {
                 self.options.clone(),
             );
         }
-        let progress = if id == "st.translate" {
+        let progress = if self.plugins.is(&id, plugins::Capability::Translate) {
             "正在识别选区文字并翻译，请稍候…"
         } else {
             "正在处理图片，请稍候…"
@@ -1664,14 +1754,17 @@ impl App {
         if self.pending_plugin.is_some() {
             return window.needs_setup(Some("已有插件任务正在运行，请稍后点击「重新翻译」。"));
         }
-        if !self.plugins.can_translate(&self.options.borrow()) {
-            return window.needs_setup(Some("请先在扩展管理中启用 AI 翻译，再点击「重新翻译」。"));
-        }
+        let Some(provider) = window.translator().filter(|id| {
+            self.plugins.is(id, plugins::Capability::Translate)
+                && self.plugins.enabled(id, &self.options.borrow())
+        }) else {
+            return window.needs_setup(Some("请先在扩展管理中启用翻译扩展，再点击「重新翻译」。"));
+        };
         let engine = self.plugins.recognition(&self.options.borrow());
         self.plugin_task(
-            PluginActivity::Row("st.translate".into(), "翻译中…"),
+            PluginActivity::Row(provider.clone(), "翻译中…"),
             "正在识别选区文字并翻译，请稍候…",
-            move |m| m.run("st.translate", &frame, engine),
+            move |m| m.run(&provider, &frame, engine),
         );
         if self.pending_plugin.is_none() {
             return window.needs_setup(Some("翻译任务未能启动，请稍后重试。"));
@@ -1899,6 +1992,7 @@ impl App {
                 if let Some(id) = imported
                     && let Some(panel) = &self.settings_window
                 {
+                    self.sync_settings();
                     panel.show_imported(&id);
                 }
             }
@@ -1916,7 +2010,8 @@ impl App {
             Ok(plugins::Outcome::Editor(editor)) => {
                 drop(window);
                 let from_capture = self.plugins.outputs_image(&editor.id)
-                    || (editor.id == "st.translate" && (!selection || self.overlay.is_some()));
+                    || (self.plugins.is(&editor.id, plugins::Capability::Translate)
+                        && (!selection || self.overlay.is_some()));
                 if from_capture
                     && let Some(panel) = &self.settings_window
                     && panel.editing_plugin()
@@ -2297,7 +2392,7 @@ impl App {
                 return;
             }
             Request::PluginImage(id) => {
-                if id != "st.textpick"
+                if !self.plugins.is(&id, plugins::Capability::Textpick)
                     && !self.plugins.outputs_image(&id)
                     && self.plugins.configurable(&id)
                     && !matches!(plugins::configuration::load(&id), Ok(Some(_)))
@@ -2361,6 +2456,11 @@ impl App {
             change => {
                 let mut updated = self.options.borrow().clone();
                 if let Request::PluginToggle(id, _) = &change {
+                    if self.plugins.is(id, plugins::Capability::Translate)
+                        && updated.translator.is_none()
+                    {
+                        updated.translator = self.plugins.translator(&updated);
+                    }
                     let enabled = self.plugins.enabled(id, &updated);
                     updated.plugins.entry(id.clone()).or_default().enabled = enabled;
                 }
@@ -2392,6 +2492,8 @@ impl App {
     }
 
     fn apply_settings(&mut self, new: settings::Settings) -> Result<()> {
+        self.plugins.bindings(&new, false)?;
+        let globals = self.plugins.bindings(&new, true)?;
         let new_keys = active_keys(&new, &self.plugins)?;
         let old = self.options.borrow().clone();
         if old == new {
@@ -2438,6 +2540,7 @@ impl App {
                     registered[index] = true;
                 }
             }
+            self.extension_keys.sync(self.hwnd, &globals, true)?;
             new.write()
         })();
         if let Err(error) = result {
@@ -2447,6 +2550,9 @@ impl App {
                         let _ = UnregisterHotKey(Some(self.hwnd), id);
                     }
                 }
+            }
+            if let Ok(previous) = self.plugins.bindings(&old, true) {
+                let _ = self.extension_keys.sync(self.hwnd, &previous, false);
             }
             let restored = register_startup_hotkeys(
                 self.hwnd,
@@ -2485,6 +2591,8 @@ impl App {
             overlay.set_appearance(new.appearance);
         }
         if old.extensions != new.extensions
+            || old.bindings != new.bindings
+            || old.translator != new.translator
             || old.plugins != new.plugins
             || old.toolbar_order != new.toolbar_order
         {
@@ -2644,6 +2752,7 @@ impl Drop for App {
         unsafe {
             let _ = RemoveClipboardFormatListener(self.hwnd);
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_CLIPBOARD);
+            self.extension_keys.clear(self.hwnd);
             for (id, registered) in GLOBAL_KEYS.into_iter().zip(self.hotkey_registered) {
                 if registered {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
@@ -2706,6 +2815,9 @@ unsafe extern "system" fn host_proc(
                     return LRESULT(0);
                 }
                 HostEvent::StartCapture
+            }
+            WM_HOTKEY if (0x3000..0xb000).contains(&wparam.0) => {
+                HostEvent::ExtensionHotkey(wparam.0 as i32)
             }
             WM_HOTKEY if wparam.0 == HOTKEY_PIN as usize => HostEvent::PinHotkey,
             WM_HOTKEY if wparam.0 == HOTKEY_HISTORY as usize => HostEvent::ShowHistory,

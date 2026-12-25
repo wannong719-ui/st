@@ -64,7 +64,7 @@ const PIN_IMAGE: usize = 28;
 const IMAGE_SETTINGS: usize = 29;
 const REGENERATE: usize = 30;
 const SHUFFLE: usize = 31;
-const SETUP_MESSAGE: &str = "请先配置 AI 翻译\r\n\r\n点击「去配置」，填写 API 地址和模型，密钥按需填写。\r\n\r\n保存后点击「重新翻译」，无需再次截图。";
+const SETUP_MESSAGE: &str = "请先配置翻译扩展\r\n\r\n点击「去配置」，按扩展说明填写所需选项。\r\n\r\n保存后点击「重新翻译」，无需再次截图。";
 
 const SMALLER: usize = 15;
 const ACTUAL: usize = 16;
@@ -83,6 +83,7 @@ struct ImageActions {
 
 pub struct View {
     text_extensions: Vec<(String, String)>,
+    translator: Option<String>,
     editor: Option<Box<ImageEditor>>,
     actions: Option<ImageActions>,
     pub image_source: Option<(String, Arc<Frame>)>,
@@ -100,6 +101,7 @@ impl View {
         settings: &crate::settings::Settings,
     ) -> Self {
         self.text_extensions = manager.text_extensions(settings);
+        self.translator = manager.translator(settings);
         self
     }
 
@@ -135,13 +137,14 @@ impl View {
             view.image_source = image
                 .filter(|_| manager.configurable(id))
                 .map(|src| (id.to_owned(), src));
-        } else if id == "st.translate" {
+        } else if manager.is(id, crate::plugins::Capability::Translate) {
+            view.translator = Some(id.into());
             view.label = "翻译结果";
             view.image_translation = image.is_some() && manager.configurable(id);
             view.translate = view.image_translation;
             view.image = image;
         } else if let Some(frame) = image
-            && (id == "st.textpick" || manager.is_engine(id))
+            && (manager.is(id, crate::plugins::Capability::Textpick) || manager.is_engine(id))
         {
             return Self::recognition(light, frame, manager.can_translate(settings))
                 .with_text_extensions(manager, settings);
@@ -153,6 +156,7 @@ impl View {
         Self {
             image: None,
             text_extensions: Vec::new(),
+            translator: None,
             actions: None,
             editor: None,
             image_source: None,
@@ -503,6 +507,9 @@ impl PluginWindow {
         create(instance, owner, title, text, view, Phase::Pending, false).map(Self)
     }
 
+    pub(crate) fn translator(&self) -> Option<String> {
+        unsafe { state(self.0) }?.view.translator.clone()
+    }
     pub fn focus(&self) {
         unsafe {
             let _ = ShowWindow(self.0, SW_RESTORE);
@@ -1263,7 +1270,9 @@ impl State {
                 SMALLER | ACTUAL | LARGER | FIT => self.zoom(hwnd, id, None),
                 CONFIGURE if self.phase.get() == Phase::Setup || self.translation.needs_setup() => {
                     crate::HOST_EVENTS.with_borrow_mut(|q| {
-                        q.push_back(crate::HostEvent::ConfigurePlugin("st.translate".into()))
+                        q.push_back(crate::HostEvent::ConfigurePlugin(
+                            self.view.translator.clone().unwrap_or_default(),
+                        ))
                     });
                 }
                 RETRY if self.phase.get() == Phase::Setup => {

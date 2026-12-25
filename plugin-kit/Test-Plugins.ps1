@@ -40,6 +40,16 @@ try {
         $graphics.Dispose()
         $bitmap.Dispose()
     }
+    # Identity only, intentionally no executable. A legacy manifest must never be run.
+    $legacy = [Text.Encoding]::UTF8.GetBytes('{"id":"st.qrcode","name":"QR","api_version":3,"version":"0.9.0","default_enabled":false}')
+    $oldZip = [IO.Compression.ZipFile]::Open("$root/old.stplugin",'Create')
+    try {
+        $entries = @{'manifest.json'=$legacy; 'signature.sig'=Get-PluginSignature $rsa $legacy}
+        foreach ($name in $entries.Keys) {
+            $stream = $oldZip.CreateEntry($name).Open()
+            try { $stream.Write($entries[$name]) } finally { $stream.Dispose() }
+        }
+    } finally { $oldZip.Dispose() }
     foreach ($tag in 'qrcode-v1.0.0','translate-v1.0.0','textpick-v1.0.0','paddleocr-v1.0.0','qrcode-v1.1.0') {
         $release = Get-PluginRelease $tag
         $slug = $release.Slug
@@ -50,7 +60,7 @@ try {
         $null = Merge-PluginCatalog $item $root $rsa $pub
     }
     [IO.File]::WriteAllBytes("$root/catalog-v3.dat", [byte[]](
-        [IO.File]::ReadAllBytes("$root/v3/index.sig") + [IO.File]::ReadAllBytes("$root/v3/index.json")))
+        [IO.File]::ReadAllBytes("$root/v3.4/index.sig") + [IO.File]::ReadAllBytes("$root/v3.4/index.json")))
     foreach ($slug in 'paddleocr-tiny','paddleocr','paddleocr-medium') {
         $release = Get-PluginRelease "$slug-v1.0.0"
         $file = Join-Path $root $release.File
@@ -58,7 +68,9 @@ try {
             $file = New-PluginPackage $release "$plugins/plugins/paddleocr/target/debug/st-$slug.exe" $root $rsa
         }
         $item = Read-PluginPackage $release $file $pub
-        $null = Merge-PluginCatalog $item $root $rsa $pub -Channel 'v3.2'
+        $null = Merge-PluginCatalog $item $root $rsa $pub
+        $null = [IO.Directory]::CreateDirectory("$root/ocr-fixture")
+        Copy-Item "$root/v3.4/index.*" -Destination "$root/ocr-fixture"
     }
     # Test a signed image-producing plugin independently of the text-only v0.6.0 catalog.
     # Test a post-0.1.0 package with plugin-rendered previews.
@@ -74,7 +86,7 @@ try {
     }
     $file = New-PluginPackage $sample "$protocol/target/debug/examples/session.exe" $root $rsa
     $item = Read-PluginPackage $sample $file $pub
-    $null = Merge-PluginCatalog $item $root $rsa $pub -Channel 'v3.3'
+    $null = Merge-PluginCatalog $item $root $rsa $pub
     cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact plugins::worker::tests::interactive_worker --nocapture
     foreach ($test in 'signed_setup_options','signed_interactive','signed_ocr_tiers','signed_watermark_offline','signed_plugin_lifecycle','offline_installed_plugins','signed_ocr_translation') {
         cargo test --locked --manifest-path "$hostDir/Cargo.toml" --target-dir "$base/build" --bin st -- --ignored --exact "plugins::tests::$test" --nocapture

@@ -21,12 +21,14 @@ impl PickedTranslation {
         owner: HWND,
         text: &str,
         light: bool,
+        provider: String,
     ) -> Result<HWND> {
         if text.trim().is_empty() {
             return Err(Error::new(E_FAIL, "请选择有效文字"));
         }
         let hwnd = self.hwnd;
         if let Some(s) = self.window.upgrade()
+            && s.view.translator.as_ref() == Some(&provider)
             && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == Rc::as_ptr(&s) as isize
         {
             if !matches!(s.translation.status.get(), Status::Ready | Status::Pending)
@@ -45,12 +47,13 @@ impl PickedTranslation {
         }
         let view = View {
             translate: true,
+            translator: Some(provider),
             ..View::plain(light)
         };
         let hwnd = create(
             instance,
             owner,
-            "AI 翻译",
+            "取词翻译",
             text,
             view,
             Phase::Ready,
@@ -86,7 +89,7 @@ impl Language {
             .fields
             .iter()
             .find(|f| f.key == key && f.kind == Kind::Choice)
-            .ok_or_else(|| Error::new(E_FAIL, "当前 AI 翻译插件不支持语言选择，请更新插件。"))?;
+            .ok_or_else(|| Error::new(E_FAIL, "当前 翻译扩展不支持语言选择，请更新插件。"))?;
         Ok(Self {
             choices: field.choices.clone(),
             selected: editor.values.get(key).unwrap_or(&field.default).clone(),
@@ -213,7 +216,13 @@ impl TranslationRequest {
         self.owner().is_some()
     }
 
-    pub fn work(&self) -> Result<impl FnOnce(Manager) -> Result<Outcome> + Send + 'static + use<>> {
+    pub fn provider(&self) -> Option<String> {
+        self.owner()?.view.translator.clone()
+    }
+    pub fn work(
+        &self,
+        id: String,
+    ) -> Result<impl FnOnce(Manager) -> Result<Outcome> + Send + 'static + use<>> {
         let state = self
             .owner()
             .ok_or_else(|| Error::new(E_FAIL, "翻译已取消"))?;
@@ -225,8 +234,8 @@ impl TranslationRequest {
             .map(|l| (l.source.selected.clone(), l.target.selected.clone()));
         let text = result_text(self.hwnd)?;
         Ok(move |manager: Manager| match languages {
-            None => manager.open_editor("st.translate"),
-            Some((source, target)) => manager.translate_ocr(&text, source, target),
+            None => manager.open_editor(&id),
+            Some((source, target)) => manager.translate_ocr(&id, &text, source, target),
         })
     }
 
@@ -239,7 +248,7 @@ impl TranslationRequest {
                 if editor.failed {
                     return Err(Error::new(
                         E_FAIL,
-                        "无法读取 AI 翻译配置，请在扩展管理中重新保存。",
+                        "无法读取 翻译配置，请在扩展管理中重新保存。",
                     ));
                 }
                 if editor.schema.fields.iter().any(|field| {

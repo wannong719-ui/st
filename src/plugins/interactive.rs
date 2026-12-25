@@ -20,17 +20,6 @@ use windows::{
     core::{Owned, Result},
 };
 
-pub(crate) fn supports(id: &str) -> bool {
-    matches!(id, "st.recording" | "st.scroll")
-}
-
-pub(super) fn check_settings(id: &str, schema: &configuration::Schema) -> Result<()> {
-    if supports(id) && (schema.test || schema.fields.iter().any(|f| f.fetch)) {
-        return Err(error("交互插件不支持后台测试或获取选项"));
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct Signals {
     command: AtomicU8,
@@ -165,7 +154,7 @@ impl Manager {
         control: Control,
         light: bool,
     ) -> Result<()> {
-        if !supports(id) {
+        if !self.is(id, super::Capability::Interactive) {
             return Err(error("不支持此交互插件"));
         }
         let mut settings = if self.configurable(id) {
@@ -186,6 +175,10 @@ impl Manager {
             });
         }
         let expected = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
+        if super::imports::key(id).is_some() {
+            let (command, _dir) = super::imports::command(expected)?;
+            return run(command, data, &mut |stopped| control.poll(stopped));
+        }
         let user = User::current()?;
         let bytes = user.files(|| {
             package::read(

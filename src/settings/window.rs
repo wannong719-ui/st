@@ -39,6 +39,7 @@ mod changelog;
 mod editor;
 mod paint;
 mod reorder;
+mod shortcuts;
 mod tips;
 use crate::plugins::configuration::{
     self, Action as ConfigAction, ChoiceDisplay, Editor, Kind, MAX_FIELDS, Values,
@@ -94,6 +95,7 @@ const PROMPT_CLOSE: usize = 166;
 const UPDATE_ALL: usize = 167;
 const AUTO_UPDATE: usize = 168;
 const REFRESH_CATALOG: usize = 169;
+const EXTENSION_KEYS: usize = 60;
 const EXTENSIONS_MORE: usize = 59;
 const MENU_IMPORT: usize = 1;
 const MENU_GUIDE: usize = 2;
@@ -157,6 +159,14 @@ pub enum Request {
     History,
     Limit(usize, String),
     Hotkey(usize, String),
+    Binding {
+        id: String,
+        global: bool,
+        value: String,
+        replace: Option<String>,
+    },
+    Translator(String),
+    Automatic(String, i8),
     Defaults,
 }
 
@@ -168,6 +178,32 @@ impl Request {
             Self::Hotkey(..) | Self::Toggle(4 | 3) | Self::Defaults
         );
         match self {
+            Self::Binding {
+                id,
+                global,
+                value,
+                replace,
+            } => {
+                if let Some(old) = replace {
+                    settings.bind(&old, global, String::new());
+                }
+                settings.bind(&id, global, value);
+            }
+            Self::Translator(id) => settings.translator = Some(id),
+            Self::Automatic(id, step) => {
+                if let Some(n) = settings.automatic.iter().position(|x| *x == id) {
+                    if step == 0 {
+                        settings.automatic.remove(n);
+                    } else {
+                        let target = n
+                            .saturating_add_signed(step as isize)
+                            .min(settings.automatic.len() - 1);
+                        settings.automatic.swap(n, target);
+                    }
+                } else if step == 0 {
+                    settings.automatic.push(id);
+                }
+            }
             Self::ToolbarOrder(order) => settings.toolbar_order = order,
             Self::PluginToggle(id, pin) => {
                 let tool = settings.plugins.entry(id).or_default();
@@ -349,10 +385,10 @@ fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     if p.tool.enabled
         && p.local.as_ref().is_none_or(|input| input.file)
         && p.profile.category == Category::Extension
-        && !crate::plugins::interactive::supports(&p.id)
+        && p.profile.capability != crate::plugins::Capability::Interactive
     {
         items.push(Item::new(1, "\u{eb9f}", "从图片运行…"));
-        if let Some(tools) = crate::plugins::image_tools(&p.id) {
+        if let Some(tools) = crate::plugins::image_tools(p.profile.capability) {
             items.push(Item::new(5, "\u{e721}", tools.menu));
         }
     }
@@ -402,6 +438,7 @@ struct State {
     startup: Cell<Option<startup::Status>>,
     usage: Cell<Option<(usize, u64)>>,
     recording: Cell<Option<usize>>,
+    binding: RefCell<Option<(String, bool)>>,
     settings: RefCell<Settings>,
     theme: Cell<Theme>,
     font: Cell<HFONT>,
@@ -410,6 +447,7 @@ struct State {
 
     filter: Cell<i32>,
     plugin_page: Cell<usize>,
+    focus_engine: Cell<Option<usize>>,
     engines: RefCell<Vec<crate::plugins::Row>>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
@@ -533,6 +571,7 @@ impl Window {
                 startup: Cell::default(),
                 usage: Cell::new(None),
                 recording: Cell::new(None),
+                binding: RefCell::default(),
                 settings: RefCell::default(),
                 theme: Cell::new(Theme::new(true)),
                 font: Cell::default(),
@@ -541,6 +580,7 @@ impl Window {
 
                 filter: Cell::new(0),
                 plugin_page: Cell::new(0),
+                focus_engine: Cell::new(None),
                 engines: RefCell::default(),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
@@ -594,6 +634,7 @@ impl Window {
             }
             ids.extend([
                 RESET,
+                EXTENSION_KEYS,
                 DEFAULTS,
                 PREVIOUS,
                 NEXT,
@@ -748,6 +789,18 @@ impl Window {
 
     pub(crate) fn show_imported(&self, id: &str) {
         if self.showing_extensions() && !self.editing_plugin() {
+            let index = self
+                .0
+                .engines
+                .borrow()
+                .iter()
+                .position(|p| p.id.split('@').next() == Some(id));
+            if let Some(i) = index {
+                self.0.page.set(Page::Ocr);
+                self.0.focus_engine.set(Some(i));
+                let _ = self.0.refresh();
+                return;
+            }
             self.0.filter.set(0);
             self.0.plugin_page.set(0);
             unsafe {
@@ -1091,7 +1144,17 @@ impl State {
         }
         let rows: Vec<_> = items
             .iter()
-            .filter(|item| self.page.get() == Page::Extensions && matches(item, filter, &query))
+            .filter(|item| {
+                self.page.get() == Page::Extensions
+                    && (matches(item, filter, &query)
+                        || item.plugin.as_ref().is_some_and(|p| {
+                            let b = self.settings.borrow().binding(&p.id);
+                            matches(item, filter, "")
+                                && [b.capture, b.global]
+                                    .iter()
+                                    .any(|k| !k.is_empty() && k.eq_ignore_ascii_case(query.trim()))
+                        }))
+            })
             .collect();
         let mut client = RECT::default();
         unsafe {
@@ -1330,7 +1393,13 @@ impl State {
                 };
                 name
             };
-            self.send(Request::Hotkey(index, value))?;
+            if index == HOTKEY_COUNT {
+                if let Some((id, global)) = self.binding.take() {
+                    self.finish_binding(id, global, value)?;
+                }
+            } else {
+                self.send(Request::Hotkey(index, value))?;
+            }
             return Ok(true);
         }
         if msg.message == WM_KEYDOWN
@@ -1516,12 +1585,43 @@ impl State {
             1 if p.tool.enabled
                 && p.local.as_ref().is_none_or(|input| input.file)
                 && p.profile.category == Category::Extension
-                && !crate::plugins::interactive::supports(&p.id) =>
+                && p.profile.capability != crate::plugins::Capability::Interactive =>
             {
                 Request::PluginImage(p.id)
             }
-            5 if p.tool.enabled && crate::plugins::image_tools(&p.id).is_some() => {
+            5 if p.tool.enabled && crate::plugins::image_tools(p.profile.capability).is_some() => {
                 Request::ExtractImage(p.id)
+            }
+            6 | 7 if p.installed => return self.record_binding(&p, choice == 7),
+            8 if p.tool.enabled
+                && p.profile.capability == crate::plugins::Capability::Translate =>
+            {
+                Request::Translator(p.id)
+            }
+            9..=11 if p.installed && p.profile.image_output => {
+                if choice == 9
+                    && !self.settings.borrow().automatic.contains(&p.id)
+                    && !crate::popup::dialog::confirm(
+                        self.hwnd,
+                        "开启自动处理？",
+                        &format!(
+                            "复制、保存或贴图前，ST 会将截图交给「{}」处理。扩展可能联网。只对可信扩展开启。",
+                            p.name
+                        ),
+                        "开启",
+                        true,
+                    )
+                {
+                    return Ok(());
+                }
+                Request::Automatic(
+                    p.id,
+                    match choice {
+                        10 => -1,
+                        11 => 1,
+                        _ => 0,
+                    },
+                )
             }
             2 if !dev && p.update => Request::Plugin(Command::Download(p.id)),
             3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
@@ -1642,6 +1742,7 @@ impl State {
         }
         use crate::plugins::Command;
         let request = match id {
+            EXTENSION_KEYS if self.page.get() == Page::Keys => return self.pick_binding(),
             EXTENSIONS_MORE => {
                 if self.page.get() != Page::Extensions || crate::plugins::development() {
                     return Ok(());
@@ -1778,18 +1879,14 @@ impl State {
                     }
                     0 if p.installed => {
                         let dev = crate::plugins::development();
-                        if dev
-                            && (!p.tool.enabled
-                                || p.profile.category == Category::Ocr
-                                || crate::plugins::interactive::supports(&p.id))
-                        {
+                        if dev && (!p.tool.enabled || p.profile.category == Category::Ocr) {
                             return Ok(());
                         }
                         let choice = menu::below(
                             self.hwnd,
                             self.control(n),
                             self.theme.get().light,
-                            plugin_menu(&p, dev),
+                            self.managed_menu(&p, dev),
                         )?;
                         return self.plugin_choice(p, choice, dev);
                     }
@@ -2696,6 +2793,7 @@ mod tests {
         let mut local = rows[1].clone();
         local.profile = crate::plugins::Profile::fixture("example.image-to-text");
         local.local = Some(crate::plugins::imports::Inputs {
+            icon: None,
             screenshot: true,
             file: true,
         });
@@ -3310,9 +3408,9 @@ mod tests {
                 let Some(row) = row else { continue };
                 let button = PLUGIN + i * 3;
                 assert_eq!(visible(CONFIGURE + i), row.configurable);
-                if crate::plugins::interactive::supports(&row.id) {
-                    assert!(!visible(button));
-                    assert!(plugin_menu(row, true).is_empty());
+                if row.profile.capability == crate::plugins::Capability::Interactive {
+                    assert!(visible(button));
+                    assert!(!panel.0.managed_menu(row, true).is_empty());
                     panel.0.plugin_choice(row.clone(), 1, true)?;
                     assert!(panel.next_request().is_none());
                     continue;
@@ -3522,21 +3620,21 @@ mod tests {
                 let selected = |field, option| {
                     control_text(panel.0.control(choice_id(field, option))).ends_with("已选中")
                 };
-                assert!(selected(3, 5) && visible(FIELD + 1) && visible(FIELD + 2));
-                assert!(visible(INPUT + 6) && visible(FIELD + 6));
-                assert_eq!(control_text(panel.0.control(INPUT + 6)), "自动");
+                assert!(selected(2, 5) && visible(FIELD + 1));
+                assert!(visible(INPUT + 5) && visible(FIELD + 5));
+                assert_eq!(control_text(panel.0.control(INPUT + 5)), "自动");
                 preview("settings")?;
-                choose(3, 4)?;
-                assert!(!visible(choice_id(4, 0)));
+                choose(2, 4)?;
+                assert!(!visible(choice_id(3, 0)));
                 preview("center-settings")?;
                 let arrow = |from, key: VIRTUAL_KEY, to| -> Result<()> {
                     assert!(panel.0.key(&MSG {
-                        hwnd: panel.0.control(choice_id(3, from)),
+                        hwnd: panel.0.control(choice_id(2, from)),
                         message: WM_KEYDOWN,
                         wParam: WPARAM(key.0 as usize),
                         ..Default::default()
                     })?);
-                    assert!(selected(3, to));
+                    assert!(selected(2, to));
                     Ok(())
                 };
                 arrow(4, VK_UP, 1)?;
@@ -3545,20 +3643,20 @@ mod tests {
                 arrow(2, VK_DOWN, 5)?;
                 arrow(5, VK_LEFT, 4)?;
                 let mut before = RECT::default();
-                GetWindowRect(panel.0.control(choice_id(3, 7)), &mut before)?;
-                choose(3, 7)?;
+                GetWindowRect(panel.0.control(choice_id(2, 7)), &mut before)?;
+                choose(2, 7)?;
                 let mut after = RECT::default();
-                GetWindowRect(panel.0.control(choice_id(3, 7)), &mut after)?;
+                GetWindowRect(panel.0.control(choice_id(2, 7)), &mut after)?;
                 assert_eq!(before, after);
-                assert!(visible(choice_id(4, 0)));
-                choose(4, 2)?;
+                assert!(visible(choice_id(3, 0)));
+                choose(3, 2)?;
                 panel.0.command(FIELD + 1, 0)?;
-                assert!(visible(choice_id(3, 4)) && visible(choice_id(4, 0)) && visible(INPUT + 6));
-                assert!(!visible(choice_id(7, 0)) && !visible(choice_id(8, 0)));
+                assert!(visible(choice_id(2, 4)) && visible(choice_id(3, 0)) && visible(INPUT + 5));
+                assert!(!visible(choice_id(6, 0)) && !visible(choice_id(7, 0)));
                 preview("hidden")?;
                 panel.0.command(FIELD + 1, 0)?;
-                assert!(visible(choice_id(7, 0)) && visible(choice_id(8, 0)));
-                assert!(selected(4, 2));
+                assert!(visible(choice_id(6, 0)) && visible(choice_id(7, 0)));
+                assert!(selected(3, 2));
                 if std::env::var_os("ST_SETTINGS_PREVIEW").is_some() {
                     let dark = Settings {
                         appearance: Appearance::Dark,
@@ -3570,21 +3668,20 @@ mod tests {
                 }
                 SetWindowTextW(panel.0.control(INPUT), w!("内部资料"))?;
                 for invalid in [w!(""), w!("300")] {
-                    SetWindowTextW(panel.0.control(INPUT + 6), invalid)?;
+                    SetWindowTextW(panel.0.control(INPUT + 5), invalid)?;
                     panel.0.command(SAVE, 0)?;
                     assert!(panel.0.editor.borrow().as_ref().unwrap().failed);
                 }
-                SetWindowTextW(panel.0.control(INPUT + 6), w!("35"))?;
+                SetWindowTextW(panel.0.control(INPUT + 5), w!("35"))?;
                 assert!(panel.0.key(&MSG {
-                    hwnd: panel.0.control(choice_id(5, 0)),
+                    hwnd: panel.0.control(choice_id(4, 0)),
                     message: WM_KEYDOWN,
                     wParam: WPARAM(VK_RIGHT.0 as usize),
                     ..Default::default()
                 })?);
-                assert!(selected(5, 1));
-                choose(7, 4)?;
-                choose(8, 1)?;
-                panel.0.command(FIELD + 2, 0)?;
+                assert!(selected(4, 1));
+                choose(6, 4)?;
+                choose(7, 1)?;
                 panel.0.command(SAVE, 0)?;
                 assert!(panel.0.choice_controls.borrow().is_empty());
                 let values = configuration::load("st.watermark")?.unwrap();
@@ -3596,7 +3693,6 @@ mod tests {
                     ("size", "35"),
                     ("color", "蓝色"),
                     ("opacity", "25%"),
-                    ("auto", "true"),
                     ("hidden", "false"),
                 ] {
                     assert_eq!(values[key], value);
@@ -3607,8 +3703,8 @@ mod tests {
                     panic!()
                 };
                 panel.edit_plugin(editor)?;
-                assert!(selected(3, 7) && selected(4, 2));
-                choose(4, 0)?;
+                assert!(selected(2, 7) && selected(3, 2));
+                choose(3, 0)?;
                 panel.0.command(CANCEL, 0)?;
                 assert!(panel.0.choice_controls.borrow().is_empty());
                 assert_eq!(configuration::load("st.watermark")?.unwrap(), values);
@@ -3700,6 +3796,79 @@ mod tests {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_keys_record_transfer_cancel_and_release() -> Result<()> {
+        let panel = plugin_panel()?;
+        let mut s = Settings::default();
+        let mut row = catalog_rows().remove(2);
+        row.installed = true;
+        row.tool.enabled = true;
+        panel.0.page.set(Page::Keys);
+        panel.sync_with_plugins(&s, None, vec![row.clone()], "")?;
+        assert!(
+            unsafe { GetWindowLongW(panel.0.control(EXTENSION_KEYS), GWL_STYLE) } as u32
+                & WS_VISIBLE.0
+                != 0
+        );
+        for (global, vk) in [
+            (false, VK_F10),
+            (true, VK_F11),
+            (true, VK_ESCAPE),
+            (false, VK_DELETE),
+        ] {
+            panel.0.record_binding(&row, global)?;
+            assert!(panel.0.key(&MSG {
+                message: WM_HOTKEY,
+                lParam: LPARAM((vk.0 as isize) << 16),
+                ..Default::default()
+            })?);
+            if vk == VK_ESCAPE {
+                assert!(panel.next_request().is_none());
+                continue;
+            }
+            panel.next_request().unwrap().update(&mut s)?;
+            panel.sync_with_plugins(&s, None, vec![row.clone()], "")?;
+        }
+        assert_eq!(s.binding(&row.id).capture, "");
+        assert_eq!(s.binding(&row.id).global, "F11");
+        let mut keys = crate::extension_keys::Global::default();
+        let hwnd = panel.hwnd();
+        let chord = super::super::parse_hotkey("Ctrl+Shift+Alt+F23")?.unwrap();
+        let occupied = super::super::parse_hotkey("Ctrl+Shift+Alt+F24")?.unwrap();
+        unsafe {
+            RegisterHotKey(Some(hwnd), 900, occupied.modifiers, occupied.key)?;
+        }
+        keys.sync(hwnd, &[(row.id.clone(), chord)], true)?;
+        assert!(
+            keys.sync(hwnd, &[("second".into(), occupied)], true)
+                .is_err()
+        );
+        assert_eq!(keys.resolve(0x3000), Some(row.id));
+        keys.sync(hwnd, &[("second".into(), chord)], true)?;
+        assert_eq!(keys.resolve(0x3000).as_deref(), Some("second"));
+        keys.clear(hwnd);
+        unsafe {
+            UnregisterHotKey(Some(hwnd), 900)?;
+            RegisterHotKey(Some(hwnd), 901, chord.modifiers, chord.key)?;
+            UnregisterHotKey(Some(hwnd), 901)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_order_moves_and_removes_without_duplicates() -> Result<()> {
+        let mut s = Settings::default();
+        for (id, step) in [("one", 0), ("two", 0), ("two", -1), ("two", -1)] {
+            Request::Automatic(id.into(), step).update(&mut s)?;
+        }
+        assert_eq!(s.automatic, ["two", "one"]);
+        Request::Automatic("two".into(), 1).update(&mut s)?;
+        assert_eq!(s.automatic, ["one", "two"]);
+        s.replace_extension("one", None);
+        assert_eq!(s.automatic, ["two"]);
         Ok(())
     }
 

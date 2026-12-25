@@ -39,7 +39,13 @@ pub fn installed(path: &Path, expected: &Manifest, data: Vec<u8>) -> Result<Vec<
 
 pub(super) fn run_signed(bytes: Vec<u8>, expected: &Manifest, data: Vec<u8>) -> Result<Vec<u8>> {
     let (command, _dir) = signed_command(bytes, expected)?;
-    invoke(&expected.id, command, data, expected.output == "image")
+    invoke(
+        &expected.id,
+        command,
+        data,
+        expected.output == "image",
+        expected.capability,
+    )
 }
 
 pub(super) fn signed_command(
@@ -88,12 +94,22 @@ pub(super) fn text_reply(buf: &[u8]) -> Result<protocol::TextReply> {
     }
 }
 
-pub(super) fn invoke(id: &str, mut cmd: Command, data: Vec<u8>, image: bool) -> Result<Vec<u8>> {
+pub(super) fn invoke(
+    id: &str,
+    mut cmd: Command,
+    data: Vec<u8>,
+    image: bool,
+    cap: super::Capability,
+) -> Result<Vec<u8>> {
     cmd.arg("--st-v3");
     communicate(
         cmd,
         data,
-        timeout(id),
+        if cap == super::Capability::Ocr && super::imports::key(id).is_some() {
+            Duration::from_secs(60)
+        } else {
+            timeout(id)
+        },
         protocol::max_output(image),
         super::imports::key(id).is_some(),
     )

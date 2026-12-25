@@ -1,6 +1,6 @@
 # ST 插件与发布
 
-ST 主程序和官方插件独立发布。ST v0.6.0 只支持 **API v3**。v0.5.5 和更早版本使用原有协议。主程序版本、插件版本和 `api_version` 分别管理，不能只改版本号来迁移旧插件。
+ST 主程序和官方插件独立发布。ST 0.8.0 使用 **API v3**，要求清单明确声明 `capability`。主程序版本、插件版本和 `api_version` 分别管理，不能只改版本号来迁移旧插件。
 
 单独构建 ST 只需要本仓库。联调插件时，请把 `st` 与 [st-plugins](https://github.com/wannong719-ui/st-plugins) 的 v3 源码放在同一父目录。本文命令均从 `st` 根目录执行。
 
@@ -52,7 +52,7 @@ cargo test --locked -- --ignored --exact plugins::tests::watermark_timing --noca
 | `offline_installed_plugins` | 无网络、缓存丢失或损坏时加载四个本地包，读取配置并运行 OCR 和二维码识别 |
 | `signed_ocr_translation` | 翻译设置、手动获取模型、测试连接、输入翻译和语种回传，使用本地模拟服务 |
 
-以上测试使用普通用户权限。管理员工作进程以及真实线上目录需要另行验证。核对旧包时，可将 `ST_OLD_PLUGIN_STORE` 指向仅含四份旧版官方签名包副本的测试目录，文件按 `st.<名称>.stplugin` 命名，再执行下面的只读检查。测试不会启动旧程序。
+以上测试使用普通用户权限。管理员工作进程以及真实线上目录需要另行验证。核对旧包时，可将 `ST_OLD_PLUGIN_STORE` 指向仅含旧版官方签名包副本（至少一个普通扩展）的测试目录，文件按 `st.<名称>.stplugin` 命名，再执行下面的只读检查。测试不会启动旧程序。
 
 ```powershell
 cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_need_replacement
@@ -64,13 +64,23 @@ ST 支持官方签名插件和用户手动确认的本地扩展。开发版另�
 
 ### 本地扩展
 
-请从 [API v3 开发指南](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3) 选择示例，按[清单规范](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/manifest.md)和[消息协议](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)开发。使用插件仓库中的 `examples/New-LocalPlugin.ps1` 打包，无需官方密钥。导入只支持普通权限下的 Windows x64 单次任务。支持截图或图片文件转文字、图片转图片、识别结果中的文字转文字。交互采集、OCR 引擎和官方更新通道不对本地包开放。
+请从 [API v3 开发指南](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3) 选择示例，按[清单规范](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/manifest.md)和[消息协议](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)开发。使用插件仓库中的 `examples/New-LocalPlugin.ps1` 打包，无需官方密钥。本地包要求普通权限、Windows x64 单 EXE，整包和程序各不超过 256 MiB。可选 `icon.png`。导入及升级时确认来源和风险，默认停用。程序可访问文件和网络，没有系统沙箱。第三方自行分发更新，保留 `st.*`、签名和官方目录给官方包。
 
-在两个仓库同级的情况下，从 ST 根目录运行 `./plugin-kit/Test-LocalExtensions.ps1` 可构建并打包三个源码示例，在临时目录验证导入、运行、更新和卸载。只对可信源码运行此测试。
+`capability` 选择功能。`image` 用于图片处理，`text` 用于处理选中文字，`ocr` 提供识别引擎，`textpick` 提供取词，`translate` 提供翻译，`watermark` 支持图层和提取，`interactive` 用于长截图和录屏。输入、输出和入口由[共享校验逻辑](../src/plugins/capability.rs)约束。启用、默认翻译、默认 OCR、快捷键和自动处理顺序由 ST 管理。
+
+在同级目录放置两个仓库后，可从 ST 根目录运行以下命令。只使用可信源码。
+
+```powershell
+./plugin-kit/Test-LocalExtensions.ps1
+./plugin-kit/Test-OpenExtensions.ps1
+./plugin-kit/Build-ExtensionKit.ps1
+```
+
+第一项验证三个基本示例、旧包处理、升级和卸载。第二项用五个独立 ID 测试识别、取词、翻译、交互和水印。识别和翻译使用固定回复，交互示例不采集屏幕。第三项生成包含文档、示例源码和本地打包工具的开发包。
 
 ### 屏幕选区会话
 
-自 v0.7.0 起，`mode = "interactive"` 仅开放给 `st.recording`（F9）和 `st.scroll`（F8）。对应插件启用后，用户可在截图选区中点击工具栏、更多菜单或使用快捷键。ST 关闭截图层后发送物理像素坐标和插件设置，插件负责用户确认、采集提示、控制栏、编码、预览和保存。托盘可停止或取消。宿主不传帧，不接收文件路径。
+`mode = "interactive"` 适用于声明此能力的官方和本地扩展。对应插件启用后，用户可在截图选区中点击工具栏、更多菜单或使用快捷键。ST 关闭截图层后发送物理像素坐标和插件设置，插件负责用户确认、采集提示、控制栏、编码、预览和保存。托盘可停止或取消。宿主不传帧，不接收文件路径。
 
 同一时间只允许一个插件采集屏幕。收到有效的 `stopped` 后即可截图或启动下一次采集，已有预览可独立保存或丢弃。插件应在发送 `stopped` 前释放采集设备，为每次录制使用独立的临时文件，并解除预览窗口的防截屏和置顶。所有会话退出后才允许自动重启。
 
@@ -78,7 +88,7 @@ ST 支持官方签名插件和用户手动确认的本地扩展。开发版另�
 
 ### 单次请求
 
-`mode = "once"` 单次限时 20 秒，高精度 OCR 为 60 秒。没有无参探测、旧参数重试或旧消息解析。
+`mode = "once"` 单次限时 20 秒，本地 OCR 引擎和官方高精度 OCR 为 60 秒。没有无参探测、旧参数重试或旧消息解析。
 
 | 插件 ID | 请求类型 | 主程序接收的结果 |
 | --- | --- | --- |
@@ -93,11 +103,11 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 - 消息头上限为 64 KiB，其中 `settings` 对象最多 32 KiB。图片输入使用 PNG 正文，最多 64 MiB。`layout` 响应的 JSON 正文最多 2 MiB。
 - 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，因此图片插件要求 ST v0.6.1 或以上版本。
-- 图片预览复用同一套编辑器，草稿和导出结果分开保存。水印的排版、临时显示样式和隐藏图案提取由插件负责，主程序只向已授权的水印插件开放自动处理和图层操作。已发布的水印 v0.1.0 使用兼容路径。详见 [v3 图片请求](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)。
+- 图片预览复用同一套编辑器，草稿和导出结果分开保存。水印的排版、临时显示样式和隐藏图案提取由插件负责，主程序只向已授权的水印插件开放自动处理和图层操作。开启自动处理须经用户确认。详见 [v3 图片请求](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)。
 - 所有扩展共用同一套设置表单。按顺序在 `settings.json` 声明字段，ST 自动处理分组、开关并排、菜单、色块、点位网格和条件显示。`max_length`、`integer_range` 和 `require_one` 分别限制文本长度、整数范围和一组开关中至少开启一项。参考 `st-plugins/docs/v3/manifest.md` 和 `st-plugins/plugins/watermark/settings.json`，使用现有控件无需为插件编写新的设置窗口。
 - 本地图片处理插件可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
 - `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
-- 截图翻译先在本机完成 OCR，只把文字和翻译插件自身的配置交给 `st.translate`。用户选择的引擎不可用时使用 Windows OCR。识别失败回退由「图文识别」中的选项控制，翻译请求失败不会触发第二次翻译。
+- 截图翻译先在本机完成 OCR，只把文字和翻译插件自身的配置交给选定的翻译扩展。用户选择的引擎不可用时使用 Windows OCR。识别失败回退由「图文识别」中的选项控制，翻译请求失败不会触发第二次翻译。
 
 主程序的实现见[消息编解码](../src/plugins/protocol.rs)、[包校验](../src/plugins/package.rs)、[进程调用](../src/plugins/runtime.rs)和[普通权限工作进程](../src/plugins/worker.rs)。完整协议和示例在同级仓库的 `docs/v3/` 和 `examples/`。
 
@@ -118,15 +128,15 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 ### 升级与离线加载
 
-- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.3/index.json` 和 `v3.3/index.sig`。仅当签名文件返回 HTTP 404 时依次回退到 `v3.2/`、`v3.1/`。每次只使用同一目录的一对文件。高精度 OCR 的签名包和 EXE 上限为 192 MiB，其余插件仍为 64 MiB。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
+- 进入「扩展管理」或「图文识别」时，ST 从 `st-plugins` 的 `catalog` 分支读取 `v3.4/index.json` 和 `v3.4/index.sig`。只切换镜像，不回退旧目录。每次只使用同一目录的一对文件。高精度 OCR 的签名包和 EXE 上限为 192 MiB，其余官方插件仍为 64 MiB。目录只接受 `schema_version: 3` 和一个 `plugins` 数组。混入其他协议、重复 ID 或签名无效时拒绝本次刷新。
 - 宿主只读取旧签名包的清单，不运行旧代码。同 ID、同类别且版本更高的兼容包可通过单项更新、全部更新或已开启的自动更新安装。保留原有排序、开关和引擎选择。
 - 仓库不可用、插件下架或缓存损坏时，ST 仍从本地签名包加载兼容插件。AI 翻译仍需连接用户配置的服务。
 
-### 首次发布 v3
+### 首次发布 0.8.0
 
-1. 在 `st-plugins` 中为四个插件分配新版本，将 `release/plugins.json` 的 `min_st_version` 设置为首次支持 v3 的 ST 正式版版本号。保留已有正式版标签、附件和旧目录。
+1. 在 `st-plugins` 中为九个官方包分配新版本，将 `release/plugins.json` 的 `min_st_version` 设置为`0.8.0`。保留已有正式版标签、附件和旧目录。
 2. 运行上述联调和插件仓库的 `release/Test-Release.ps1`，核对签名目录、清单、包摘要和兼容版本。发布流程见 [st-plugins 维护说明](https://github.com/wannong719-ui/st-plugins#维护与发布)。
-3. 在发布主程序前，用匹配版本的宿主验证四个包均可下载、安装和运行。分别检查普通与管理员模式、旧包替换、离线重启及 v3 包之间的回退。
+3. 在发布主程序前，用匹配版本的宿主验证九个包均可下载、安装和运行。分别检查普通与管理员模式、旧包替换、离线重启及 v3 包之间的回退。
 
 ## 信任和密钥
 

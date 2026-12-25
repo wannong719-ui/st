@@ -32,7 +32,12 @@ impl Manager {
         }
     }
 
-    pub fn text_layout(&self, frame: Frame, engine: Recognition) -> Result<LayoutReply> {
+    pub fn text_layout(
+        &self,
+        provider: &str,
+        frame: Frame,
+        engine: Recognition,
+    ) -> Result<LayoutReply> {
         let layout = |id: &str| {
             let raw = self.invoke(
                 id,
@@ -50,7 +55,10 @@ impl Manager {
         })? {
             return Ok(reply);
         }
-        layout("st.textpick")
+        if !self.is(provider, super::Capability::Textpick) {
+            return Err(error("取词扩展不可用"));
+        }
+        layout(provider)
     }
 }
 

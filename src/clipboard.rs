@@ -1,9 +1,5 @@
-use crate::{
-    capture::Frame,
-    output::{decode_image, from_image, image_limits},
-};
-use image::{DynamicImage, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
-use std::io::Cursor;
+use crate::{capture::Frame, output::decode_image};
+use image::ImageFormat;
 use windows::{
     Win32::{
         Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL, HWND},
@@ -263,19 +259,7 @@ fn decode_dib(bytes: &[u8]) -> Result<Frame> {
     file.extend_from_slice(&[0; 4]);
     file.extend_from_slice(&((offset + 14) as u32).to_le_bytes());
     file.extend_from_slice(bytes);
-    let decode = || {
-        let mut decoder = BmpDecoder::new(Cursor::new(&file))?;
-        let limits = image_limits();
-        let (width, height) = decoder.dimensions();
-        limits.check_dimensions(width, height)?;
-        let mut budget = limits.clone();
-        budget.reserve(decoder.total_bytes())?;
-        decoder.set_limits(limits)?;
-        DynamicImage::from_decoder(decoder)
-    };
-    decode()
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))
-        .and_then(from_image)
+    decode_image(&file, ImageFormat::Bmp)
 }
 
 // A composed frame already contains the crop. Its bounds locate it on the

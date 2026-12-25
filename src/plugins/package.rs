@@ -39,11 +39,17 @@ fn bounded(input: impl Read, size: u64, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub(super) fn entry(
-    zip: &mut zip::ZipArchive<impl Read + Seek>,
-    name: &str,
-    limit: usize,
-) -> Result<Vec<u8>> {
+// Use one ZIP reader for on-disk metadata and in-memory verified packages.
+// Reading the directory must not require loading the entire OCR executable.
+pub(super) trait Source: Read + Seek {}
+impl<T: Read + Seek> Source for T {}
+type Archive<'a> = zip::ZipArchive<&'a mut dyn Source>;
+
+pub(super) fn archive(input: &mut dyn Source) -> zip::result::ZipResult<Archive<'_>> {
+    zip::ZipArchive::new(input)
+}
+
+pub(super) fn entry(zip: &mut Archive<'_>, name: &str, limit: usize) -> Result<Vec<u8>> {
     let file = zip.by_name(name).map_err(error)?;
     let size = file.size();
     bounded(file, size, limit)
@@ -83,42 +89,6 @@ pub(super) fn compatible(m: &Manifest) -> bool {
     m.min_st_version <= semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
 
-pub(super) fn valid_output(id: &str, category: super::Category, output: &str) -> bool {
-    output == "text"
-        || (output == "image"
-            && category == super::Category::Extension
-            && !matches!(
-                id,
-                "st.translate" | "st.textpick" | "st.qrcode" | super::PADDLE
-            ))
-}
-
-pub(super) fn valid_contract(
-    id: &str,
-    category: super::Category,
-    mode: &str,
-    input: &str,
-    output: &str,
-    permissions: &[String],
-) -> bool {
-    if super::interactive::supports(id) {
-        return mode == "interactive"
-            && category == super::Category::Extension
-            && input == "region"
-            && output == "file"
-            && permissions == ["screen_capture", "own_window", "save_file"];
-    }
-    mode == "once"
-        && permissions.is_empty()
-        && valid_output(id, category, output)
-        && input
-            == if id == "st.translate" {
-                "text"
-            } else {
-                "image"
-            }
-}
-
 pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     validate_info(
         &manifest.id,
@@ -126,55 +96,60 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
         &manifest.description,
         &manifest.version,
     )?;
-    if matches!(
-        manifest.id.as_str(),
-        super::PADDLE_TINY | super::PADDLE | super::PADDLE_MEDIUM
-    ) && manifest.profile().category != super::Category::Ocr
-    {
-        return Err(error("识别引擎类别无效"));
-    }
-    let translation = manifest.id == "st.translate";
-    if !valid_digest(&manifest.executable_sha256)
-        || manifest.author.trim().is_empty()
+    if manifest.author.trim().is_empty()
         || manifest.author.contains(char::is_control)
         || manifest.author.chars().count() > 48
         || manifest.description.trim().is_empty()
+        || (manifest.mode == "interactive"
+            && (manifest.category != Some(super::Category::Extension)
+                || manifest.min_st_version < semver::Version::new(0, 7, 0)))
+    {
+        return Err(error(INCOMPATIBLE));
+    }
+    validate_contract(manifest, INCOMPATIBLE)?;
+    Ok(())
+}
+
+const INCOMPATIBLE: &str = "插件与当前 ST 版本、系统架构或插件协议不兼容";
+
+// Both sources implement the same protocol. Identity and installation policy
+// are validated separately, before an extension is made available.
+pub(super) fn validate_contract(
+    manifest: &Manifest,
+    message: &str,
+) -> Result<Option<super::configuration::Schema>> {
+    use super::Capability;
+    if !valid_digest(&manifest.executable_sha256)
+        || !manifest.version.pre.is_empty()
+        || !manifest.version.build.is_empty()
         || !manifest.min_st_version.pre.is_empty()
         || !manifest.min_st_version.build.is_empty()
         || !cfg!(target_arch = "x86_64")
         || manifest.platform != "windows-x86_64"
         || manifest.api_version != 3
-        || (manifest.mode == "interactive"
-            && (manifest.category != Some(super::Category::Extension)
-                || manifest.min_st_version < semver::Version::new(0, 7, 0)))
-        || !valid_contract(
-            &manifest.id,
+        || (manifest.capability == Capability::Interactive && manifest.network)
+        || !manifest.capability.valid(
             manifest.profile().category,
             &manifest.mode,
             &manifest.input,
             &manifest.output,
             &manifest.permissions,
         )
-        || manifest.entrypoints
-            != if translation {
-                ["text-result"]
-            } else {
-                ["screenshot"]
-            }
-        || manifest.network != translation
-        || (translation && manifest.settings.is_none())
-        || (manifest.profile().category == super::Category::Ocr && manifest.settings.is_some())
+        || !manifest.capability.entries(&manifest.entrypoints)
+        || (manifest.capability == Capability::Translate && manifest.settings.is_none())
+        || (manifest.capability == Capability::Ocr && manifest.settings.is_some())
     {
-        return Err(error("插件与当前 ST 版本、系统架构或插件协议不兼容"));
+        return Err(error(message));
     }
     if let Some(value) = &manifest.settings {
         let schema = super::configuration::Schema::parse(
             &serde_json::to_vec(value).map_err(error)?,
             manifest.output == "image",
         )?;
-        super::interactive::check_settings(&manifest.id, &schema)?;
+        manifest.capability.schema(&schema)?;
+        return Ok(Some(schema));
     }
-    Ok(())
+    Ok(None)
 }
 
 // Old packages supply signed identity and preferences only. Never load their code.
@@ -194,49 +169,62 @@ impl Legacy {
     }
 }
 
-pub(super) fn legacy(path: &Path, id: &str) -> Option<Legacy> {
-    let read = || -> Result<Legacy> {
-        let file = std::fs::File::open(path)?;
-        if file.metadata()?.len() > MAX_PACKAGE as u64 {
-            return Err(error("插件包过大"));
-        }
-        let mut zip = zip::ZipArchive::new(file).map_err(error)?;
-        let raw = entry(&mut zip, "manifest.json", 8192)?;
-        verify(&raw, &entry(&mut zip, "signature.sig", SIGNATURE_BYTES)?)?;
-        serde_json::from_slice(&raw).map_err(error)
-    };
-    read()
-        .ok()
-        .filter(|m| m.id == id && matches!(m.api_version, 1 | 2))
+fn signed_manifest(zip: &mut Archive<'_>) -> Result<Vec<u8>> {
+    let raw = entry(zip, "manifest.json", 8192)?;
+    verify(&raw, &entry(zip, "signature.sig", SIGNATURE_BYTES)?)?;
+    Ok(raw)
 }
 
-// Opening ST only needs signed metadata. The executable is verified on install and every run.
-pub fn metadata(path: &Path) -> Result<Manifest> {
-    let file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    if size > MAX_MEDIUM as u64 {
-        return Err(error("插件包过大"));
+fn current_manifest(raw: &[u8], count: usize, size: usize) -> Result<Manifest> {
+    if count != 3 {
+        return Err(error("插件包文件数量错误"));
     }
-    let m = manifest(&mut zip::ZipArchive::new(file).map_err(error)?)?;
-    if size > limit(&m.id) as u64 {
+    let m: Manifest = serde_json::from_slice(raw).map_err(error)?;
+    validate_manifest(&m)?;
+    if !compatible(&m) {
+        return Err(error("插件需要更高版本的 ST"));
+    }
+    if size > limit(&m.id) {
         return Err(error("插件包过大"));
     }
     Ok(m)
 }
 
-fn manifest(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Manifest> {
-    if zip.len() != 3 {
-        return Err(error("插件包文件数量错误"));
+// Verify once even when the file turns out to be an obsolete package.
+// Only a signed manifest with no capability field can supply migration data.
+pub(super) enum Metadata {
+    Current(Box<Manifest>),
+    Legacy(Legacy),
+}
+
+pub(super) fn metadata(path: &Path) -> Result<Metadata> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_MEDIUM as u64 {
+        return Err(error("插件包过大"));
     }
-    let raw = entry(zip, "manifest.json", 8192)?;
-    let sig = entry(zip, "signature.sig", SIGNATURE_BYTES)?;
-    verify(&raw, &sig)?;
-    let entry: Manifest = serde_json::from_slice(&raw).map_err(error)?;
-    validate_manifest(&entry)?;
-    if !compatible(&entry) {
-        return Err(error("插件需要更高版本的 ST"));
+    let mut zip = archive(&mut file).map_err(error)?;
+    let raw = signed_manifest(&mut zip)?;
+    match current_manifest(&raw, zip.len(), size as usize) {
+        Ok(m) => Ok(Metadata::Current(Box::new(m))),
+        Err(err) => {
+            if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && meta.get("capability").is_none()
+                && let Ok(old) = serde_json::from_slice::<Legacy>(&raw)
+                && matches!(old.api_version, 1..=3)
+            {
+                return Ok(Metadata::Legacy(old));
+            }
+            Err(err)
+        }
     }
-    Ok(entry)
+}
+
+pub(super) fn legacy(path: &Path, id: &str) -> Option<Legacy> {
+    match metadata(path).ok()? {
+        Metadata::Legacy(m) if m.id == id => Some(m),
+        _ => None,
+    }
 }
 
 // Read only the three known ZIP entries. No archive path becomes a filesystem path.
@@ -249,15 +237,14 @@ pub fn inspect(data: &[u8], expected: Option<&Release>) -> Result<(Manifest, Vec
     {
         return Err(error("下载的插件包与签名目录不一致"));
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(error)?;
-    let manifest = manifest(&mut zip)?;
+    let mut input = Cursor::new(data);
+    let mut zip = archive(&mut input).map_err(error)?;
+    let raw = signed_manifest(&mut zip)?;
+    let manifest = current_manifest(&raw, zip.len(), data.len())?;
     if expected.is_some_and(|r| r.manifest != manifest) {
         return Err(error("插件元数据不匹配"));
     }
     let limit = limit(&manifest.id);
-    if data.len() > limit {
-        return Err(error("插件包过大"));
-    }
     let exe = entry(&mut zip, "plugin.exe", limit)?;
     if digest(&exe)? != manifest.executable_sha256 {
         return Err(error("插件程序校验失败"));

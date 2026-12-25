@@ -70,6 +70,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
     use crate::settings::OcrEngine;
     let mut before = Manager::default();
     let manifest = Manifest {
+        capability: Capability::Ocr,
         category: Some(Category::Ocr),
         icon: Some(Icon::Ocr),
         default_enabled: None,
@@ -187,6 +188,7 @@ fn installing_paddle_enables_it_and_selects_it_only_on_install() {
 
     let mut qr = after.installed[PADDLE].clone();
     qr.id = "st.qrcode".into();
+    qr.capability = Capability::Image;
     qr.category = Some(Category::Extension);
     old.toolbar_order = vec!["st.translate".into(), "ocr".into()];
     old.plugins.insert(
@@ -243,15 +245,15 @@ fn invalid_catalog_never_replaces_cache_or_downgrades() -> Result<()> {
     let calls = requests.into_inner();
     assert_eq!(calls.len(), 6);
     for (pair, (host, prefix, suffix)) in calls.as_chunks::<2>().0.iter().zip([
-        ("wannong719-ui.github.io", "/st-plugins/v3.3/", ""),
+        ("wannong719-ui.github.io", "/st-plugins/v3.4/", ""),
         (
             "raw.githubusercontent.com",
-            "/wannong719-ui/st-plugins/refs/heads/catalog/v3.3/",
+            "/wannong719-ui/st-plugins/refs/heads/catalog/v3.4/",
             "",
         ),
         (
             "api.github.com",
-            "/repos/wannong719-ui/st-plugins/contents/v3.3/",
+            "/repos/wannong719-ui/st-plugins/contents/v3.4/",
             "?ref=catalog",
         ),
     ]) {
@@ -265,38 +267,18 @@ fn invalid_catalog_never_replaces_cache_or_downgrades() -> Result<()> {
 }
 
 #[test]
-fn only_missing_signatures_on_all_sources_allow_older_channels() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let requests = std::cell::RefCell::new(Vec::new());
+fn missing_signatures_never_load_pre_080_catalogs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let calls = std::cell::Cell::new(0);
     let result = fetch_catalog(tmp.path(), |_, path, _| {
-        requests.borrow_mut().push(path.to_owned());
-        let path = fixture_path(path);
-        assert!(path.ends_with("/index.sig"));
-        if path.contains("/v3.1/") {
-            return Err(Error::from_hresult(
-                windows::Win32::Foundation::HTTP_E_STATUS_FORBIDDEN,
-            ));
-        }
+        assert!(path.contains("/v3.4/index.sig"));
+        calls.set(calls.get() + 1);
         Err(Error::from_hresult(
             windows::Win32::Foundation::HTTP_E_STATUS_NOT_FOUND,
         ))
     });
-    assert!(catalog_error(&result.err().unwrap()).contains("拒绝"));
-    let requests = requests.into_inner();
-    assert_eq!(requests.len(), 9);
-    for (calls, channel) in requests
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(["v3.3", "v3.2", "v3.1"])
-    {
-        assert!(
-            calls
-                .iter()
-                .all(|path| path.contains(&format!("/{channel}/index.sig")))
-        );
-    }
-    Ok(())
+    assert!(result.is_err());
+    assert_eq!(calls.get(), 3);
 }
 
 #[test]
@@ -323,6 +305,7 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     let entry = r#"
         [[plugins]]
         api_version = 3
+        capability = "image"
         id = "st.test"
         name = "示例"
         description = "本地测试"
@@ -374,12 +357,13 @@ fn local_catalog_is_isolated_and_refreshable() -> Result<()> {
     assert!(keys[crate::HISTORY_INDEX].is_some());
     fs::write(
         tmp.path().join("settings.json"),
-        r#"{"fields":[{"key":"name","kind":"text","label":"Name"}]}"#,
+        r#"{"fields":[{"key":"source","kind":"choice","choices":["中","英"],"default":"中","label":"源"},{"key":"target","kind":"choice","choices":["中","英"],"default":"英","label":"目标"}]}"#,
     )?;
     fs::write(
         &config,
         entry
             .replace("st.test", "st.translate")
+            .replace("image", "translate")
             .replace("name =", "settings = \"settings.json\"\nname ="),
     )?;
     let translation = Manager::local(&config)?;
@@ -429,7 +413,7 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     };
     assert!(
         manager
-            .translate_ocr("test", "自动检测".into(), "简体中文".into())
+            .translate_ocr("st.translate", "test", "自动检测".into(), "简体中文".into())
             .is_err()
     );
     let frame = Frame {
@@ -578,7 +562,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     let Outcome::Translation {
         text,
         detected_source,
-    } = manager.translate_ocr("Hello\r\nworld", "自动检测".into(), "简体中文".into())?
+    } = manager.translate_ocr(
+        "st.translate",
+        "Hello\r\nworld",
+        "自动检测".into(),
+        "简体中文".into(),
+    )?
     else {
         panic!()
     };
@@ -589,7 +578,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     let saved = configuration::load("st.translate")?.unwrap();
     assert_eq!(
         manager
-            .translate_text(&saved, "输入翻译", protocol::Translation::Input)?
+            .translate_text(
+                "st.translate",
+                &saved,
+                "输入翻译",
+                protocol::Translation::Input
+            )?
             .text,
         "你好，世界"
     );
@@ -604,7 +598,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     let Outcome::Translation {
         text: translated,
         detected_source,
-    } = manager.translate_ocr("校对后的文字", "简体中文".into(), "日语".into())?
+    } = manager.translate_ocr(
+        "st.translate",
+        "校对后的文字",
+        "简体中文".into(),
+        "日语".into(),
+    )?
     else {
         panic!()
     };
@@ -621,7 +620,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
     let Outcome::Translation {
         text,
         detected_source,
-    } = manager.translate_ocr("Hello world", "自动检测".into(), "简体中文".into())?
+    } = manager.translate_ocr(
+        "st.translate",
+        "Hello world",
+        "自动检测".into(),
+        "简体中文".into(),
+    )?
     else {
         panic!()
     };
@@ -647,7 +651,7 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
         assert!(manager.shortcuts(&settings).iter().all(|p| p.id != PADDLE));
         for mode in [engine.clone(), Recognition::Windows] {
             let frame = output::decode_image(&output::png_bytes(&frame)?, image::ImageFormat::Png)?;
-            let layout = manager.text_layout(frame, mode)?;
+            let layout = manager.text_layout("st.textpick", frame, mode)?;
             // Windows may recognize the two lowercase Ls as uppercase Is.
             let words: Vec<_> = layout.lines.iter().flatten().collect();
             assert!(words.len() >= 2 && words[0].0 < words[1].0);
@@ -671,7 +675,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
         let Outcome::Translation {
             text,
             detected_source,
-        } = manager.translate_ocr(&source, "自动检测".into(), "简体中文".into())?
+        } = manager.translate_ocr(
+            "st.translate",
+            &source,
+            "自动检测".into(),
+            "简体中文".into(),
+        )?
         else {
             panic!()
         };
@@ -679,8 +688,12 @@ fn check_translation(manager: Manager, fixture: Option<std::ffi::OsString>) -> R
         assert_eq!(text, "你好，世界");
         assert_eq!(detected_source.as_deref(), Some("英语"));
         let mock = mock_translation(source.clone(), "429 Too Many Requests", "简体中文")?;
-        let Err(err) = manager.translate_ocr(&source, "自动检测".into(), "简体中文".into())
-        else {
+        let Err(err) = manager.translate_ocr(
+            "st.translate",
+            &source,
+            "自动检测".into(),
+            "简体中文".into(),
+        ) else {
             panic!()
         };
         mock.join().unwrap();
@@ -738,6 +751,7 @@ fn local_qrcode() -> Result<()> {
         r#"
         [[plugins]]
         api_version = 3
+        capability = "image"
         id = "st.qrcode"
         name = "二维码"
         description = ""
@@ -800,7 +814,7 @@ fn signed_plugin_lifecycle() -> Result<()> {
         let root = if path.ends_with(".stplugin") {
             root.clone()
         } else {
-            root.join("v3")
+            root.join("v3.4")
         };
         package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
     };
@@ -823,8 +837,31 @@ fn signed_plugin_lifecycle() -> Result<()> {
     recovered.update_installed(cached.clone());
     assert!(recovered.access_error().is_none());
     assert!(recovered.catalog.contains_key(&id));
-    let current = apply(cached, Command::Download(id.clone()))?;
     let path = dir.join("st.qrcode.stplugin");
+    fs::copy(root.join("old.stplugin"), &path)?;
+    let before = Manager::at(dir)?;
+    assert!(before.installed.is_empty());
+    assert!(
+        before
+            .migration_notice(Category::Extension)
+            .unwrap()
+            .contains("更新")
+    );
+    assert!(
+        !before
+            .rows(&Settings::default())
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .installed
+    );
+    let current = apply(before.clone(), Command::Download(id.clone()))?;
+    let preserved = current
+        .install_settings(&before, &Settings::default())
+        .unwrap();
+    assert!(!current.enabled(&id, &preserved));
+    assert!(!dir.join("st.qrcode.backup").exists());
+    assert!(current.incompatible.is_empty());
     let invalid = |_: &str, _: &str, _: usize| Ok(vec![0u8; 384]);
     assert!(fetch_catalog(dir, invalid).is_err());
     assert!(Manager::at(dir)?.catalog.contains_key(&id));
@@ -893,7 +930,7 @@ fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
     use crate::settings::OcrEngine;
     use serde_json::json;
     let mut modern = json!({"manifest":{"id":"st.example", "name":"Example", "description":"test",
-        "version":"1.0.0", "min_st_version":"0.3.0", "api_version":3, "platform":"windows-x86_64",
+        "version":"1.0.0", "min_st_version":"0.3.0", "api_version":3,"capability":"ocr", "platform":"windows-x86_64",
         "author":"ST","mode":"once","input":"image","output":"text","entrypoints":["screenshot"],"network":false, "executable_sha256":"0".repeat(64)},
         "size":100, "sha256":"1".repeat(64)});
     modern["manifest"]["version"] = json!("2.0.0");
@@ -907,6 +944,10 @@ fn signed_index_formats_and_local_preferences_are_independent() -> Result<()> {
     let m = catalog["st.example"].manifest.clone();
     assert_eq!(m.version.major, 2);
     assert!(parse_index(&data(vec![modern.clone(), modern.clone()])).is_err());
+    let mut future = modern.clone();
+    future["manifest"]["min_st_version"] = json!("99.0.0");
+    assert!(parse_index(&data(vec![future.clone()]))?.is_empty());
+    assert!(parse_index(&data(vec![future, modern.clone()])).is_err());
     let mut large = modern.clone();
     large["size"] = json!(package::MAX_PACKAGE + 1);
     assert!(parse_index(&data(vec![large.clone()])).is_err());
@@ -1072,13 +1113,8 @@ fn signed_ocr_tiers() -> Result<()> {
         let root = if path.ends_with(".stplugin") {
             fixture.clone()
         } else {
-            if path.ends_with("v3.3/index.sig") {
-                return Err(Error::from(
-                    windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
-                ));
-            }
-            assert!(path.contains("/v3.2/"));
-            fixture.join("v3.2")
+            assert!(path.contains("/v3.4/"));
+            fixture.join("ocr-fixture")
         };
         package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
     };
@@ -1106,7 +1142,7 @@ fn signed_ocr_tiers() -> Result<()> {
         let engine = reloaded.recognition(&settings);
         let text = engine.text(&reloaded, &frame()?)?.unwrap();
         assert!(text.to_lowercase().contains("hello"), "{id}: {text}");
-        let layout = reloaded.text_layout(frame()?, engine)?;
+        let layout = reloaded.text_layout("st.textpick", frame()?, engine)?;
         assert!(
             layout
                 .lines
@@ -1312,7 +1348,13 @@ fn old_signed_packages_need_replacement() -> Result<()> {
     let dir = PathBuf::from(std::env::var_os("ST_OLD_PLUGIN_STORE").unwrap());
     let mgr = Manager::at(&dir)?;
     assert!(mgr.installed.is_empty() && mgr.backups.is_empty());
-    assert_eq!(mgr.incompatible.len(), 4);
+    let count = fs::read_dir(&dir)?
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "stplugin"))
+        .count();
+    assert!(count > 0);
+    assert_eq!(mgr.incompatible.len(), count);
+    println!("verified {count} signed legacy packages are inactive");
     assert!(
         mgr.migration_notice(Category::Extension)
             .unwrap()
@@ -1421,24 +1463,12 @@ fn migrate_signed_packages_offline() -> Result<()> {
 
 #[test]
 fn image_output_only_for_image_extensions() {
-    assert!(package::valid_output(
-        "st.example",
-        Category::Extension,
-        "image"
-    ));
-    for (id, category) in [
-        ("st.example", Category::Ocr),
-        ("st.translate", Category::Extension),
-        ("st.textpick", Category::Extension),
-    ] {
-        assert!(!package::valid_output(id, category, "image"));
-        assert!(package::valid_output(id, category, "text"));
-    }
-    assert!(!package::valid_output(
-        "st.example",
-        Category::Extension,
-        "file"
-    ));
+    let valid = |cap: Capability, cat, output| cap.valid(cat, "once", "image", output, &[]);
+    assert!(valid(Capability::Image, Category::Extension, "image"));
+    assert!(!valid(Capability::Ocr, Category::Ocr, "image"));
+    assert!(!valid(Capability::Translate, Category::Extension, "image"));
+    assert!(!valid(Capability::Image, Category::Extension, "file"));
+    assert!(!valid(Capability::Textpick, Category::Extension, "image"));
 }
 
 #[cfg(st_channel = "dev")]
@@ -1506,12 +1536,12 @@ fn check_watermark(manager: Manager) -> Result<()> {
             .any(|p| p[3] > 60 && p[2] > p[0])
     );
     let options = Settings::default();
-    assert!(manager.automatic_image(&options)?.is_none());
+    assert!(manager.automatic_actions(&options)?.is_empty());
     let mut values = configuration::load(id)?.unwrap();
     let src = output::from_image(image::DynamicImage::ImageRgba8(
         image::RgbaImage::from_pixel(640, 400, image::Rgba([255; 4])),
     ))?;
-    assert!(manager.extract_watermark(&src).is_err());
+    assert!(manager.extract_watermark(WATERMARK, &src).is_err());
     values.insert("hidden".into(), "true".into());
     values.insert("auto".into(), "true".into());
     for hidden in ["false", "true"] {
@@ -1520,17 +1550,24 @@ fn check_watermark(manager: Manager) -> Result<()> {
         let mut legacy = values.clone();
         legacy.insert("visible".into(), "true".into());
         configuration::save(id, legacy)?;
-        let effect = manager.automatic_image(&options)?.unwrap();
+        let effect = manager
+            .automatic_actions(&Settings::load()?)?
+            .pop()
+            .unwrap();
         assert_eq!(effect.id, id);
         assert!(std::sync::Arc::ptr_eq(
-            &manager.automatic_image(&options)?.unwrap().values,
+            &manager
+                .automatic_actions(&Settings::load()?)?
+                .pop()
+                .unwrap()
+                .values,
             &effect.values
         ));
         let params = effect.values.as_ref();
         assert!(!params.contains_key("visible"));
-        let output = manager.render_image(effect.id, &src, params)?;
+        let output = manager.render_image(&effect.id, &src, params)?;
         assert!(src.pixels.iter().all(|b| *b == 255));
-        let extracted = manager.extract_watermark(&output);
+        let extracted = manager.extract_watermark(WATERMARK, &output);
         if hidden == "true" {
             let Outcome::Image(_, mask, None) = extracted? else {
                 panic!()
@@ -1556,7 +1593,7 @@ fn check_watermark(manager: Manager) -> Result<()> {
     }
     values.insert("auto".into(), "false".into());
     configuration::save(id, values)?;
-    assert!(manager.automatic_image(&options)?.is_none());
+    assert!(manager.automatic_actions(&options)?.is_empty());
     assert!(original.pixels.iter().all(|v| *v == 0));
     Ok(())
 }
@@ -1616,6 +1653,7 @@ fn watermark_timing() -> Result<()> {
         format!(
             r#"[[plugins]]
 id = "st.watermark"
+capability = "watermark"
 api_version = 3
 name = "水印"
 description = "水印性能测试"
@@ -1638,7 +1676,7 @@ settings = "settings.json"
             let mut times = vec![];
             for _ in 0..6 {
                 let before = Instant::now();
-                let result = manager.apply_watermark(&frame, &values)?;
+                let result = manager.apply_watermark(WATERMARK, &frame, &values)?;
                 times.push(before.elapsed().as_secs_f64() * 1000.);
                 std::hint::black_box(result);
             }
@@ -1667,7 +1705,7 @@ settings = "settings.json"
 #[test]
 fn interactive_scope_is_explicit_and_offline() {
     let valid = serde_json::json!({
-        "api_version":3,"id":"st.recording","category":"extension","name":"录屏","description":"离线录制",
+        "api_version":3,"capability":"interactive","id":"st.recording","category":"extension","name":"录屏","description":"离线录制",
         "version":"0.1.0","min_st_version":"0.7.0","author":"ST","platform":"windows-x86_64",
         "mode":"interactive","input":"region","output":"file","entrypoints":["screenshot"],
         "network":false,"permissions":["screen_capture","own_window","save_file"],"executable_sha256":"0".repeat(64)
@@ -1675,7 +1713,7 @@ fn interactive_scope_is_explicit_and_offline() {
     let check = |data| package::validate_manifest(&serde_json::from_value(data).unwrap());
     check(valid.clone()).unwrap();
     for (key, value) in [
-        ("id", serde_json::json!("st.qrcode")),
+        ("capability", serde_json::json!("image")),
         ("category", serde_json::json!("ocr")),
         ("network", serde_json::json!(true)),
         ("entrypoints", serde_json::json!(["history"])),
@@ -1711,8 +1749,8 @@ fn signed_interactive() -> Result<()> {
         let root = if path.ends_with(".stplugin") {
             fixture.clone()
         } else {
-            assert!(path.contains("/v3.3/"));
-            fixture.join("v3.3")
+            assert!(path.contains("/v3.4/"));
+            fixture.join("v3.4")
         };
         package::read(&root.join(path.rsplit('/').next().unwrap()), limit)
     };

@@ -166,7 +166,9 @@ impl Actions {
     }
 
     pub fn translate_available(&self) -> bool {
-        self.plugins.iter().any(|p| p.id == "st.translate")
+        self.plugins
+            .iter()
+            .any(|p| p.capability == crate::plugins::Capability::Translate)
     }
 
     pub fn plugin_action(&self, id: &str) -> Option<Action> {
@@ -177,9 +179,27 @@ impl Actions {
     }
 
     pub fn text_pick(&self) -> bool {
-        self.plugins.iter().any(|p| p.id == "st.textpick")
+        self.plugins
+            .iter()
+            .any(|p| p.capability == crate::plugins::Capability::Textpick)
     }
 
+    pub fn is_pick(&self, i: usize) -> bool {
+        self.plugins
+            .get(i)
+            .is_some_and(|p| p.capability == crate::plugins::Capability::Textpick)
+    }
+    pub fn default_pick_hint(&self) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.capability == crate::plugins::Capability::Textpick && p.key == "F6")
+    }
+    pub fn bound(&self, key: crate::settings::Hotkey) -> Option<Action> {
+        self.plugins
+            .iter()
+            .position(|p| crate::settings::parse_hotkey(&p.key).ok().flatten() == Some(key))
+            .map(Action::Plugin)
+    }
     fn icon(&self, action: Action) -> Action {
         match action {
             Action::Plugin(i) => match self.plugins.get(i).map(|p| p.icon) {
@@ -196,7 +216,7 @@ impl Actions {
         if let Action::Plugin(index) = a
             && let Some(plugin) = self.plugins.get(index)
         {
-            if plugin.id == "st.textpick" {
+            if plugin.id == "st.textpick" && plugin.key == "F6" {
                 return Action::TextPick.label();
             }
             return &plugin.name;
@@ -207,6 +227,11 @@ impl Actions {
     fn draw_icon(&self, icon: &Icon, action: Action) {
         if let Action::Plugin(i) = action {
             let plugin = &self.plugins[i];
+            if let Some(bytes) = &plugin.bitmap
+                && custom_icon(icon.target, bytes, icon.x, icon.y, 22. * icon.scale, 1.)
+            {
+                return;
+            }
             if plugin.id == "st.scroll" {
                 icon.scroll(color(9, 207, 133));
                 return;
@@ -597,6 +622,54 @@ pub const fn color(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     }
 }
 
+pub(crate) fn custom_icon(
+    target: &ID2D1RenderTarget,
+    bytes: &[u8],
+    x: f32,
+    y: f32,
+    size: f32,
+    opacity: f32,
+) -> bool {
+    if bytes.len() != 32 * 32 * 4 {
+        return false;
+    }
+    unsafe {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+        };
+        let Ok(bitmap) = target.CreateBitmap(
+            D2D_SIZE_U {
+                width: 32,
+                height: 32,
+            },
+            Some(bytes.as_ptr().cast()),
+            128,
+            &props,
+        ) else {
+            return false;
+        };
+        let d = size / 2.;
+        target.DrawBitmap(
+            &bitmap,
+            Some(&D2D_RECT_F {
+                left: x - d,
+                top: y - d,
+                right: x + d,
+                bottom: y + d,
+            }),
+            opacity,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+    }
+    true
+}
+
 pub(crate) struct Icon<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
@@ -892,6 +965,9 @@ mod tests {
         let mut prefs = crate::extensions::Preferences::default();
         let mut plugins = ["st.qrcode", "st.textpick", "st.translate", "st.new"]
             .map(|id| crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture(id),
+                bitmap: None,
+                key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: id.into(),
                 icon: crate::plugins::Profile::fixture(id).icon,
@@ -924,12 +1000,20 @@ mod tests {
     fn plugin_actions_keep_identity_across_pin_states() {
         let tools = vec![
             crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture("st.a"),
+                bitmap: None,
+                key: crate::settings::Settings::default().binding("st.a").capture,
                 icon: crate::plugins::Profile::fixture("st.a").icon,
                 id: "st.a".into(),
                 name: "插件 A".into(),
                 pinned: false,
             },
             crate::plugins::Shortcut {
+                capability: crate::plugins::Capability::fixture("st.translate"),
+                bitmap: None,
+                key: crate::settings::Settings::default()
+                    .binding("st.translate")
+                    .capture,
                 icon: crate::plugins::Profile::fixture("st.translate").icon,
                 id: "st.translate".into(),
                 name: "插件 B".into(),
