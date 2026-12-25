@@ -124,7 +124,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 | `imported\` | 手动导入的扩展包和由当前 Windows 账户保护的授权记录。单独复制扩展包不会自动授权 |
 | `settings\imported\` | 本地扩展配置绑定插件 ID 和整包摘要，升级后需重新配置 |
 
-启用、固定和排序偏好保存在 [settings.toml](../README.md#设置如何保存)。插件设置只传递当前清单声明并通过校验的字段。卸载会移除安装包和备份，保留插件设置。
+启用、固定和排序偏好保存在 [settings.toml](../docs/guide.md#设置如何保存)。插件设置只传递当前清单声明并通过校验的字段。卸载会移除安装包和备份，保留插件设置。
 
 ### 升级与离线加载
 
@@ -134,7 +134,9 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 
 ### 首次发布 0.8.0
 
-1. 在 `st-plugins` 中为九个官方包分配新版本，将 `release/plugins.json` 的 `min_st_version` 设置为`0.8.0`。保留已有正式版标签、附件和旧目录。
+以下为 0.8.0 的迁移步骤，九个官方包已发布到 [v3.4 签名目录](https://github.com/wannong719-ui/st-plugins/tree/catalog/v3.4)。日常发布只需更新发生变化的扩展。
+
+1. 在 `st-plugins` 中为九个官方包分配新版本，将 `release/plugins.json` 的 `min_st_version` 设置为 `0.8.0`。保留已有正式版标签、附件和旧目录。
 2. 运行上述联调和插件仓库的 `release/Test-Release.ps1`，核对签名目录、清单、包摘要和兼容版本。发布流程见 [st-plugins 维护说明](https://github.com/wannong719-ui/st-plugins#维护与发布)。
 3. 在发布主程序前，用匹配版本的宿主验证九个包均可下载、安装和运行。分别检查普通与管理员模式、旧包替换、离线重启及 v3 包之间的回退。
 
