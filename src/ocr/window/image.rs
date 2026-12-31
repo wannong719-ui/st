@@ -241,8 +241,7 @@ impl State {
                 }
             }
             SAVE => {
-                let options = actions.options.borrow().clone();
-                crate::output::save_image(hwnd, image, options.format, &options.save_directory)?;
+                crate::image_jobs::request(hwnd, image.clone());
             }
             PIN_IMAGE => unsafe {
                 let owner = GetWindow(hwnd, GW_OWNER)?;
@@ -250,7 +249,7 @@ impl State {
                 crate::pin::show(
                     instance,
                     owner,
-                    (**image).clone(),
+                    image.clone(),
                     true,
                     actions.options.clone(),
                 )?;

@@ -8,7 +8,6 @@ use distribution::download;
 #[cfg(test)]
 use distribution::fetch_catalog;
 pub(crate) use distribution::{catalog_error, refresh_catalog};
-pub(crate) mod imports;
 pub(crate) mod interactive;
 mod layers;
 mod package;
@@ -273,8 +272,6 @@ pub struct Manager {
     #[cfg(st_channel = "dev")]
     local: Option<development::Catalog>,
     installed: BTreeMap<String, Manifest>,
-    old_imports: BTreeMap<String, (String, Version, String)>,
-    icons: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
     incompatible: BTreeMap<String, package::Legacy>,
     catalog: BTreeMap<String, Release>,
     // A backup newer than the active version records a deliberate rollback.
@@ -316,7 +313,6 @@ pub enum Command {
     Rollback(String),
 }
 pub enum Outcome {
-    Import(Box<imports::Candidate>),
     Updated(Manager, String),
     Text(String, String),
     Image(String, Frame, Option<u32>),
@@ -334,7 +330,6 @@ pub enum Outcome {
 #[derive(Clone)]
 pub struct Shortcut {
     pub capability: Capability,
-    pub bitmap: Option<std::sync::Arc<Vec<u8>>>,
     pub key: String,
     pub icon: Icon,
     pub id: String,
@@ -343,7 +338,6 @@ pub struct Shortcut {
 }
 #[derive(Clone, Debug)]
 pub struct Row {
-    pub local: Option<imports::Inputs>,
     pub profile: Profile,
     pub id: String,
     pub name: String,
@@ -423,25 +417,6 @@ impl Manager {
             {
                 next.bind(&m.id, false, String::new());
             }
-            if let Some((id, _)) = imports::key(&m.id) {
-                // A new digest needs fresh consent. Keep the toolbar position.
-                if let Some(old) = previous
-                    .imported(id)
-                    .map(|m| &m.id)
-                    .or_else(|| previous.old_imports.get(id).map(|t| &t.0))
-                {
-                    next.replace_extension(old, Some(&m.id));
-                    let mut tool = next.plugins.remove(old).unwrap_or_default();
-                    tool.enabled = false;
-                    next.plugins.insert(m.id.clone(), tool);
-                    for slot in &mut next.toolbar_order {
-                        if slot == old {
-                            slot.clone_from(&m.id);
-                        }
-                    }
-                    return Some(next);
-                }
-            }
             next.plugins.entry(m.id.clone()).or_default().enabled = profile.default_enabled;
             if profile.category == Category::Extension {
                 let existing = previous
@@ -459,7 +434,7 @@ impl Manager {
             .keys()
             .find(|id| !self.installed.contains_key(*id))
         {
-            next.replace_extension(id, None);
+            next.remove_extension(id);
             if &next == current {
                 return None;
             }
@@ -588,7 +563,6 @@ impl Manager {
                 _ => {}
             }
         }
-        imports::restore(dir, &mut state)?;
         Ok(state)
     }
 
@@ -618,20 +592,7 @@ impl Manager {
             .map(|old| old.name.as_str())
             .collect::<Vec<_>>()
             .join("、");
-        let mut notices = Vec::new();
-        if !names.is_empty() {
-            notices.push(format!("{names}版本过旧，请更新后使用"));
-        }
-        if category == Category::Extension && !self.old_imports.is_empty() {
-            let local = self
-                .old_imports
-                .values()
-                .map(|v| v.2.as_str())
-                .collect::<Vec<_>>()
-                .join("、");
-            notices.push(format!("{local} 清单过旧，请导入新版扩展"));
-        }
-        (!notices.is_empty()).then(|| notices.join("。"))
+        (!names.is_empty()).then(|| format!("{names}版本过旧，请更新后使用"))
     }
 
     pub fn rows(&self, s: &Settings) -> Vec<Row> {
@@ -652,7 +613,6 @@ impl Manager {
                     .map(|r| &r.manifest),
             )
             .map(|m| Row {
-                local: imports::Inputs::for_manifest(m, self.icons.get(&m.id).cloned()),
                 profile: m.profile(),
                 id: m.id.clone(),
                 name: m.name.clone(),
@@ -730,7 +690,6 @@ impl Manager {
             let tool = profile.tool(s, id);
             (tool.enabled && profile.category == Category::Extension).then(|| Shortcut {
                 capability: profile.capability,
-                bitmap: self.icons.get(id).cloned(),
                 key: s.binding(id).capture,
                 icon: profile.icon,
                 id: id.clone(),
@@ -752,7 +711,7 @@ impl Manager {
                 m.entrypoints.iter().any(|e| e == "screenshot")
                     || m.capability == Capability::Translate
             })
-            .filter_map(|m| make(&m.id, &imports::title(m), m.profile()))
+            .filter_map(|m| make(&m.id, &m.name, m.profile()))
             .collect()
     }
 
@@ -775,7 +734,7 @@ impl Manager {
         }
         self.installed
             .get(id)
-            .map(imports::title)
+            .map(|m| m.name.clone())
             .ok_or_else(|| error("插件未安装"))
     }
 
@@ -809,9 +768,10 @@ impl Manager {
     pub(crate) fn can_capture(&self, id: &str) -> bool {
         #[cfg(st_channel = "dev")]
         if let Some(local) = &self.local {
-            return local.plugins.get(id).is_some_and(|p| {
-                !matches!(p.profile().capability, Capability::Ocr | Capability::Text)
-            });
+            return local
+                .plugins
+                .get(id)
+                .is_some_and(|p| p.profile().capability != Capability::Ocr);
         }
         self.installed.get(id).is_some_and(|m| {
             m.capability != Capability::Ocr
@@ -1033,13 +993,6 @@ impl Manager {
             }
             Command::Remove(id) => {
                 let m = self.installed.get(&id).ok_or_else(|| error("插件未安装"))?;
-                if imports::key(&id).is_some() {
-                    let msg = format!("已卸载本地扩展 {}", m.name);
-                    imports::remove(dir, m)?;
-                    self.icons.remove(&id);
-                    self.installed.remove(&id);
-                    return Ok(Outcome::Updated(self, msg));
-                }
                 let path = dir.join(format!("{id}.stplugin"));
                 if path.with_extension("backup").is_file() {
                     self.backups.remove(&id);

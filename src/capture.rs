@@ -16,6 +16,8 @@ use windows::{
 };
 
 mod gdi;
+pub(crate) mod watch;
+pub(crate) use watch::stage;
 
 #[derive(Clone)]
 pub struct Frame {
@@ -35,6 +37,40 @@ pub struct Monitor {
 pub struct Desktop {
     pub frame: Frame,
     pub monitors: Vec<Monitor>,
+}
+
+// Check devices out exclusively. An immediate context must not be used by
+// two capture threads at once. Duplication sessions and pixels are short-lived.
+struct Device {
+    adapter: (i32, u32),
+    gpu: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+impl Device {
+    fn checkout(idle: &mut Vec<Device>, adapter: &IDXGIAdapter1) -> Result<Self> {
+        let luid = unsafe { adapter.GetDesc1()? }.AdapterLuid;
+        let key = (luid.HighPart, luid.LowPart);
+        if let Some(i) = idle
+            .iter()
+            .position(|d| d.adapter == key && unsafe { d.gpu.GetDeviceRemovedReason() }.is_ok())
+        {
+            return Ok(idle.swap_remove(i));
+        }
+        let (gpu, context) = create_device(adapter)?;
+        Ok(Device {
+            adapter: key,
+            gpu,
+            context,
+        })
+    }
+}
+
+static DEVICES: std::sync::Mutex<Vec<Device>> = std::sync::Mutex::new(Vec::new());
+
+pub fn clear_devices() {
+    let old = std::mem::take(&mut *DEVICES.lock().unwrap());
+    drop(old);
 }
 
 pub fn capture_desktop(only_monitor_at: Option<POINT>) -> Result<Desktop> {
@@ -72,7 +108,9 @@ fn capture_with(
 }
 
 fn capture_once(only_monitor_at: Option<POINT>) -> Result<Desktop> {
-    let (monitors, captures) = desktop_outputs(only_monitor_at)?;
+    stage("枚举显示器")?;
+    let mut devices = Vec::new();
+    let (monitors, captures) = desktop_outputs(only_monitor_at, &mut devices)?;
     if captures.is_empty() {
         // Some display drivers expose a Windows desktop but no DXGI output.
         return Err(Error::new(
@@ -81,12 +119,16 @@ fn capture_once(only_monitor_at: Option<POINT>) -> Result<Desktop> {
         ));
     }
     // Sessions are opened together so every display can begin producing frames.
+    let mut frame = desktop_canvas(&monitors)?;
     let deadline = Instant::now() + Duration::from_millis(1500);
-    let frames = captures
-        .iter()
-        .map(|output| output.next(deadline))
-        .collect::<Result<Vec<_>>>()?;
-    let frame = compose_desktop(frames)?;
+    for output in &captures {
+        output.next(deadline, &mut frame)?;
+    }
+    drop(captures);
+    stage("回收图形设备")?;
+    // On any failure the next attempt starts with a fresh device.
+    let old = std::mem::replace(&mut *DEVICES.lock().unwrap(), devices);
+    drop(old);
     Ok(Desktop { frame, monitors })
 }
 
@@ -99,7 +141,7 @@ pub struct OutputCapture {
 }
 
 impl OutputCapture {
-    pub fn next(&self, deadline: Instant) -> Result<Frame> {
+    fn next(&self, deadline: Instant, desktop: &mut Frame) -> Result<()> {
         capture_output(
             &self.duplication,
             &self.device,
@@ -107,11 +149,16 @@ impl OutputCapture {
             self.bounds,
             self.rotation,
             deadline,
+            desktop,
         )
     }
 }
 
-fn desktop_outputs(only_monitor_at: Option<POINT>) -> Result<(Vec<Monitor>, Vec<OutputCapture>)> {
+fn desktop_outputs(
+    only_monitor_at: Option<POINT>,
+    devices: &mut Vec<Device>,
+) -> Result<(Vec<Monitor>, Vec<OutputCapture>)> {
+    let mut idle = std::mem::take(&mut *DEVICES.lock().unwrap());
     // Duplication objects must use the D3D11 device on the owning adapter.
     unsafe {
         let selected =
@@ -146,12 +193,13 @@ fn desktop_outputs(only_monitor_at: Option<POINT>) -> Result<(Vec<Monitor>, Vec<
                 }
 
                 if device.is_none() {
-                    device = Some(create_device(&adapter)?);
+                    device = Some(Device::checkout(&mut idle, &adapter)?);
                 }
-                let (device, context) = device.as_ref().unwrap();
+                let current = device.as_ref().unwrap();
+                stage("创建桌面复制会话")?;
                 let duplication = output
                     .cast::<IDXGIOutput1>()?
-                    .DuplicateOutput(device)
+                    .DuplicateOutput(&current.gpu)
                     .map_err(|error| {
                         let name = String::from_utf16_lossy(&desc.DeviceName);
                         Error::new(
@@ -168,11 +216,14 @@ fn desktop_outputs(only_monitor_at: Option<POINT>) -> Result<(Vec<Monitor>, Vec<
                 monitors.push(monitor_geometry(desc.Monitor, bounds));
                 captures.push(OutputCapture {
                     duplication,
-                    context: context.clone(),
-                    device: device.clone(),
+                    context: current.context.clone(),
+                    device: current.gpu.clone(),
                     bounds,
                     rotation: desc.Rotation,
                 });
+            }
+            if let Some(device) = device {
+                devices.push(device);
             }
         }
 
@@ -237,12 +288,14 @@ fn capture_output(
     bounds: RECT,
     rotation: DXGI_MODE_ROTATION,
     deadline: Instant,
-) -> Result<Frame> {
+    desktop: &mut Frame,
+) -> Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         unsafe {
+            stage("等待桌面帧")?;
             duplication.AcquireNextFrame(
                 remaining.as_millis() as u32,
                 &mut frame_info,
@@ -264,12 +317,11 @@ fn capture_output(
                 .ok_or_else(|| Error::new(E_FAIL, "DXGI returned an empty frame"))
                 .and_then(|resource| {
                     let texture: ID3D11Texture2D = resource.cast()?;
-                    read_texture(device, context, &texture, bounds, rotation)
+                    read_texture(device, context, &texture, bounds, rotation, desktop)
                 });
             let released = duplication.ReleaseFrame();
-            let frame = copied?;
-            released?;
-            return Ok(frame);
+            copied?;
+            return released;
         }
     }
 }
@@ -280,7 +332,8 @@ fn read_texture(
     source: &ID3D11Texture2D,
     bounds: RECT,
     rotation: DXGI_MODE_ROTATION,
-) -> Result<Frame> {
+    desktop: &mut Frame,
+) -> Result<()> {
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         source.GetDesc(&mut desc);
@@ -313,12 +366,15 @@ fn read_texture(
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.MiscFlags = 0;
         let mut staging = None;
+        stage("分配读回纹理")?;
         device.CreateTexture2D(&desc, None, Some(&mut staging))?;
         let staging = staging.ok_or_else(|| Error::new(E_FAIL, "Cannot create staging texture"))?;
         context.CopyResource(&staging, source);
 
-        let mut pixels = new_pixels(out_width, out_height)?;
+        let dest_stride = desktop.width as usize * 4;
+        let offset = desktop_offset(desktop, bounds);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        stage("显卡读回")?;
         context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let stride = mapped.RowPitch as usize;
         let source = std::slice::from_raw_parts(
@@ -331,15 +387,11 @@ fn read_texture(
             width as usize,
             height as usize,
             rotation,
-            &mut pixels,
+            &mut desktop.pixels[offset..],
+            dest_stride,
         );
         context.Unmap(&staging, 0);
-        Ok(Frame {
-            bounds,
-            width: out_width,
-            height: out_height,
-            pixels,
-        })
+        Ok(())
     }
 }
 
@@ -350,10 +402,15 @@ fn copy_rotated(
     height: usize,
     rotation: DXGI_MODE_ROTATION,
     destination: &mut [u8],
+    dest_stride: usize,
 ) {
     if rotation == DXGI_MODE_ROTATION_IDENTITY {
-        for (y, row) in destination.chunks_exact_mut(width * 4).enumerate() {
-            row.copy_from_slice(&source[y * stride..y * stride + width * 4]);
+        for y in 0..height {
+            let row = &mut destination[y * dest_stride..][..width * 4];
+            let input = &source[y * stride..][..width * 4];
+            // Copy contiguous bytes first, then normalize alpha while the
+            // same row is still hot. This also works with padded source rows.
+            row.copy_from_slice(input);
             for pixel in row.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
@@ -363,11 +420,12 @@ fn copy_rotated(
 
     for y in 0..height {
         for x in 0..width {
-            let index = match rotation {
-                DXGI_MODE_ROTATION_ROTATE90 => x * height + (height - y - 1),
-                DXGI_MODE_ROTATION_ROTATE180 => (height - y - 1) * width + (width - x - 1),
-                _ => (width - x - 1) * height + y,
-            } * 4;
+            let (dx, dy) = match rotation {
+                DXGI_MODE_ROTATION_ROTATE90 => (height - y - 1, x),
+                DXGI_MODE_ROTATION_ROTATE180 => (width - x - 1, height - y - 1),
+                _ => (y, width - x - 1),
+            };
+            let index = dy * dest_stride + dx * 4;
             let offset = y * stride + x * 4;
             destination[index..index + 3].copy_from_slice(&source[offset..offset + 3]);
             destination[index + 3] = 255;
@@ -376,20 +434,42 @@ fn copy_rotated(
 }
 
 fn new_pixels(width: u32, height: u32) -> Result<Vec<u8>> {
-    let length = u64::from(width) * u64::from(height) * 4;
+    let length = (u64::from(width) * u64::from(height)).saturating_mul(4);
     if width == 0 || height == 0 || width > 16384 || height > 16384 || length > 256 * 1024 * 1024 {
         return Err(Error::new(E_FAIL, "虚拟桌面尺寸超出可捕获范围"));
     }
     Ok(vec![0; length as usize])
 }
 
-fn compose_desktop(mut frames: Vec<Frame>) -> Result<Frame> {
-    if frames.len() == 1 {
-        return Ok(frames.pop().unwrap());
+// Validate the combined size before reading any monitor. DXGI writes
+// directly into its rectangle, including when a display is rotated.
+fn desktop_offset(desktop: &Frame, b: RECT) -> usize {
+    ((b.top - desktop.bounds.top) as usize * desktop.width as usize
+        + (b.left - desktop.bounds.left) as usize)
+        * 4
+}
+
+// Skip touching the entire output before readback on a contiguous desktop.
+// Equal total area alone is not enough when monitor rectangles overlap.
+fn covers_desktop(monitors: &[Monitor], width: u32, height: u32) -> bool {
+    let mut area = 0u64;
+    for (i, monitor) in monitors.iter().enumerate() {
+        let a = monitor.bounds;
+        if monitors[..i].iter().any(|other| {
+            let b = other.bounds;
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+        }) {
+            return false;
+        }
+        area += u64::from(a.right.abs_diff(a.left)) * u64::from(a.bottom.abs_diff(a.top));
     }
-    let bounds = frames
+    area == u64::from(width) * u64::from(height)
+}
+
+fn desktop_canvas(monitors: &[Monitor]) -> Result<Frame> {
+    let bounds = monitors
         .iter()
-        .map(|frame| frame.bounds)
+        .map(|m| m.bounds)
         .reduce(|a, b| RECT {
             left: a.left.min(b.left),
             top: a.top.min(b.top),
@@ -397,24 +477,13 @@ fn compose_desktop(mut frames: Vec<Frame>) -> Result<Frame> {
             bottom: a.bottom.max(b.bottom),
         })
         .ok_or_else(|| Error::new(E_FAIL, "没有可捕获的显示器"))?;
-    let (width, height) = (
-        (bounds.right - bounds.left) as u32,
-        (bounds.bottom - bounds.top) as u32,
-    );
+    let width = bounds.right.abs_diff(bounds.left);
+    let height = bounds.bottom.abs_diff(bounds.top);
     let mut pixels = new_pixels(width, height)?;
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
-    }
-    for frame in frames {
-        let local_x = (frame.bounds.left - bounds.left) as usize;
-        let local_y = (frame.bounds.top - bounds.top) as usize;
-        for (row, source) in frame
-            .pixels
-            .chunks_exact(frame.width as usize * 4)
-            .enumerate()
-        {
-            let offset = ((local_y + row) * width as usize + local_x) * 4;
-            pixels[offset..offset + source.len()].copy_from_slice(source);
+    if monitors.len() > 1 && !covers_desktop(monitors, width, height) {
+        // Uncovered gaps between offset monitors must be opaque black.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
         }
     }
     Ok(Frame {
@@ -428,6 +497,29 @@ fn compose_desktop(mut frames: Vec<Frame>) -> Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows D3D11 adapter, no desktop capture"]
+    fn device_cache_reuses_only_matching_adapters() -> Result<()> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+        let adapter = unsafe { factory.EnumAdapters1(0)? };
+        let mut idle = Vec::new();
+        let start = Instant::now();
+        let device = Device::checkout(&mut idle, &adapter)?;
+        let cold = start.elapsed();
+        let original = device.gpu.clone();
+        idle.push(device);
+        let start = Instant::now();
+        let mut reused = Device::checkout(&mut idle, &adapter)?;
+        eprintln!("device cold {cold:?}, cached {:?}", start.elapsed());
+        assert_eq!(reused.gpu, original);
+        assert!(idle.is_empty());
+        reused.adapter.1 ^= 1;
+        idle.push(reused);
+        let fresh = Device::checkout(&mut idle, &adapter)?;
+        assert_ne!(fresh.gpu, original);
+        Ok(())
+    }
 
     fn sample() -> Result<Desktop> {
         Ok(Desktop {
@@ -548,7 +640,27 @@ mod tests {
                 pixels: [44, 55, 66, 255].repeat(4),
             },
         ];
-        let desktop = compose_desktop(frames)?;
+        let monitors = frames
+            .iter()
+            .map(|f| Monitor {
+                bounds: f.bounds,
+                work: f.bounds,
+                dpi: 96,
+            })
+            .collect::<Vec<_>>();
+        let mut desktop = desktop_canvas(&monitors)?;
+        for frame in frames {
+            let offset = desktop_offset(&desktop, frame.bounds);
+            copy_rotated(
+                &frame.pixels,
+                frame.width as usize * 4,
+                frame.width as usize,
+                frame.height as usize,
+                DXGI_MODE_ROTATION_IDENTITY,
+                &mut desktop.pixels[offset..],
+                desktop.width as usize * 4,
+            );
+        }
         assert_eq!(
             desktop.bounds,
             RECT {
@@ -566,6 +678,45 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_outputs_do_not_mask_gaps_when_area_matches() -> Result<()> {
+        let monitor = |left, top, right, bottom| Monitor {
+            bounds: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            work: RECT::default(),
+            dpi: 96,
+        };
+        let aligned = [monitor(-2, 0, 0, 2), monitor(0, 0, 2, 2)];
+        assert!(covers_desktop(&aligned, 4, 2));
+        let overlap = [monitor(0, 0, 3, 2), monitor(2, 1, 4, 2)];
+        assert!(!covers_desktop(&overlap, 4, 2));
+        let canvas = desktop_canvas(&overlap)?;
+        assert_eq!(canvas.pixels[15], 255);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_virtual_desktop_before_readback() {
+        let r = RECT {
+            left: i32::MIN,
+            right: i32::MAX,
+            top: 0,
+            bottom: 10,
+        };
+        assert!(
+            desktop_canvas(&[Monitor {
+                bounds: r,
+                work: r,
+                dpi: 96
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rotates_pixels_with_their_row_pitch() {
         let raw = [
             1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6,
@@ -577,7 +728,19 @@ mod tests {
             (DXGI_MODE_ROTATION_ROTATE270, [2, 4, 6, 1, 3, 5]),
         ] {
             let mut pixels = [0u8; 24];
-            copy_rotated(&raw, 12, 2, 3, rotation, &mut pixels);
+            let pitch = if rotation == DXGI_MODE_ROTATION_ROTATE180 {
+                8
+            } else {
+                12
+            };
+            copy_rotated(&raw, 12, 2, 3, rotation, &mut pixels, pitch);
+            let mut padded = [11u8; 40];
+            copy_rotated(&raw, 12, 2, 3, rotation, &mut padded, pitch + 4);
+            for (row, expected) in pixels.chunks(pitch).enumerate() {
+                let start = row * (pitch + 4);
+                assert_eq!(&padded[start..start + pitch], expected);
+                assert_eq!(&padded[start + pitch..start + pitch + 4], &[11u8; 4]);
+            }
             let result: [u8; 6] = std::array::from_fn(|index| {
                 let pixel = pixels.as_chunks::<4>().0[index];
                 assert_eq!(pixel[3], 255);

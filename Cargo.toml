@@ -1,6 +1,6 @@
 [package]
 name = "st"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -10,9 +10,10 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# Keep the host, pixel loops and image codecs at level 3. Optimize only
-# bindings, configuration and plugin package handling for size.
+# Favor size in the host and metadata handling. Image codecs and their
+# compression dependencies inherit level 3 from the release profile.
 [profile.release.package]
+st = { opt-level = "s" }
 windows = { opt-level = "s" }
 serde_json = { opt-level = "s" }
 semver = { opt-level = "s" }

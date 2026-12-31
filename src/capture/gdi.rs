@@ -1,6 +1,6 @@
 //! Compatibility path for displays without DXGI Desktop Duplication.
 //! Enumerate independently so this also works when DXGI exposes no outputs.
-use super::{Desktop, Frame, Monitor, compose_desktop, geometry, new_pixels};
+use super::{Desktop, Frame, Monitor, desktop_canvas, desktop_offset, geometry, new_pixels};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, LPARAM, POINT, RECT},
@@ -29,14 +29,26 @@ pub(super) fn capture(only_monitor_at: Option<POINT>) -> Result<Desktop> {
 }
 
 fn capture_monitors(source: HDC, monitors: Vec<Monitor>) -> Result<Desktop> {
-    let frames = monitors
-        .iter()
-        .map(|m| read(source, m.bounds))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Desktop {
-        frame: compose_desktop(frames)?,
-        monitors,
-    })
+    let frame = if let [one] = monitors.as_slice() {
+        read(source, one.bounds)?
+    } else {
+        let mut desktop = desktop_canvas(&monitors)?;
+        for monitor in &monitors {
+            super::stage("兼容模式取帧")?;
+            let frame = read(source, monitor.bounds)?;
+            let base = desktop_offset(&desktop, monitor.bounds);
+            for (y, row) in frame
+                .pixels
+                .chunks_exact(frame.width as usize * 4)
+                .enumerate()
+            {
+                let offset = base + y * desktop.width as usize * 4;
+                desktop.pixels[offset..offset + row.len()].copy_from_slice(row);
+            }
+        }
+        desktop
+    };
+    Ok(Desktop { frame, monitors })
 }
 
 fn displays(only_monitor_at: Option<POINT>) -> Result<Vec<Monitor>> {

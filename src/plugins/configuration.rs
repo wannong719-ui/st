@@ -420,13 +420,10 @@ struct Saved {
 }
 
 fn location(id: &str) -> Result<(PathBuf, String)> {
-    let imported = super::imports::key(id).is_some();
-    if !valid_id(id) && !imported {
+    if !valid_id(id) {
         return Err(error("插件 ID 无效"));
     }
-    let origin = if imported {
-        "imported"
-    } else if super::development() {
+    let origin = if super::development() {
         "local"
     } else {
         "installed"
@@ -438,11 +435,10 @@ fn location(id: &str) -> Result<(PathBuf, String)> {
         thread_local! {static DIR:tempfile::TempDir=tempfile::tempdir().unwrap();}
         DIR.with(|dir| dir.path().to_owned())
     };
-    let path = directory.join("settings").join(origin).join(if imported {
-        format!("pkg-{id}.dpapi")
-    } else {
-        format!("{id}.dpapi")
-    });
+    let path = directory
+        .join("settings")
+        .join(origin)
+        .join(format!("{id}.dpapi"));
     Ok((
         path,
         format!("{}/{origin}/{id}", crate::settings::data_folder()),

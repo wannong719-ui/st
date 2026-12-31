@@ -436,7 +436,7 @@ impl Canvas {
 
     fn plugin_title(&mut self, p: &crate::plugins::Row, y: f32, index: usize, first_action: f32) {
         let width = first_action - 288. - 12.;
-        let local = p.local.is_some() || crate::plugins::development();
+        let local = crate::plugins::development();
         let meta = format!("v{}", p.version);
         let available = if local { width - 50. } else { width };
         self.name_with_meta(&p.name, &meta, 288., y - 10., available);
@@ -462,32 +462,16 @@ impl Canvas {
 
     fn row(&mut self, item: &Entry, y: f32, index: usize, activity: Option<&PluginActivity>) {
         let t = self.theme;
-        if !item
-            .plugin
-            .as_ref()
-            .and_then(|p| p.local.as_ref()?.icon.as_ref())
-            .is_some_and(|icon| {
-                crate::toolbar::custom_icon(
-                    &self.target,
-                    icon,
-                    257.,
-                    y,
-                    32.,
-                    if item.active { 1. } else { 0.62 },
-                )
-            })
-        {
-            self.extension_icon(
-                item.plugin
-                    .as_ref()
-                    .map(|p| (p.id.as_str(), p.profile.icon)),
-                item.id,
-                item.installed && !item.active,
-                239.,
-                y,
-                36.,
-            );
-        }
+        self.extension_icon(
+            item.plugin
+                .as_ref()
+                .map(|p| (p.id.as_str(), p.profile.icon)),
+            item.id,
+            item.installed && !item.active,
+            239.,
+            y,
+            36.,
+        );
         if let Some(p) = &item.plugin {
             let base = PLUGIN + index * 3;
             let progress = activity.and_then(|task| task.label_for(&p.id));
@@ -960,27 +944,13 @@ impl Canvas {
         })
     }
 
-    fn engine_title(
-        &self,
-        row: &EngineRow,
-        name: &str,
-        meta: &str,
-        top: f32,
-        icon: Option<&Vec<u8>>,
-    ) {
+    fn engine_title(&self, row: &EngineRow, name: &str, meta: &str, top: f32) {
         let y = if row.description.is_some() {
             top + 21.
         } else {
             top + row.height / 2.
         };
-        let offset = if icon.is_some_and(|pixels| {
-            crate::toolbar::custom_icon(&self.target, pixels, 241., y, 20., 1.)
-        }) {
-            28.
-        } else {
-            0.
-        };
-        self.name_with_meta(name, meta, 230. + offset, y, 460. - offset);
+        self.name_with_meta(name, meta, 230., y, 460.);
         if let Some(layout) = &row.description {
             self.draw_paragraph(layout, 230., top + 33., self.theme.muted);
         }
@@ -1041,11 +1011,6 @@ impl Canvas {
             used += row.height;
         }
         let pages = starts.len();
-        if let Some(index) = state.focus_engine.take() {
-            state
-                .plugin_page
-                .set(starts.partition_point(|&i| i <= index).saturating_sub(1));
-        }
         let page = state.plugin_page.get().min(pages - 1);
         state.plugin_page.set(page);
         let range = starts[page]..starts.get(page + 1).copied().unwrap_or(engines.len());
@@ -1072,7 +1037,7 @@ impl Canvas {
         }
         let bottom = TOP + windows.height + layouts.iter().map(|r| r.height).sum::<f32>();
         self.card(TOP, bottom - TOP);
-        self.engine_title(&windows, "Windows OCR", "系统内置", TOP, None);
+        self.engine_title(&windows, "Windows OCR", "系统内置", TOP);
         self.ocr_radio(
             OCR_WINDOWS,
             "Windows OCR",
@@ -1083,17 +1048,7 @@ impl Canvas {
         let activity = state.plugin_activity.borrow();
         for (i, (p, row)) in rows.iter().zip(layouts).enumerate() {
             self.line(top);
-            self.engine_title(
-                row,
-                &p.name,
-                &format!(
-                    "v{}{}",
-                    p.version,
-                    if p.local.is_some() { " · 本地" } else { "" }
-                ),
-                top,
-                p.local.as_ref().and_then(|i| i.icon.as_deref()),
-            );
+            self.engine_title(row, &p.name, &format!("v{}", p.version), top);
             let y = top + row.height / 2.;
             top += row.height;
             let more_x = END_X - ACTION_SPACING;
@@ -1627,11 +1582,7 @@ impl Canvas {
         let t = self.theme;
         let on = state.settings.borrow().plugin_updates.enabled(category);
         // Keep the switch stationary while the status changes length.
-        let right = if category == Category::Extension {
-            778.
-        } else {
-            818.
-        };
+        let right = 818.;
         let switch_x = right - 194.;
         let caption = "自动更新";
         let width = self.width(caption, 0);
@@ -1745,23 +1696,12 @@ impl Canvas {
         let loading = state.editor_load.get();
         let activity = state.plugin_activity.borrow();
         let activity = activity.as_ref().filter(|_| loading == EditorLoad::Idle);
-        if state.recording.get() != Some(HOTKEY_COUNT) {
-            if !dev {
-                self.action(
-                    EXTENSIONS_MORE,
-                    "扩展管理",
-                    802.,
-                    44.,
-                    Action::More(false),
-                    true,
-                );
+        if dev && state.recording.get() != Some(HOTKEY_COUNT) {
+            self.text("本地开发", 3, 605., 44., 99., t.accent);
+            if state.plugin_access_error.is_none() && activity.is_none() {
+                self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
             } else {
-                self.text("本地开发", 3, 605., 44., 99., t.accent);
-                if state.plugin_access_error.is_none() && activity.is_none() {
-                    self.link(RELOAD_LOCAL, "重载配置", 715., 44., 103.);
-                } else {
-                    self.text("重载配置", 4, 715., 44., 103., t.muted);
-                }
+                self.text("重载配置", 4, 715., 44., 103., t.muted);
             }
         }
         self.tabs(TAB, &TABS, state.filter.get() as usize, 208., 100., 322.);
@@ -1944,9 +1884,7 @@ impl Canvas {
 
     fn remove_prompt(&mut self, p: &crate::plugins::Row, settings: &Settings) -> Result<()> {
         let engine = p.profile.category == Category::Ocr;
-        let title = if p.local.is_some() {
-            "卸载本地扩展？"
-        } else if engine {
+        let title = if engine {
             "卸载识别引擎？"
         } else {
             "卸载扩展？"
@@ -2317,6 +2255,9 @@ impl Canvas {
             self.update_controls(state);
         }
         self.text("本地数据", 6, 209., 291., 400., t.muted);
+        if state.plugin_access_error.is_none() && !crate::plugins::development() {
+            self.link(OPEN_PLUGIN_DIR, "打开扩展目录", 700., 291., 118.);
+        }
         self.local_data();
     }
 
@@ -2420,7 +2361,7 @@ impl Canvas {
             ("截图历史", crate::history::History::directory()),
             ("贴图备份", crate::pin::backup_dir()),
             ("剪贴板历史", crate::clipboard_history::History::directory()),
-            ("插件目录", crate::plugins::Manager::directory()),
+            ("扩展目录", crate::plugins::Manager::directory()),
         ]
         .into_iter()
         .enumerate()
@@ -2579,7 +2520,7 @@ impl Canvas {
                 )?
                 .0,
             );
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory = crate::output::drawing_factory()?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {

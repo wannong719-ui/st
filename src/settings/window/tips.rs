@@ -154,6 +154,7 @@ impl State {
         }
         let Some(id) = self
             .controls
+            .borrow()
             .iter()
             .chain(self.choice_controls.borrow().iter())
             .find_map(|&(id, hwnd)| (hwnd == msg.hwnd).then_some(id))

@@ -46,7 +46,7 @@ pub fn edit_image(
     owner: HWND,
     manager: Manager,
     editor: Editor,
-    frame: Frame,
+    frame: impl Into<Arc<Frame>>,
     options: Rc<RefCell<crate::settings::Settings>>,
 ) -> Result<()> {
     let light = options.borrow().appearance.light();
@@ -59,7 +59,7 @@ impl ImageEditor {
     fn view(
         manager: Manager,
         editor: Editor,
-        frame: Frame,
+        frame: impl Into<Arc<Frame>>,
         options: Rc<RefCell<crate::settings::Settings>>,
         light: bool,
     ) -> Result<View> {
@@ -67,7 +67,7 @@ impl ImageEditor {
             return Err(Error::new(E_FAIL, "请先在扩展管理中检查插件设置"));
         }
         let mut view = View::plain(light);
-        let source = Arc::new(frame);
+        let source = frame.into();
         view.image = Some(source.clone());
         view.actions = Some(ImageActions {
             variation: None,

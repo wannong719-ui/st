@@ -91,6 +91,7 @@ impl Window {
         let state = &self.0;
         state.plugin_status.borrow_mut().clear();
         state.discard_editor()?;
+        state.ensure_editor_fields()?;
         state.page.set(Page::Extensions);
         let mut focus = None;
         for (i, f) in editor.schema.fields.iter().enumerate() {
@@ -194,6 +195,42 @@ impl State {
                 )?;
             }
             self.above_capture.set(false);
+        }
+        Ok(())
+    }
+
+    // Do not allocate twenty hidden editor controls when opening General.
+    // Insert them after Back to retain the original keyboard navigation order.
+    pub(super) fn ensure_editor_fields(&self) -> Result<()> {
+        let mut previous = self.control(BACK);
+        for i in 0..MAX_FIELDS {
+            for id in [INPUT + i, FIELD + i] {
+                let mut child = self.control(id);
+                if child.is_invalid() {
+                    child = self.create_control(id)?;
+                    self.controls.borrow_mut().push((id, child));
+                    unsafe {
+                        if is_input(id) {
+                            SendMessageW(
+                                child,
+                                WM_SETFONT,
+                                Some(WPARAM(self.font.get().0 as usize)),
+                                None,
+                            );
+                        }
+                        SetWindowPos(
+                            child,
+                            Some(previous),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        )?;
+                    }
+                }
+                previous = child;
+            }
         }
         Ok(())
     }

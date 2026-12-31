@@ -287,6 +287,37 @@ fn missing_signatures_never_load_pre_080_catalogs() {
 }
 
 #[test]
+fn retired_imports_are_ignored_even_with_a_saved_approval() -> Result<()> {
+    let store = tempfile::tempdir()?;
+    let dir = store.path().join("imported");
+    fs::create_dir(&dir)?;
+    let digest = "a".repeat(64);
+    let manifest = serde_json::json!({
+        "api_version":3,"capability":"image","id":"demo.test","name":"Demo","description":"Old import",
+        "version":"1.0.0","author":"Demo","min_st_version":"0.6.0",
+        "platform":"windows-x86_64","mode":"once","input":"image","output":"text",
+        "entrypoints":["screenshot"],"network":false,"executable_sha256":"0".repeat(64)
+    });
+    let receipt = serde_json::json!({
+        "icon":null,"channel":crate::settings::data_folder(),
+        "digest":digest,"manifest":manifest.to_string()
+    });
+    let sealed = crate::protection::protect(receipt.to_string().as_bytes(), true)?;
+    let approval = dir.join("pkg-demo.test.approval");
+    let archive = dir.join(format!("{digest}.stplugin"));
+    fs::write(&approval, &sealed)?;
+    fs::write(&archive, b"old package")?;
+    fs::write(store.path().join("st.demo.stplugin"), b"unsigned")?;
+    let manager = Manager::at(store.path())?;
+    assert!(manager.installed.is_empty());
+    assert!(manager.rows(&Settings::default()).is_empty());
+    assert!(configuration::load(&format!("demo.test@{digest}")).is_err());
+    assert_eq!(fs::read(approval)?, sealed);
+    assert_eq!(fs::read(archive)?, b"old package");
+    Ok(())
+}
+
+#[test]
 fn development_is_opt_in() {
     assert!(configure(&["st".into()]).is_ok());
     assert!(!development());

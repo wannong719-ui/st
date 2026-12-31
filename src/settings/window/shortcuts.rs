@@ -2,11 +2,8 @@ use super::*;
 use crate::extension_keys;
 use crate::plugins::{Capability, Row};
 
-fn available(p: &Row, global: bool) -> bool {
-    p.installed
-        && p.profile.category == Category::Extension
-        && (p.local.as_ref().is_none_or(|l| l.screenshot)
-            || global && p.profile.capability == Capability::Text)
+fn available(p: &Row) -> bool {
+    p.installed && p.profile.category == Category::Extension
 }
 fn keys(p: &Row, s: &Settings, offset: usize) -> Vec<Item> {
     let bindings = s.binding(&p.id);
@@ -15,7 +12,7 @@ fn keys(p: &Row, s: &Settings, offset: usize) -> Vec<Item> {
         (false, "截图内快捷键", &bindings.capture),
         (true, "全局快捷键", &bindings.global),
     ] {
-        if available(p, global) {
+        if available(p) {
             let key = if value.is_empty() { "未设置" } else { value };
             items.push(Item::new(offset + usize::from(global), "\u{e765}", label).shortcut(key));
         }
@@ -29,7 +26,7 @@ impl State {
             .borrow()
             .iter()
             .filter_map(|e| e.plugin.clone())
-            .filter(|p| available(p, true))
+            .filter(available)
             .collect()
     }
 
@@ -78,14 +75,7 @@ impl State {
         let mut items = rows
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                let label = if p.local.is_some() {
-                    format!("{} · 本地", p.name)
-                } else {
-                    p.name.clone()
-                };
-                Item::group("", &label, keys(p, &self.settings.borrow(), 1 + i * 2))
-            })
+            .map(|(i, p)| Item::group("", &p.name, keys(p, &self.settings.borrow(), 1 + i * 2)))
             .collect::<Vec<_>>();
         if rows.is_empty() {
             items.push(Item::new(1, "", "暂无可绑定的扩展").enabled(false));
@@ -105,7 +95,7 @@ impl State {
     }
 
     pub(super) fn record_binding(&self, p: &Row, global: bool) -> Result<()> {
-        if !available(p, global) {
+        if !available(p) {
             return Ok(());
         }
         self.feedback.take();
@@ -116,7 +106,7 @@ impl State {
 
     pub(super) fn finish_binding(&self, id: String, global: bool, value: String) -> Result<()> {
         let rows = self.bindable();
-        if !rows.iter().any(|p| p.id == id && available(p, global)) {
+        if !rows.iter().any(|p| p.id == id) {
             return Ok(());
         }
         let mut replace = None;
@@ -127,7 +117,6 @@ impl State {
                 rows.iter().find(|p| {
                     p.id != id
                         && p.tool.enabled
-                        && available(p, global)
                         && super::super::parse_hotkey(&extension_keys::key(&s, &p.id, global))
                             .ok()
                             .flatten()

@@ -10,6 +10,7 @@ use std::{
     fs,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
@@ -66,7 +67,7 @@ const DARK_BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
 
 struct PinImage {
     clipboard_sequence: Cell<u32>,
-    frame: RefCell<Frame>,
+    frame: RefCell<Arc<Frame>>,
     owner: HWND,
     group: Cell<u8>,
     id: RefCell<String>,
@@ -78,7 +79,7 @@ struct PinImage {
     drag: Cell<Option<(POINT, POINT)>>,
 }
 
-pub fn with_frame<T>(hwnd: HWND, action: impl FnOnce(&Frame) -> T) -> Option<T> {
+pub fn with_frame<T>(hwnd: HWND, action: impl FnOnce(&Arc<Frame>) -> T) -> Option<T> {
     let image = pin_image(hwnd)?;
     Some(action(&image.frame.borrow()))
 }
@@ -158,11 +159,15 @@ pub fn paste(instance: HINSTANCE, owner: HWND, options: Rc<RefCell<Settings>>) -
 pub fn show(
     instance: HINSTANCE,
     owner: HWND,
-    frame: Frame,
+    frame: impl Into<Arc<Frame>>,
     near_cursor: bool,
     options: Rc<RefCell<Settings>>,
 ) -> Result<HWND> {
     let hwnd = create(instance, owner, frame, near_cursor, options)?;
+    reveal(hwnd, owner)
+}
+
+fn reveal(hwnd: HWND, owner: HWND) -> Result<HWND> {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -173,11 +178,33 @@ pub fn show(
 fn create(
     instance: HINSTANCE,
     owner: HWND,
-    frame: Frame,
+    frame: impl Into<Arc<Frame>>,
     near_cursor: bool,
     options: Rc<RefCell<Settings>>,
 ) -> Result<HWND> {
-    let monitor = target_monitor(frame.bounds, near_cursor);
+    let frame = frame.into();
+    let renderer = Renderer::new(&frame)?;
+    create_at(
+        instance,
+        owner,
+        frame.bounds,
+        frame,
+        renderer,
+        near_cursor,
+        options,
+    )
+}
+
+fn create_at(
+    instance: HINSTANCE,
+    owner: HWND,
+    bounds: RECT,
+    frame: Arc<Frame>,
+    renderer: Renderer,
+    near_cursor: bool,
+    options: Rc<RefCell<Settings>>,
+) -> Result<HWND> {
+    let monitor = target_monitor(bounds, near_cursor);
     let border = monitor_border(monitor);
     let inset = border * 2;
     let area = inset_rect(work_area(monitor), inset);
@@ -186,10 +213,9 @@ fn create(
     let (left, top) = if near_cursor && unsafe { GetCursorPos(&mut cursor) }.is_ok() {
         (cursor.x - size.cx / 2, cursor.y - size.cy / 2)
     } else {
-        (frame.bounds.left, frame.bounds.top)
+        (bounds.left, bounds.top)
     };
     let content = positioned_rect(area, POINT { x: left, y: top }, size);
-    let renderer = Renderer::new(&frame)?;
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -539,7 +565,7 @@ impl PinImage {
             self.border.get(),
             self.opacity.get(),
         )?;
-        self.frame.replace(rotated);
+        self.frame.replace(Arc::new(rotated));
         self.renderer.replace(renderer);
         self.id.replace(new_id());
         Ok(())
@@ -547,7 +573,7 @@ impl PinImage {
 
     fn duplicate(&self, hwnd: HWND) -> Result<HWND> {
         let instance = HINSTANCE(unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) } as _);
-        let mut frame = self.frame.borrow().clone();
+        let frame = self.frame.borrow().clone();
         let bounds = self.content_bounds(hwnd)?;
         let monitor = target_monitor(bounds, false);
         let area = work_area(monitor);
@@ -562,14 +588,25 @@ impl PinImage {
         } else {
             -offset
         };
-        frame.bounds = rect_at(
+        let placement = rect_at(
             POINT {
                 x: bounds.left + dx,
                 y: bounds.top + dy,
             },
             scaled_size(frame.width, frame.height, 1.0),
         );
-        show(instance, self.owner, frame, false, self.options.clone())
+        let renderer = self.renderer.borrow().clone();
+        renderer.hint.set(ThroughHint::Off);
+        let duplicate = create_at(
+            instance,
+            self.owner,
+            placement,
+            frame,
+            renderer,
+            false,
+            self.options.clone(),
+        )?;
+        reveal(duplicate, self.owner)
     }
 
     fn menu(&self, hwnd: HWND, mut point: POINT) -> Result<()> {
@@ -629,14 +666,8 @@ impl PinImage {
                 COPY => clipboard::copy_image(hwnd, &self.frame.borrow()),
                 DUPLICATE => self.duplicate(hwnd).map(|_| ()),
                 SAVE => {
-                    let options = self.options.borrow().clone();
-                    output::save_image(
-                        hwnd,
-                        &self.frame.borrow(),
-                        options.format,
-                        &options.save_directory,
-                    )
-                    .map(|_| ())
+                    crate::image_jobs::request(hwnd, self.frame.borrow().clone());
+                    Ok(())
                 }
                 ORIGINAL => {
                     let rect = self.content_bounds(hwnd)?;
@@ -880,68 +911,99 @@ fn read_backup(path: &std::path::Path) -> Result<Backup> {
     }
 }
 
-pub fn backup_all(owner: HWND, enabled: bool) -> Result<()> {
-    if !enabled {
-        return Ok(());
+// Only snapshot window state on the UI thread. The worker owns no HWND
+// or borrowed PinImage and a later rotation replaces, never mutates, the frame.
+pub struct Snapshot(Vec<(SavedPin, Arc<Frame>)>);
+
+pub fn snapshot(owner: HWND) -> Result<Snapshot> {
+    let mut pins = Vec::new();
+    for hwnd in windows_owned(owner) {
+        let Some(image) = pin_image(hwnd) else {
+            continue;
+        };
+        let id = image.id.borrow().clone();
+        let bounds = image.content_bounds(hwnd)?;
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let pin = SavedPin {
+            id,
+            rect: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            opacity: image.opacity.get(),
+            group: image.group.get(),
+            visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            topmost: style & WS_EX_TOPMOST.0 != 0,
+            transparent: style & WS_EX_TRANSPARENT.0 != 0,
+            border_hidden: image.border.get() == 0,
+        };
+        pins.push((pin, image.frame.borrow().clone()));
     }
-    let directory = backup_dir()?;
-    backup_to(owner, enabled, &directory)
+    Ok(Snapshot(pins))
 }
 
-fn backup_to(owner: HWND, enabled: bool, directory: &std::path::Path) -> Result<()> {
-    let old = read_backup(directory)?;
-    let mut pins = Vec::new();
-    let mut created = Vec::new();
-    let result = (|| {
-        if enabled {
-            for hwnd in windows_owned(owner) {
-                let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinImage;
-                let Some(image) = (unsafe { pointer.as_ref() }) else {
-                    continue;
-                };
-                let id = image.id.borrow().clone();
-                let path = directory.join(format!("{id}.png"));
-                if !path.exists() {
-                    fs::create_dir_all(directory).map_err(data_error)?;
-                    output::write_image(&path, &output::png_bytes(&image.frame.borrow())?)
-                        .map_err(data_error)?;
+impl Snapshot {
+    pub fn save(self) -> Result<()> {
+        self.write(&backup_dir()?)
+    }
+
+    fn write(self, directory: &std::path::Path) -> Result<()> {
+        self.write_with(directory, output::png_bytes)
+    }
+
+    fn write_with(
+        self,
+        directory: &std::path::Path,
+        mut encode: impl FnMut(&Frame) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let old = read_backup(directory)?;
+        let mut pins = Vec::new();
+        let mut created = Vec::new();
+        let result = (|| {
+            // Keep independent files and IDs, but encode a shared frame only
+            // once per snapshot. Process one group at a time to bound PNG memory.
+            let mut groups = std::collections::HashMap::new();
+            for (pin, frame) in self.0 {
+                let path = directory.join(format!("{}.png", pin.id));
+                if !path.try_exists().map_err(data_error)? {
+                    let group = groups
+                        .entry(Arc::as_ptr(&frame))
+                        .or_insert_with(|| (frame, Vec::new()));
+                    group.1.push(path);
+                }
+                pins.push(pin);
+            }
+            if !groups.is_empty() {
+                fs::create_dir_all(directory).map_err(data_error)?;
+            }
+            for (frame, paths) in groups.into_values() {
+                let bytes = encode(&frame)?;
+                for path in paths {
+                    output::write_image(&path, &bytes).map_err(data_error)?;
                     created.push(path);
                 }
-                let bounds = image.content_bounds(hwnd)?;
-                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-                pins.push(SavedPin {
-                    id,
-                    rect: [bounds.left, bounds.top, bounds.right, bounds.bottom],
-                    opacity: image.opacity.get(),
-                    group: image.group.get(),
-                    visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
-                    topmost: style & WS_EX_TOPMOST.0 != 0,
-                    transparent: style & WS_EX_TRANSPARENT.0 != 0,
-                    border_hidden: image.border.get() == 0,
-                });
+            }
+            if pins.is_empty() && old.pins.is_empty() {
+                return Ok(());
+            }
+            fs::create_dir_all(directory).map_err(data_error)?;
+            let backup = Backup { pins };
+            let text = toml::to_string(&backup).map_err(data_error)?;
+            output::write_image(&directory.join("index.toml"), text.as_bytes())
+                .map_err(data_error)?;
+            for previous in old.pins {
+                if valid_backup_id(&previous.id)
+                    && !backup.pins.iter().any(|pin| pin.id == previous.id)
+                {
+                    let _ = fs::remove_file(directory.join(format!("{}.png", previous.id)));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for path in created {
+                let _ = fs::remove_file(path);
             }
         }
-        if pins.is_empty() && old.pins.is_empty() {
-            return Ok(());
-        }
-        fs::create_dir_all(directory).map_err(data_error)?;
-        let backup = Backup { pins };
-        let text = toml::to_string(&backup).map_err(data_error)?;
-        output::write_image(&directory.join("index.toml"), text.as_bytes()).map_err(data_error)?;
-        for previous in old.pins {
-            if valid_backup_id(&previous.id) && !backup.pins.iter().any(|pin| pin.id == previous.id)
-            {
-                let _ = fs::remove_file(directory.join(format!("{}.png", previous.id)));
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        for path in created {
-            let _ = fs::remove_file(path);
-        }
+        result
     }
-    result
 }
 
 pub fn restore_all(instance: HINSTANCE, owner: HWND, options: Rc<RefCell<Settings>>) -> Result<()> {
@@ -1047,7 +1109,7 @@ fn restore_from(
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SurfaceStyle {
     border: i32,
     hint: ThroughHint,
@@ -1055,13 +1117,17 @@ struct SurfaceStyle {
     opacity: u8,
 }
 
+// Copies share the source bitmap and its compatible DC target on the UI
+// thread. Each redraw binds a fresh surface and completes before presenting
+// the window. A clone can keep displaying the previous surface unchanged.
+#[derive(Clone)]
 struct Renderer {
     target: ID2D1DCRenderTarget,
     bitmap: ID2D1Bitmap,
     light_border: ID2D1SolidColorBrush,
     dark_border: ID2D1SolidColorBrush,
     hint: Cell<ThroughHint>,
-    surface: RefCell<Option<(Surface, SurfaceStyle)>>,
+    surface: RefCell<Option<(Rc<Surface>, SurfaceStyle)>>,
 }
 
 fn premultiply(pixels: &[u8]) -> Cow<'_, [u8]> {
@@ -1086,7 +1152,7 @@ impl Renderer {
         };
         let premultiplied = premultiply(&frame.pixels);
         unsafe {
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory = crate::output::drawing_factory()?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: format,
@@ -1182,7 +1248,7 @@ impl Renderer {
                 let result = hint.draw(&self.target, inset_rect(bounds, 2 * border), style.dpi);
                 self.target.EndDraw(None, None)?;
                 result?;
-                *current = Some((surface, style));
+                *current = Some((Rc::new(surface), style));
             }
             let (surface, _) = current.as_ref().unwrap();
             surface.present(
@@ -1335,6 +1401,51 @@ pub(crate) fn export_preview(surface: &Surface, path: std::ffi::OsString) {
 mod tests {
     use super::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    #[test]
+    fn shared_backup_encodes_once_and_removes_files_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frame = Arc::new(Frame {
+            width: 1,
+            height: 1,
+            bounds: RECT {
+                right: 1,
+                bottom: 1,
+                ..Default::default()
+            },
+            pixels: vec![1, 2, 3, 255],
+        });
+        let pin = |id: &str| {
+            (
+                SavedPin {
+                    id: id.into(),
+                    rect: [0, 0, 1, 1],
+                    opacity: 255,
+                    group: 0,
+                    visible: true,
+                    topmost: true,
+                    transparent: false,
+                    border_hidden: false,
+                },
+                frame.clone(),
+            )
+        };
+        let mut calls = 0;
+        Snapshot(vec![pin("1"), pin("2")]).write_with(dir.path(), |frame| {
+            calls += 1;
+            output::png_bytes(frame)
+        })?;
+        assert_eq!(calls, 1);
+        let first = dir.path().join("1.png");
+        let second = dir.path().join("2.png");
+        assert_eq!(fs::read(&first)?, fs::read(&second)?);
+        Snapshot(vec![pin("2")])
+            .write_with(dir.path(), |_| panic!("must reuse existing backup"))?;
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert_eq!(read_backup(dir.path())?.pins.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn opaque_pins_borrow_pixels_and_alpha_pins_keep_source_intact() {
@@ -1550,8 +1661,33 @@ mod tests {
         assert!(unsafe { IsWindowVisible(first.0) }.as_bool());
         assert_eq!(windows_owned(owner.0).len(), 2);
         let duplicate = Window(first_image.duplicate(first.0)?);
-        assert_eq!(pin_image(duplicate.0).unwrap().clipboard_sequence.get(), 0);
+        let shared = with_frame(duplicate.0, Arc::clone).unwrap();
+        assert!(Arc::ptr_eq(&shared, &first_image.frame.borrow()));
+        let copy = pin_image(duplicate.0).unwrap();
+        assert_eq!(copy.clipboard_sequence.get(), 0);
         assert_eq!(windows_owned(owner.0).len(), 3);
+        let cached = |image: &PinImage| {
+            let renderer = image.renderer.borrow();
+            let surface = renderer.surface.borrow();
+            (
+                renderer.bitmap.clone(),
+                Rc::clone(&surface.as_ref().unwrap().0),
+            )
+        };
+        {
+            let (bitmap, surface) = cached(first_image);
+            let original = surface_pixels(&surface);
+            assert_eq!(cached(&copy).0, bitmap);
+            assert!(Rc::ptr_eq(&cached(&copy).1, &surface));
+            copy.update_border(duplicate.0, 0)?;
+            assert!(!Rc::ptr_eq(&cached(&copy).1, &surface));
+            copy.rotate(duplicate.0)?;
+            assert_ne!(cached(&copy).0, bitmap);
+            assert_eq!(cached(first_image).0, bitmap);
+            assert_eq!(surface_pixels(&cached(first_image).1), original);
+            assert_eq!(first_image.frame.borrow().width, 32);
+        }
+        drop(copy);
         drop(duplicate);
         unsafe {
             let _ = ShowWindow(first.0, SW_HIDE);
@@ -1631,7 +1767,7 @@ mod tests {
         );
         set_click_through(second.0, true)?;
         let directory = std::env::temp_dir().join(format!("st-pins-test-{}", new_id()));
-        backup_to(owner.0, true, &directory)?;
+        snapshot(owner.0)?.write(&directory)?;
         assert_eq!(read_backup(&directory)?.pins.len(), 2);
         drop(first);
         drop(second);
@@ -1663,7 +1799,7 @@ mod tests {
                 DestroyWindow(hwnd)?;
             }
         }
-        backup_to(owner.0, true, &directory)?;
+        snapshot(owner.0)?.write(&directory)?;
         fs::remove_file(directory.join("index.toml")).map_err(data_error)?;
         fs::remove_dir(directory).map_err(data_error)?;
         Ok(())

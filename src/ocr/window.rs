@@ -82,7 +82,6 @@ struct ImageActions {
 }
 
 pub struct View {
-    text_extensions: Vec<(String, String)>,
     translator: Option<String>,
     editor: Option<Box<ImageEditor>>,
     actions: Option<ImageActions>,
@@ -95,16 +94,6 @@ pub struct View {
 }
 
 impl View {
-    pub fn with_text_extensions(
-        mut self,
-        manager: &crate::plugins::Manager,
-        settings: &crate::settings::Settings,
-    ) -> Self {
-        self.text_extensions = manager.text_extensions(settings);
-        self.translator = manager.translator(settings);
-        self
-    }
-
     fn compact(&self) -> bool {
         self.image.is_none() && !self.translate
     }
@@ -116,10 +105,11 @@ impl View {
             .or_else(|| self.image.clone())
     }
 
-    pub fn recognition(light: bool, image: Arc<Frame>, translate: bool) -> Self {
+    pub fn recognition(light: bool, image: Arc<Frame>, translator: Option<String>) -> Self {
         Self {
             image: Some(image),
-            translate,
+            translate: translator.is_some(),
+            translator,
             ..Self::plain(light)
         }
     }
@@ -146,8 +136,7 @@ impl View {
         } else if let Some(frame) = image
             && (manager.is(id, crate::plugins::Capability::Textpick) || manager.is_engine(id))
         {
-            return Self::recognition(light, frame, manager.can_translate(settings))
-                .with_text_extensions(manager, settings);
+            return Self::recognition(light, frame, manager.translator(settings));
         }
         view
     }
@@ -155,7 +144,6 @@ impl View {
     pub fn plain(light: bool) -> Self {
         Self {
             image: None,
-            text_extensions: Vec::new(),
             translator: None,
             actions: None,
             editor: None,
@@ -723,14 +711,7 @@ fn create(
                 (TARGET, "目标语言"),
                 (EDIT, ""),
                 (OUTPUT, ""),
-                (
-                    TRANSLATE,
-                    if state.view.text_extensions.is_empty() {
-                        "翻译"
-                    } else {
-                        "文字扩展"
-                    },
-                ),
+                (TRANSLATE, "翻译"),
                 (
                     SAVE,
                     if picture {
@@ -774,9 +755,7 @@ fn create(
                     || (matches!(id, IMAGE_SETTINGS | REGENERATE) && !configurable)
                     || ((BACK..=OUTPUT).contains(&id) && !state.view.translate)
                     || (id == BACK && state.view.image.is_none())
-                    || (id == TRANSLATE
-                        && !state.view.translate
-                        && state.view.text_extensions.is_empty())
+                    || (id == TRANSLATE && !state.view.translate)
                     || (id == CONFIGURE && !state.view.translate)
                     || (id == RETRY && !state.view.image_translation)
                     || (((SMALLER..=FIT).contains(&id) || id == LAYOUT)
@@ -1104,7 +1083,6 @@ impl State {
             COPY => ("\u{e8c8}", "复制全文"),
             SAVE => ("\u{e74e}", "保存文本"),
             TRANSLATE if self.translation.has_preview() => ("\u{e8c1}", "返回翻译"),
-            TRANSLATE if !self.view.text_extensions.is_empty() => ("\u{e74c}", "扩展"),
             TRANSLATE => ("\u{e8c1}", "翻译"),
             PIN => (if active { "\u{e77a}" } else { "\u{e718}" }, ""),
             FIT => ("\u{e9a6}", "适应"),
@@ -1169,51 +1147,6 @@ impl State {
                 }
             }
         }
-    }
-
-    fn choose_text_extension(self: &Rc<Self>, hwnd: HWND) -> Result<()> {
-        use popup::menu::{self, Item};
-        let button = unsafe { GetDlgItem(Some(hwnd), TRANSLATE as i32)? };
-        let mut items = Vec::new();
-        if self.view.translate {
-            items.push(Item::new(1, "\u{e8c1}", "翻译"));
-            items.push(Item::separator());
-        }
-        for (i, (_, name)) in self.view.text_extensions.iter().enumerate() {
-            items.push(Item::new(i + 2, "\u{e74c}", name));
-        }
-        let picked = menu::below(hwnd, button, self.view.light, items)?;
-        if picked == 1 && self.view.translate {
-            return self.start_translation(hwnd);
-        }
-        let Some((id, name)) = picked
-            .checked_sub(2)
-            .and_then(|i| self.view.text_extensions.get(i))
-        else {
-            return Ok(());
-        };
-        let edit = unsafe { GetDlgItem(Some(hwnd), EDIT as i32)? };
-        let (start, end) = selection::range(edit);
-        let full = result_text(hwnd)?;
-        let text = if start < end {
-            let units: Vec<_> = full.encode_utf16().collect();
-            String::from_utf16(units.get(start..end).unwrap_or_default()).unwrap_or_default()
-        } else if popup::dialog::confirm(
-            hwnd,
-            "使用全部文字？",
-            &format!("没有选中文字。将识别结果全文交给「{name}」处理？"),
-            "使用全文",
-            false,
-        ) {
-            full
-        } else {
-            return Ok(());
-        };
-        if !text.trim().is_empty() {
-            crate::HOST_EVENTS
-                .with_borrow_mut(|q| q.push_back(crate::HostEvent::LocalText(id.clone(), text)));
-        }
-        Ok(())
     }
 
     fn command(self: &Rc<Self>, hwnd: HWND, id: usize, code: u32) -> Result<()> {
@@ -1306,13 +1239,6 @@ impl State {
                 }
                 SAVE => {
                     crate::output::save_text(hwnd, &self.export_text(hwnd)?)?;
-                }
-                TRANSLATE
-                    if !self.view.text_extensions.is_empty()
-                        && !self.translation.active()
-                        && !self.translation.has_preview() =>
-                {
-                    self.choose_text_extension(hwnd)?;
                 }
                 TRANSLATE if self.view.translate => self.start_translation(hwnd)?,
                 _ => {}

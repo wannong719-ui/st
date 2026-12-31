@@ -1,7 +1,7 @@
 //! Only idle executables are reused. A checkout owns its private directory until
 //! the one-shot child exits, including when F6 and F7 overlap.
 use super::runtime::Check;
-use super::{Capability, Manager, Manifest, User, error, imports, package, runtime, worker};
+use super::{Capability, Manager, Manifest, User, error, package, runtime, worker};
 use std::{
     fs::{self, File},
     io::{Cursor, Read},
@@ -134,17 +134,6 @@ impl Cache {
         data: Vec<u8>,
         check: Check,
     ) -> Result<Vec<u8>> {
-        if let Some((_, digest)) = imports::key(&expected.id) {
-            let mut job = self.checkout(expected);
-            // The local archive digest and DPAPI receipt are checked on every call.
-            let bytes = imports::snapshot(expected)?;
-            job.prepare(digest.into(), || {
-                runtime::check(check)?;
-                imports::executable(&bytes, expected)
-            })?;
-            drop(bytes);
-            return job.run(data, check);
-        }
         let path = Manager::directory()?.join(format!("{}.stplugin", expected.id));
         self.signed(&path, expected, data, check)
     }
@@ -158,6 +147,18 @@ impl Cache {
     ) -> Result<Vec<u8>> {
         let mut job = self.checkout(expected);
         let user = User::current()?;
+        if let Some(token) = user.token()
+            && expected.capability == Capability::Ocr
+            && worker::installed_ocr(&expected.id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(path)
+        {
+            // An empty package asks the verified normal-user worker to open
+            // the installed OCR archive, avoiding a second model-sized copy.
+            return worker::request(&user, token, expected, Vec::new(), data, None, check);
+        }
         let bytes = user.files(|| package::read(path, package::limit(&expected.id)))?;
         if job.program.is_none() {
             runtime::check(check)?;
@@ -250,7 +251,6 @@ impl Job<'_> {
             runtime::command(program.dir.path()),
             data,
             self.expected.output == "image",
-            self.expected.capability,
             check,
         );
         // A cancelled process has already been reaped. Keep only its clean,

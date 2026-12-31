@@ -96,11 +96,7 @@ const UPDATE_ALL: usize = 167;
 const AUTO_UPDATE: usize = 168;
 const REFRESH_CATALOG: usize = 169;
 const EXTENSION_KEYS: usize = 60;
-const EXTENSIONS_MORE: usize = 59;
-const MENU_IMPORT: usize = 1;
-const MENU_GUIDE: usize = 2;
-const MENU_FOLDER: usize = 3;
-const GUIDE_URL: &str = "https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3";
+const OPEN_PLUGIN_DIR: usize = 59;
 const UPDATES_PER_PAGE: usize = 7;
 const PLUGIN: usize = 200;
 const PER_PAGE: usize = 7;
@@ -131,7 +127,6 @@ pub enum Request {
     Close,
     ClearHistory,
     RefreshCatalog,
-    ImportLocal,
     AutoUpdate(Category),
     UpdateAll(Category),
     UpdatesConfirmed(Vec<DownloadPrompt>),
@@ -173,10 +168,7 @@ pub enum Request {
 impl Request {
     // Each queued edit applies to the latest saved settings, including edits made on another page.
     pub fn update(self, settings: &mut Settings) -> Result<()> {
-        let check_keys = matches!(
-            self,
-            Self::Hotkey(..) | Self::Toggle(4 | 3) | Self::Defaults
-        );
+        let check_keys = matches!(self, Self::Hotkey(..) | Self::Toggle(4) | Self::Defaults);
         match self {
             Self::Binding {
                 id,
@@ -213,8 +205,7 @@ impl Request {
                     tool.enabled = !tool.enabled;
                 }
             }
-            Self::ImportLocal
-            | Self::RefreshCatalog
+            Self::RefreshCatalog
             | Self::UpdateAll(_)
             | Self::UpdatesConfirmed(_)
             | Self::Plugin(_)
@@ -383,7 +374,6 @@ impl PluginPrompt {
 fn plugin_menu(p: &crate::plugins::Row, dev: bool) -> Vec<Item> {
     let mut items = Vec::new();
     if p.tool.enabled
-        && p.local.as_ref().is_none_or(|input| input.file)
         && p.profile.category == Category::Extension
         && p.profile.capability != crate::plugins::Capability::Interactive
     {
@@ -426,7 +416,7 @@ struct State {
     hwnd: HWND,
     owner: HWND,
     instance: HINSTANCE,
-    controls: Vec<(usize, HWND)>,
+    controls: RefCell<Vec<(usize, HWND)>>,
     choice_controls: RefCell<Vec<(usize, HWND)>>,
     page: Cell<Page>,
     changelog: Cell<Option<changelog::Scroll>>,
@@ -447,7 +437,6 @@ struct State {
 
     filter: Cell<i32>,
     plugin_page: Cell<usize>,
-    focus_engine: Cell<Option<usize>>,
     engines: RefCell<Vec<crate::plugins::Row>>,
     plugin_rows: RefCell<Vec<Option<crate::plugins::Row>>>,
     plugin_status: RefCell<String>,
@@ -559,7 +548,7 @@ impl Window {
                 hwnd,
                 owner,
                 instance,
-                controls: Vec::new(),
+                controls: RefCell::default(),
                 choice_controls: RefCell::default(),
                 page: Cell::new(Page::General),
                 changelog: Cell::new(None),
@@ -580,7 +569,6 @@ impl Window {
 
                 filter: Cell::new(0),
                 plugin_page: Cell::new(0),
-                focus_engine: Cell::new(None),
                 engines: RefCell::default(),
                 plugin_rows: RefCell::default(),
                 plugin_status: RefCell::default(),
@@ -599,22 +587,6 @@ impl Window {
                 canvas: RefCell::default(),
                 surface: RefCell::default(),
             }));
-            let child = |class, style, id: usize| {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    class,
-                    w!(""),
-                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style),
-                    0,
-                    0,
-                    1,
-                    1,
-                    Some(hwnd),
-                    Some(HMENU(id as _)),
-                    Some(instance),
-                    None,
-                )
-            };
             let mut ids: Vec<_> = (NAV..NAV + PAGES.len())
                 .chain(APPEARANCE..APPEARANCE + Appearance::ALL.len())
                 .chain(DIRECTORY..FORMAT + Format::ALL.len())
@@ -640,59 +612,25 @@ impl Window {
                 NEXT,
                 CHANGELOG,
                 REPOSITORY,
+                OPEN_PLUGIN_DIR,
                 CHECK_APP,
                 DOWNLOAD_APP,
             ]);
             if crate::plugins::development() {
                 ids.push(RELOAD_LOCAL);
             } else {
-                ids.extend([AUTO_UPDATE, UPDATE_ALL, REFRESH_CATALOG, EXTENSIONS_MORE]);
+                ids.extend([AUTO_UPDATE, UPDATE_ALL, REFRESH_CATALOG]);
             }
             for i in 0..PER_PAGE {
                 let base = PLUGIN + 3 * i;
                 ids.extend([GRIP + i, CONFIGURE + i, base + 1, base, base + 2]);
             }
             ids.push(BACK);
-            for i in 0..MAX_FIELDS {
-                ids.extend([INPUT + i, FIELD + i]);
-            }
             ids.extend([TEST, CANCEL, SAVE]);
             ids.extend([PROMPT_CANCEL, PROMPT_ACCEPT, PROMPT_CLOSE]);
             for id in ids {
-                let hwnd = if is_edit(id) {
-                    let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
-                    let edit = child(
-                        w!("EDIT"),
-                        (ES_AUTOHSCROLL | if numeric { ES_NUMBER | ES_CENTER } else { 0 }) as u32,
-                        id,
-                    )?;
-                    crate::popup::controls::edit(edit)?;
-                    if !numeric {
-                        SetWindowSubclass(edit, Some(hint_proc), 1, 0).ok()?;
-                    }
-                    SendMessageW(
-                        edit,
-                        EM_SETLIMITTEXT,
-                        Some(WPARAM(if is_input(id) {
-                            4096
-                        } else if id == DIRECTORY {
-                            32767
-                        } else if numeric {
-                            9
-                        } else {
-                            255
-                        })),
-                        None,
-                    );
-                    edit
-                } else {
-                    let button = child(w!("BUTTON"), BS_OWNERDRAW as u32, id)?;
-                    if (GRIP..GRIP + PER_PAGE).contains(&id) {
-                        SetWindowSubclass(button, Some(reorder::grip_proc), id, 0).ok()?;
-                    }
-                    button
-                };
-                window.0.controls.push((id, hwnd));
+                let hwnd = window.0.create_control(id)?;
+                window.0.controls.get_mut().push((id, hwnd));
             }
             // The box is stable until Drop clears GWLP_USERDATA on this same UI thread.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*window.0 as *const State) as isize);
@@ -787,28 +725,6 @@ impl Window {
         self.0.page.get() == Page::Extensions
     }
 
-    pub(crate) fn show_imported(&self, id: &str) {
-        if self.showing_extensions() && !self.editing_plugin() {
-            let index = self
-                .0
-                .engines
-                .borrow()
-                .iter()
-                .position(|p| p.id.split('@').next() == Some(id));
-            if let Some(i) = index {
-                self.0.page.set(Page::Ocr);
-                self.0.focus_engine.set(Some(i));
-                let _ = self.0.refresh();
-                return;
-            }
-            self.0.filter.set(0);
-            self.0.plugin_page.set(0);
-            unsafe {
-                let _ = SetWindowTextW(self.0.control(SEARCH), &windows::core::HSTRING::from(id));
-            }
-        }
-    }
-
     pub fn showing_plugins(&self) -> bool {
         matches!(self.0.page.get(), Page::Extensions | Page::Ocr)
     }
@@ -861,6 +777,12 @@ impl Window {
             }
         }
         self.0.plugin_activity.replace(activity.cloned());
+    }
+
+    pub fn history_usage(&self, usage: (usize, u64)) {
+        if self.0.usage.replace(Some(usage)) != Some(usage) && self.0.page.get() == Page::History {
+            let _ = self.0.refresh();
+        }
     }
 
     pub fn sync_with_plugins(
@@ -1114,12 +1036,11 @@ impl State {
             );
             if !font.is_invalid() {
                 for id in EDITS.into_iter().chain(INPUT..INPUT + MAX_FIELDS) {
-                    SendMessageW(
-                        self.control(id),
-                        WM_SETFONT,
-                        Some(WPARAM(font.0 as usize)),
-                        None,
-                    );
+                    let child = self.control(id);
+                    if child.is_invalid() {
+                        continue;
+                    }
+                    SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
                 }
                 let old = self.font.replace(font);
                 if !old.is_invalid() {
@@ -1197,8 +1118,9 @@ impl State {
             }
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
             let choices = self.choice_controls.borrow();
-            let mut layout = BeginDeferWindowPos((self.controls.len() + choices.len()) as i32)?;
-            for &(id, control) in self.controls.iter().chain(choices.iter()) {
+            let children = self.controls.borrow();
+            let mut layout = BeginDeferWindowPos((children.len() + choices.len()) as i32)?;
+            for &(id, control) in children.iter().chain(choices.iter()) {
                 if let Some((_, r, _)) = controls.iter().find(|(key, _, _)| *key == id) {
                     layout = DeferWindowPos(
                         layout,
@@ -1235,6 +1157,61 @@ impl State {
             );
         }
         Ok(())
+    }
+
+    fn create_control(&self, id: usize) -> Result<HWND> {
+        unsafe {
+            let child = |class, style, id: usize| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!(""),
+                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style),
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(self.hwnd),
+                    Some(HMENU(id as _)),
+                    Some(self.instance),
+                    None,
+                )
+            };
+            let hwnd = if is_edit(id) {
+                let numeric = matches!(id, LIMIT | DAYS | CAPACITY);
+                let edit = child(
+                    w!("EDIT"),
+                    (ES_AUTOHSCROLL | if numeric { ES_NUMBER | ES_CENTER } else { 0 }) as u32,
+                    id,
+                )?;
+                crate::popup::controls::edit(edit)?;
+                if !numeric {
+                    SetWindowSubclass(edit, Some(hint_proc), 1, 0).ok()?;
+                }
+                SendMessageW(
+                    edit,
+                    EM_SETLIMITTEXT,
+                    Some(WPARAM(if is_input(id) {
+                        4096
+                    } else if id == DIRECTORY {
+                        32767
+                    } else if numeric {
+                        9
+                    } else {
+                        255
+                    })),
+                    None,
+                );
+                edit
+            } else {
+                let button = child(w!("BUTTON"), BS_OWNERDRAW as u32, id)?;
+                if (GRIP..GRIP + PER_PAGE).contains(&id) {
+                    SetWindowSubclass(button, Some(reorder::grip_proc), id, 0).ok()?;
+                }
+                button
+            };
+            Ok(hwnd)
+        }
     }
 
     fn control(&self, id: usize) -> HWND {
@@ -1542,48 +1519,10 @@ impl State {
         }
     }
 
-    fn can_import(&self) -> bool {
-        self.update_category() == Some(Category::Extension)
-            && !self.plugin_busy()
-            && self.update_progress.get().is_none()
-    }
-
-    fn extensions_menu(&self) -> Vec<Item> {
-        vec![
-            Item::new(MENU_IMPORT, "\u{e710}", "导入本地扩展…").enabled(self.can_import()),
-            Item::new(MENU_GUIDE, "\u{e943}", "扩展开发文档"),
-            Item::new(MENU_FOLDER, "\u{e8da}", "打开扩展目录")
-                .enabled(self.plugin_access_error.is_none()),
-        ]
-    }
-
-    fn extensions_choice(&self, choice: usize) -> Result<()> {
-        if self.page.get() != Page::Extensions || crate::plugins::development() {
-            return Ok(());
-        }
-        match choice {
-            MENU_IMPORT if self.can_import() => return self.send(Request::ImportLocal),
-            MENU_GUIDE => self.open_web_page(GUIDE_URL),
-            MENU_FOLDER if self.plugin_access_error.is_none() => {
-                let dir = crate::plugins::Manager::directory()?;
-                crate::plugins::as_normal_user(|| Ok(std::fs::create_dir_all(&dir)?))?;
-                if !self.shell_open(dir.as_os_str()) {
-                    return Err(Error::new(
-                        E_FAIL,
-                        format!("无法打开扩展目录 {}", dir.display()),
-                    ));
-                }
-            }
-            _ => (),
-        }
-        Ok(())
-    }
-
     fn plugin_choice(&self, p: crate::plugins::Row, choice: usize, dev: bool) -> Result<()> {
         use crate::plugins::Command;
         let request = match choice {
             1 if p.tool.enabled
-                && p.local.as_ref().is_none_or(|input| input.file)
                 && p.profile.category == Category::Extension
                 && p.profile.capability != crate::plugins::Capability::Interactive =>
             {
@@ -1627,6 +1566,102 @@ impl State {
             3 if !dev && p.rollback => Request::Plugin(Command::Rollback(p.id)),
             4 if !dev && p.installed => {
                 return self.show_plugin_prompt(PluginPrompt::Remove(Box::new(p)));
+            }
+            _ => return Ok(()),
+        };
+        self.send(request)
+    }
+
+    fn about_action(&self, id: usize) -> Result<()> {
+        match id {
+            CHECK_APP if matches!(*self.update.borrow(), updates::Status::Ready(_)) => Ok(()),
+            CHECK_APP => self.check_update(UpdateTask::Check),
+            CHANGELOG if self.page.get() == Page::About => self.show_changelog(true),
+            OPEN_PLUGIN_DIR => {
+                if self.page.get() == Page::About
+                    && self.plugin_access_error.is_none()
+                    && !crate::plugins::development()
+                {
+                    let dir = crate::plugins::Manager::directory()?;
+                    crate::plugins::as_normal_user(|| Ok(std::fs::create_dir_all(&dir)?))?;
+                    if !self.shell_open(dir.as_os_str()) {
+                        return Err(Error::new(
+                            E_FAIL,
+                            format!("无法打开扩展目录 {}", dir.display()),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            REPOSITORY => {
+                self.open_web_page(updates::REPOSITORY);
+                Ok(())
+            }
+            DOWNLOAD_APP => {
+                if self.update_pending.borrow().is_some() {
+                    return Ok(());
+                }
+                let status = self.update.borrow();
+                if status.in_app_update() {
+                    if self.elevated {
+                        return self.send(Request::RestartForUpdate);
+                    }
+                    if let updates::Status::Available {
+                        tag,
+                        package: Some(package),
+                    } = &*status
+                    {
+                        let task = UpdateTask::Download(tag.clone(), package.clone());
+                        drop(status);
+                        return self.check_update(task);
+                    }
+                }
+                let action = status.action();
+                drop(status);
+                if let Some((_, url)) = action {
+                    self.open_web_page(&url)
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn plugin_button(&self, n: usize) -> Result<()> {
+        use crate::plugins::Command;
+        if self.plugin_access_error.is_some() {
+            return Ok(());
+        }
+        let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
+            return Ok(());
+        };
+        // Only the plugin worker is exclusive. Pinning and toggling
+        // other installed extensions are local settings changes.
+        if (self.plugin_busy() && (n - PLUGIN).is_multiple_of(3)) || self.plugin_row_busy(&p.id) {
+            return Ok(());
+        }
+        let request = match (n - PLUGIN) % 3 {
+            0 if !p.installed && !crate::plugins::development() => {
+                Request::Plugin(Command::Download(p.id))
+            }
+            0 if p.installed => {
+                let dev = crate::plugins::development();
+                if dev && (!p.tool.enabled || p.profile.category == Category::Ocr) {
+                    return Ok(());
+                }
+                let choice = menu::below(
+                    self.hwnd,
+                    self.control(n),
+                    self.theme.get().light,
+                    self.managed_menu(&p, dev),
+                )?;
+                return self.plugin_choice(p, choice, dev);
+            }
+            1 if p.installed && p.tool.enabled && p.profile.category == Category::Extension => {
+                Request::PluginToggle(p.id, true)
+            }
+            2 if p.installed && p.profile.category == Category::Extension => {
+                Request::PluginToggle(p.id, false)
             }
             _ => return Ok(()),
         };
@@ -1679,6 +1714,10 @@ impl State {
             return Ok(());
         }
         self.recording.set(None);
+        self.button_command(id)
+    }
+
+    fn button_command(&self, id: usize) -> Result<()> {
         if let Some(&page) = PAGES.get(id.wrapping_sub(NAV)) {
             self.feedback.take();
             self.discard_editor()?;
@@ -1743,18 +1782,6 @@ impl State {
         use crate::plugins::Command;
         let request = match id {
             EXTENSION_KEYS if self.page.get() == Page::Keys => return self.pick_binding(),
-            EXTENSIONS_MORE => {
-                if self.page.get() != Page::Extensions || crate::plugins::development() {
-                    return Ok(());
-                }
-                let choice = menu::below(
-                    self.hwnd,
-                    self.control(id),
-                    self.theme.get().light,
-                    self.extensions_menu(),
-                )?;
-                return self.extensions_choice(choice);
-            }
             REFRESH_CATALOG => {
                 if self.can_refresh_catalog() {
                     self.send(Request::RefreshCatalog)?;
@@ -1824,84 +1851,10 @@ impl State {
             }
             AUTO_START if self.startup.get().is_none() => return Ok(()),
             RELOAD_LOCAL => Request::Plugin(Command::ReloadLocal),
-            CHECK_APP if matches!(*self.update.borrow(), updates::Status::Ready(_)) => {
-                return Ok(());
+            CHECK_APP | CHANGELOG | OPEN_PLUGIN_DIR | REPOSITORY | DOWNLOAD_APP => {
+                return self.about_action(id);
             }
-            CHECK_APP => return self.check_update(UpdateTask::Check),
-            CHANGELOG if self.page.get() == Page::About => return self.show_changelog(true),
-            REPOSITORY => {
-                self.open_web_page(updates::REPOSITORY);
-                return Ok(());
-            }
-            DOWNLOAD_APP => {
-                if self.update_pending.borrow().is_some() {
-                    return Ok(());
-                }
-                let status = self.update.borrow();
-                if status.in_app_update() {
-                    if self.elevated {
-                        return self.send(Request::RestartForUpdate);
-                    }
-                    if let updates::Status::Available {
-                        tag,
-                        package: Some(package),
-                    } = &*status
-                    {
-                        let task = UpdateTask::Download(tag.clone(), package.clone());
-                        drop(status);
-                        return self.check_update(task);
-                    }
-                }
-                let action = status.action();
-                drop(status);
-                if let Some((_, url)) = action {
-                    self.open_web_page(&url)
-                }
-                return Ok(());
-            }
-            n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => {
-                if self.plugin_access_error.is_some() {
-                    return Ok(());
-                }
-                let Some(Some(p)) = self.plugin_rows.borrow().get((n - PLUGIN) / 3).cloned() else {
-                    return Ok(());
-                };
-                // Only the plugin worker is exclusive. Pinning and toggling
-                // other installed extensions are local settings changes.
-                if (self.plugin_busy() && (n - PLUGIN).is_multiple_of(3))
-                    || self.plugin_row_busy(&p.id)
-                {
-                    return Ok(());
-                }
-                match (n - PLUGIN) % 3 {
-                    0 if !p.installed && !crate::plugins::development() => {
-                        Request::Plugin(Command::Download(p.id))
-                    }
-                    0 if p.installed => {
-                        let dev = crate::plugins::development();
-                        if dev && (!p.tool.enabled || p.profile.category == Category::Ocr) {
-                            return Ok(());
-                        }
-                        let choice = menu::below(
-                            self.hwnd,
-                            self.control(n),
-                            self.theme.get().light,
-                            self.managed_menu(&p, dev),
-                        )?;
-                        return self.plugin_choice(p, choice, dev);
-                    }
-                    1 if p.installed
-                        && p.tool.enabled
-                        && p.profile.category == Category::Extension =>
-                    {
-                        Request::PluginToggle(p.id, true)
-                    }
-                    2 if p.installed && p.profile.category == Category::Extension => {
-                        Request::PluginToggle(p.id, false)
-                    }
-                    _ => return Ok(()),
-                }
-            }
+            n if (PLUGIN..PLUGIN + 3 * PER_PAGE).contains(&n) => return self.plugin_button(n),
             BROWSE => {
                 let Some(path) = folder(self.hwnd, &control_text(self.control(DIRECTORY)))? else {
                     return Ok(());
@@ -2069,6 +2022,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if lp.0 as u32 & 0xffff == HTCLIENT
                     && state
                         .controls
+                        .borrow()
                         .iter()
                         .chain(state.choice_controls.borrow().iter())
                         .any(|(id, child)| child.0 as usize == wp.0 && !is_edit(*id)) =>
@@ -2164,6 +2118,21 @@ mod tests {
         Ok(panel)
     }
 
+    #[test]
+    fn editor_fields_are_lazy_and_created_only_once() -> Result<()> {
+        let panel = plugin_panel()?;
+        let state = &panel.0;
+        assert!(state.control(INPUT).is_invalid());
+        let before = state.controls.borrow().len();
+        state.ensure_editor_fields()?;
+        state.ensure_editor_fields()?;
+        assert_eq!(state.controls.borrow().len(), before + 2 * MAX_FIELDS);
+        assert!(!state.control(INPUT + MAX_FIELDS - 1).is_invalid());
+        panel.history_usage((2, 600));
+        assert_eq!(state.usage.get(), Some((2, 600)));
+        Ok(())
+    }
+
     fn catalog_rows() -> Vec<crate::plugins::Row> {
         [
             (
@@ -2185,7 +2154,6 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, name, description)| crate::plugins::Row {
-            local: None,
             profile: crate::plugins::Profile::fixture(id),
             id: id.into(),
             name: name.into(),
@@ -2785,111 +2753,18 @@ mod tests {
     }
 
     #[test]
-    fn extensions_more_menu_badge_and_guide() -> Result<()> {
-        let panel = plugin_panel()?;
-        let state = &panel.0;
-        assert!(!(OCR_ENGINE..OCR_ENGINE + ENGINES_PER_PAGE).contains(&EXTENSIONS_MORE));
-        let mut rows = catalog_rows();
-        let mut local = rows[1].clone();
-        local.profile = crate::plugins::Profile::fixture("example.image-to-text");
-        local.local = Some(crate::plugins::imports::Inputs {
-            icon: None,
-            screenshot: true,
-            file: true,
-        });
-        local.id = format!("example.image-to-text@{}", "a".repeat(64));
-        local.name = "图片尺寸".into();
-        local.description = "显示所选图片的宽度和高度".into();
-        local.version = semver::Version::new(1, 0, 0);
-        local.installed = true;
-        local.tool.enabled = false;
-        rows.push(local.clone());
-        for appearance in [Appearance::Light, Appearance::Dark] {
-            panel.set_update_state(false, true, None);
-            let settings = Settings {
-                appearance,
-                ..Default::default()
-            };
-            panel.sync_with_plugins(&settings, None, rows.clone(), "")?;
-            assert_eq!(
-                control_text(state.control(EXTENSIONS_MORE)),
-                "扩展管理，更多操作"
-            );
-            let menu = menu::Menu::new(state.extensions_menu(), 1., state.theme.get().light)?;
-            unsafe {
-                let m = menu.handle();
-                assert_eq!(GetMenuItemCount(Some(m)), 3);
-                for (i, id) in [MENU_IMPORT, MENU_GUIDE, MENU_FOLDER]
-                    .into_iter()
-                    .enumerate()
-                {
-                    assert_eq!(GetMenuItemID(m, i as i32), id as u32);
-                    assert_eq!(GetMenuState(m, id as u32, MF_BYCOMMAND) & MF_DISABLED.0, 0);
-                }
-                let mut refresh = RECT::default();
-                let mut more = RECT::default();
-                GetWindowRect(state.control(REFRESH_CATALOG), &mut refresh)?;
-                GetWindowRect(state.control(EXTENSIONS_MORE), &mut more)?;
-                assert!(refresh.right < more.left);
-            }
-            state.extensions_choice(0)?;
-            assert!(panel.next_request().is_none());
-            state.extensions_choice(MENU_IMPORT)?;
-            assert_eq!(panel.next_request(), Some(Request::ImportLocal));
-            state.extensions_choice(MENU_GUIDE)?;
-            assert_eq!(OPENED_TARGET.take().as_deref(), Some(GUIDE_URL));
-            if let Some(root) = std::env::var_os("ST_SETTINGS_PREVIEW") {
-                export_preview(
-                    state.surface.borrow().as_ref().unwrap(),
-                    std::path::PathBuf::from(root)
-                        .join(if appearance == Appearance::Light {
-                            "local.png"
-                        } else {
-                            "local-dark.png"
-                        })
-                        .into_os_string(),
-                );
-            }
-        }
-        menu::preview_states(|| state.extensions_menu())?;
-        panel.show_imported("example.image-to-text");
-        state.refresh()?;
-        assert_eq!(state.plugin_rows.borrow().len(), 1);
-        state.command(PLUGIN + 2, 0)?;
-        assert_eq!(
-            panel.next_request(),
-            Some(Request::PluginToggle(local.id.clone(), false))
-        );
-        panel.set_plugin_activity(Some(&PluginActivity::Background));
-        let busy = menu::Menu::new(state.extensions_menu(), 1., true)?;
-        unsafe {
-            let disabled = |id| GetMenuState(busy.handle(), id, MF_BYCOMMAND) & MF_DISABLED.0;
-            assert_ne!(disabled(MENU_IMPORT as u32), 0);
-            assert_eq!(disabled(MENU_GUIDE as u32), 0);
-            assert_eq!(disabled(MENU_FOLDER as u32), 0);
-        }
-        state.extensions_choice(MENU_IMPORT)?;
-        assert!(panel.next_request().is_none());
-        panel.set_plugin_activity(None);
-        state.page.set(Page::Ocr);
-        state.command(EXTENSIONS_MORE, 0)?;
-        state.extensions_choice(MENU_IMPORT)?;
-        state.extensions_choice(MENU_GUIDE)?;
-        assert!(OPENED_TARGET.take().is_none());
-        assert!(panel.next_request().is_none());
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "run in a separate test process with an isolated installation directory"]
-    fn extensions_more_opens_current_directory() -> Result<()> {
+    fn about_opens_current_plugin_directory() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("本地 扩展");
         crate::data::preview_install(root.clone());
         let panel = plugin_panel()?;
         let dir = root.join("Data").join("plugins");
+        panel.0.command(OPEN_PLUGIN_DIR, 0)?;
+        assert!(OPENED_TARGET.take().is_none());
+        panel.0.navigate(Page::About)?;
         for _ in 0..2 {
-            panel.0.extensions_choice(MENU_FOLDER)?;
+            panel.0.command(OPEN_PLUGIN_DIR, 0)?;
             assert!(dir.is_dir());
             assert_eq!(OPENED_TARGET.take().unwrap(), dir.to_string_lossy());
         }
@@ -3867,7 +3742,7 @@ mod tests {
         assert_eq!(s.automatic, ["two", "one"]);
         Request::Automatic("two".into(), 1).update(&mut s)?;
         assert_eq!(s.automatic, ["one", "two"]);
-        s.replace_extension("one", None);
+        s.remove_extension("one");
         assert_eq!(s.automatic, ["two"]);
         Ok(())
     }
@@ -4358,7 +4233,6 @@ mod tests {
             panel.0.command(TOGGLE, 0)?;
             assert!(panel.next_request().is_none());
             let row = crate::plugins::Row {
-                local: None,
                 profile: crate::plugins::Profile::fixture("st.qrcode"),
                 id: "st.qrcode".into(),
                 configurable: false,

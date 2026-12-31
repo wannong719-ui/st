@@ -290,7 +290,6 @@ mod tests {
         let plugins = (0..n)
             .map(|i| crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture("st.demo"),
-                bitmap: None,
                 key: crate::settings::Settings::default()
                     .binding("st.demo")
                     .capture,

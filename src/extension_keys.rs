@@ -1,7 +1,7 @@
 //! Bindings belong to ST. Never hand a shortcut registration or a window handle to a plugin.
 use crate::{
     channel,
-    plugins::{Capability, Manager},
+    plugins::Manager,
     settings::{Hotkey, Settings, parse_hotkey},
 };
 use windows::{
@@ -53,22 +53,13 @@ impl Settings {
 }
 
 impl Manager {
-    pub(crate) fn can_bind(&self, s: &Settings, id: &str, global: bool) -> bool {
-        if !self.enabled(id, s) || self.is_engine(id) {
-            return false;
-        }
-        if self.is(id, Capability::Text) {
-            return global;
-        }
-        self.can_capture(id)
+    pub(crate) fn can_bind(&self, s: &Settings, id: &str) -> bool {
+        self.enabled(id, s) && self.can_capture(id)
     }
 
     pub(crate) fn bindings(&self, s: &Settings, global: bool) -> Result<Vec<(String, Hotkey)>> {
         let mut result: Vec<(String, Hotkey)> = Vec::new();
-        for id in self
-            .extension_ids()
-            .filter(|id| self.can_bind(s, id, global))
-        {
+        for id in self.extension_ids().filter(|id| self.can_bind(s, id)) {
             let Some(k) = parse_hotkey(&key(s, id, global))? else {
                 continue;
             };
@@ -130,10 +121,7 @@ impl Global {
                 }
             };
             if unsafe { RegisterHotKey(Some(hwnd), slot, k.modifiers, k.key) }.is_err() {
-                let err = fail(format!(
-                    "{} 的全局快捷键已被占用，请更换",
-                    id.split('@').next().unwrap_or(id)
-                ));
+                let err = fail(format!("{id} 的全局快捷键已被占用，请更换"));
                 if strict {
                     for (slot, _, _) in self.slots.drain(start..) {
                         unsafe {
