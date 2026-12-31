@@ -245,6 +245,25 @@ fn launch(id: &str) -> Result<()> {
     crate::admin::launch_normal(&args, true)
 }
 
+// The only package references accepted by the desktop worker are the three
+// built-in OCR IDs. Resolve against this executable's registered installation,
+// never a path supplied by the pipe peer. No data migration runs in a worker.
+pub(super) fn installed_ocr(id: &str) -> Result<Option<std::path::PathBuf>> {
+    if !crate::channel::STABLE
+        || !matches!(
+            id,
+            super::PADDLE | super::PADDLE_TINY | super::PADDLE_MEDIUM
+        )
+    {
+        return Ok(None);
+    }
+    Ok(crate::updates::install_dir()?.map(|dir| {
+        dir.join("Data")
+            .join("plugins")
+            .join(format!("{id}.stplugin"))
+    }))
+}
+
 pub(super) fn request(
     user: &User,
     token: HANDLE,
@@ -315,7 +334,7 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     let mut pipe = Pipe::open(&id)?;
     let expected: Manifest = serde_json::from_slice(&pipe.receive(MAX_HEADER)?).map_err(error)?;
-    let bytes = pipe.receive(package::limit(&expected.id))?;
+    let mut bytes = pipe.receive(package::limit(&expected.id))?;
     let result = if expected.mode == "interactive" {
         let data = pipe.receive(super::protocol::HEADER)?;
         let (command, _dir) = runtime::signed_command(bytes, &expected)?;
@@ -337,7 +356,16 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .map(|_| Vec::new())
     } else {
         let data = pipe.receive(MAX_INPUT)?;
-        runtime::run_signed(bytes, &expected, data, Some(&|| pipe.available().map(drop)))
+        (|| {
+            if bytes.is_empty() {
+                let path = installed_ocr(&expected.id)?
+                    .filter(|_| expected.capability == super::Capability::Ocr)
+                    .ok_or_else(|| error("无效的识别引擎"))?;
+                bytes = package::read(&path, package::limit(&expected.id))?;
+            }
+            // Both paths verify the complete signed package and expected manifest.
+            runtime::run_signed(bytes, &expected, data, Some(&|| pipe.available().map(drop)))
+        })()
     };
     pipe.deadline = Instant::now() + TRANSFER;
     match result {
@@ -402,6 +430,14 @@ mod tests {
 
     #[test]
     fn rejects_paths() {
+        for id in [
+            "../st.paddleocr",
+            "st.paddleocr/../st.paddleocr",
+            "st.translate",
+            "",
+        ] {
+            assert!(installed_ocr(id).unwrap().is_none());
+        }
         assert!(pipe_name(r"..\unsafe").is_err());
     }
 

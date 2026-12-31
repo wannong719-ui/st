@@ -49,29 +49,33 @@ impl Manager {
         engine: Recognition,
         check: runtime::Check,
     ) -> Result<LayoutReply> {
-        let layout = |id: &str| {
+        runtime::check(check)?;
+        let request = Request::Layout(output::png_bytes(&frame)?).encode(&Default::default())?;
+        let (width, height) = (frame.width, frame.height);
+        drop(frame);
+        let layout = |id: &str, bytes| {
             runtime::check(check)?;
-            let raw = self.invoke_checked(
-                id,
-                Request::Layout(output::png_bytes(&frame)?).encode(&Default::default())?,
-                check,
-            )?;
+            let raw = self.invoke_checked(id, bytes, check)?;
             let protocol::Reply::Layout(bytes) = protocol::parse(&raw)? else {
                 return Err(error("插件未返回文字位置"));
             };
-            LayoutReply::parse(bytes, frame.width as i32, frame.height as i32)
+            LayoutReply::parse(bytes, width as i32, height as i32)
         };
-        if let Some(reply) = engine.attempt(|id| {
-            let result = layout(id)?;
-            let found = result.lines.iter().any(|row| !row.is_empty());
-            Ok((result, found))
-        })? {
-            return Ok(reply);
+        if let Recognition::Plugin { id, fallback } = &engine {
+            if !fallback {
+                return layout(id, request);
+            }
+            // Only keep a second encoded request when fallback is enabled.
+            if let Ok(reply) = layout(id, request.clone())
+                && reply.lines.iter().any(|row| !row.is_empty())
+            {
+                return Ok(reply);
+            }
         }
         if !self.is(provider, super::Capability::Textpick) {
             return Err(error("取词扩展不可用"));
         }
-        let mut result = layout(provider)?;
+        let mut result = layout(provider, request)?;
         // Never pin a transient fallback as the selected engine's result.
         result.fallback = !matches!(engine, Recognition::Windows);
         Ok(result)

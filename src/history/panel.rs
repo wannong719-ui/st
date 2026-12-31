@@ -820,12 +820,18 @@ mod tests {
                 .join("preview")
                 .join(format!("{name}.png"));
             let frame = output::decode_image(&std::fs::read(path)?, image::ImageFormat::Png)?;
-            history.record(&frame, "复制", &Settings::default())?;
+            let (width, height) = (frame.width, frame.height);
+            history = super::super::Write::Record(super::super::Record::capture(
+                std::sync::Arc::new(frame),
+                "复制",
+                &Settings::default(),
+            ))
+            .apply(history)?;
             history.index.entries[0].label = format!(
                 "2026-12-15 14:{:02}:00  {} × {}  复制",
                 i * 8,
-                frame.width,
-                frame.height
+                width,
+                height
             );
         }
         let wait = |p: &Window| {

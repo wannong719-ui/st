@@ -5,7 +5,6 @@ use super::*;
 #[serde(rename_all = "lowercase")]
 pub enum Capability {
     Image,
-    Text,
     Ocr,
     Textpick,
     Translate,
@@ -45,7 +44,7 @@ impl Capability {
             && (category == Category::Ocr) == (self == Self::Ocr)
             && match self {
                 Self::Ocr | Self::Textpick => (input, output) == ("image", "text"),
-                Self::Translate | Self::Text => (input, output) == ("text", "text"),
+                Self::Translate => (input, output) == ("text", "text"),
                 Self::Image => input == "image" && matches!(output, "text" | "image"),
                 Self::Watermark => (input, output) == ("image", "image"),
                 Self::Interactive => false,
@@ -54,7 +53,7 @@ impl Capability {
 
     pub(super) fn entries(self, entries: &[String]) -> bool {
         match self {
-            Self::Translate | Self::Text => entries == ["text-result"],
+            Self::Translate => entries == ["text-result"],
             Self::Interactive | Self::Ocr => entries == ["screenshot"],
             _ => {
                 !entries.is_empty()

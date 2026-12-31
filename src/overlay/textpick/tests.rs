@@ -19,7 +19,6 @@ fn enabled_overlay(translate: bool) -> Result<Overlay> {
             .into_iter()
             .map(|id| crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture(id),
-                bitmap: None,
                 key: crate::settings::Settings::default().binding(id).capture,
                 icon: crate::plugins::Profile::fixture(id).icon,
                 id: id.into(),

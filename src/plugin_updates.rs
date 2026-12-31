@@ -4,6 +4,7 @@ use plugins::{Category, DownloadPrompt, Outcome};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    io::{Read, Seek, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
@@ -13,6 +14,38 @@ use windows::{
 
 pub(super) const TIMER: usize = 2;
 const DAY: u64 = 86400;
+
+// A preview can remain open indefinitely after a transfer completes.
+// Keep only small downloads in memory. Anonymous files close on cancellation.
+enum Download {
+    Small(Vec<u8>),
+    Staged(std::fs::File, usize),
+}
+
+impl Download {
+    fn stage(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() <= 2 * 1024 * 1024 {
+            return Ok(Self::Small(bytes));
+        }
+        plugins::as_normal_user(|| {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            Ok(Self::Staged(file, bytes.len()))
+        })
+    }
+
+    fn bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Small(bytes) => Ok(bytes),
+            Self::Staged(mut file, size) => {
+                let mut bytes = vec![0; size];
+                file.read_exact(&mut bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -69,8 +102,8 @@ pub(super) struct Updates {
     total: usize,
     failures: Vec<String>,
     skipped: usize,
-    transfer: Option<Pending<Vec<u8>>>,
-    downloaded: Option<Vec<u8>>,
+    transfer: Option<Pending<Download>>,
+    downloaded: Option<Download>,
 }
 
 impl Updates {
@@ -289,7 +322,7 @@ impl App {
             let item = item.clone();
             if let Some(bytes) = self.plugin_updates.downloaded.take() {
                 let activity = PluginActivity::Row(item.id.clone(), "安装中…");
-                match self.plugin_worker(move || manager.apply_update(&item, bytes)) {
+                match self.plugin_worker(move || manager.apply_update(&item, bytes.bytes()?)) {
                     Ok(task) => {
                         self.pending_plugin = Some(PluginJob {
                             pick: None,
@@ -305,7 +338,9 @@ impl App {
                     Err(err) => self.finish_item(Err(err.into())),
                 }
             } else {
-                match self.plugin_worker(move || manager.fetch_update(&item)) {
+                match self
+                    .plugin_worker(move || manager.fetch_update(&item).and_then(Download::stage))
+                {
                     Ok(task) => {
                         self.plugin_updates.transfer = Some(task);
                         self.sync_settings();
@@ -321,6 +356,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_downloads_wait_on_disk_and_roundtrip() -> Result<()> {
+        let bytes = vec![73; 2 * 1024 * 1024 + 1];
+        let download = Download::stage(bytes.clone())?;
+        assert!(matches!(download, Download::Staged(..)));
+        assert_eq!(download.bytes()?, bytes);
+        Ok(())
+    }
 
     #[test]
     fn daily_schedule_survives_restarts_and_opt_out() {
@@ -357,7 +401,7 @@ mod tests {
         let mut batch = Updates::default();
         batch.start(vec![item("st.first"), item("st.second")], false);
         assert_eq!(batch.progress(), Some((Category::Extension, 1, 2)));
-        batch.downloaded = Some(vec![1, 2]);
+        batch.downloaded = Some(Download::Small(vec![1, 2]));
         assert!(batch.finish(true).is_none());
         assert!(batch.downloaded.is_none());
         assert_eq!(batch.progress(), Some((Category::Extension, 2, 2)));

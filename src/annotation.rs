@@ -476,9 +476,8 @@ impl Mark {
                         resources.draw_path(target, &self.points, origin, width, ink);
                     }
                 }
-                Tool::MosaicRect => draw_mosaic(
+                Tool::MosaicRect => resources.draw_mosaic(
                     target,
-                    &resources.pixels,
                     frame,
                     origin,
                     self.start,
@@ -510,45 +509,39 @@ fn vector(point: POINT, origin: POINT) -> Vector2 {
     }
 }
 
-fn draw_mosaic(
-    target: &ID2D1RenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    frame: &Frame,
-    origin: POINT,
-    start: POINT,
-    end: POINT,
-    tile: u8,
-) {
-    let tile = i32::from(tile.max(1));
-    let right = start.x.max(end.x).min(frame.width as i32);
-    let bottom = start.y.max(end.y).min(frame.height as i32);
-    for top in (start.y.min(end.y).max(0)..bottom).step_by(tile as usize) {
-        for left in (start.x.min(end.x).max(0)..right).step_by(tile as usize) {
-            let tile_right = (left + tile).min(right);
-            let tile_bottom = (top + tile).min(bottom);
-            let center_x = ((left + tile_right) / 2) as usize;
-            let center_y = ((top + tile_bottom) / 2) as usize;
-            let offset = (center_y * frame.width as usize + center_x) * 4;
-            let color = &frame.pixels[offset..offset + 4];
-            unsafe {
-                brush.SetColor(&D2D1_COLOR_F {
-                    r: f32::from(color[2]) / 255.0,
-                    g: f32::from(color[1]) / 255.0,
-                    b: f32::from(color[0]) / 255.0,
-                    a: 1.0,
-                });
-                target.FillRectangle(
-                    &D2D_RECT_F {
-                        left: (left - origin.x) as f32,
-                        top: (top - origin.y) as f32,
-                        right: (tile_right - origin.x) as f32,
-                        bottom: (tile_bottom - origin.y) as f32,
-                    },
-                    brush,
-                );
-            }
+// Match the old per-tile sampling, including the center of a partial
+// tile at the bottom or right. A nearest-neighbor stretch then draws all
+// cells in one call. The clip prevents an incomplete tile spilling out.
+fn mosaic_samples(frame: &Frame, area: RECT, step: i32) -> Frame {
+    let width = ((area.right - area.left) as u32).div_ceil(step as u32);
+    let height = ((area.bottom - area.top) as u32).div_ceil(step as u32);
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in (area.top..area.bottom).step_by(step as usize) {
+        let sy = (y + (y + step).min(area.bottom)) / 2;
+        for x in (area.left..area.right).step_by(step as usize) {
+            let sx = (x + (x + step).min(area.right)) / 2;
+            let offset = (sy as usize * frame.width as usize + sx as usize) * 4;
+            pixels.extend_from_slice(&frame.pixels[offset..offset + 4]);
         }
     }
+    Frame {
+        bounds: area,
+        width,
+        height,
+        pixels,
+    }
+}
+
+struct RectMosaic {
+    area: RECT,
+    step: i32,
+    bitmap: ID2D1Bitmap,
+}
+
+struct Path {
+    points: Vec<POINT>,
+    origin: POINT,
+    geometry: ID2D1PathGeometry,
 }
 
 pub const INK: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -560,7 +553,8 @@ pub const INK: D2D1_COLOR_F = D2D1_COLOR_F {
 
 pub struct MarkResources {
     pub ink: ID2D1SolidColorBrush,
-    pub pixels: ID2D1SolidColorBrush,
+    rect_mosaic: RefCell<Option<RectMosaic>>,
+    paths: RefCell<std::collections::VecDeque<Path>>,
     factory: ID2D1Factory,
     round: ID2D1StrokeStyle,
     write: IDWriteFactory,
@@ -603,7 +597,8 @@ impl MarkResources {
             )?;
             Ok(Self {
                 ink: target.CreateSolidColorBrush(&INK, None)?,
-                pixels: target.CreateSolidColorBrush(&INK, None)?,
+                rect_mosaic: Default::default(),
+                paths: Default::default(),
                 factory,
                 round,
                 write,
@@ -636,6 +631,69 @@ impl MarkResources {
         let format = result.unwrap_or_else(|_| self.text.clone());
         formats.push((size, format.clone()));
         format
+    }
+
+    fn draw_mosaic(
+        &self,
+        target: &ID2D1RenderTarget,
+        frame: &Frame,
+        origin: POINT,
+        start: POINT,
+        end: POINT,
+        tile: u8,
+    ) {
+        let area = RECT {
+            left: start.x.min(end.x).max(0),
+            top: start.y.min(end.y).max(0),
+            right: start.x.max(end.x).min(frame.width as i32),
+            bottom: start.y.max(end.y).min(frame.height as i32),
+        };
+        if area.right <= area.left || area.bottom <= area.top {
+            return;
+        }
+        let step = i32::from(tile.max(1));
+        let mut cache = self.rect_mosaic.borrow_mut();
+        let clip = RECT {
+            left: area.left - origin.x,
+            top: area.top - origin.y,
+            right: area.right - origin.x,
+            bottom: area.bottom - origin.y,
+        };
+        if cache
+            .as_ref()
+            .is_none_or(|m| m.step != step || m.area != area)
+        {
+            let small = mosaic_samples(frame, area, step);
+            let Ok(bitmap) = crate::output::load_bitmap(target, &small) else {
+                // Never expose the original pixels if uploading the mosaic fails.
+                unsafe {
+                    self.ink.SetColor(&D2D1_COLOR_F {
+                        a: 1.,
+                        ..Default::default()
+                    });
+                    target.FillRectangle(&crate::toolbar::rect_f(clip), &self.ink);
+                }
+                return;
+            };
+            *cache = Some(RectMosaic { area, step, bitmap });
+        }
+        let bitmap = &cache.as_ref().unwrap().bitmap;
+        unsafe {
+            let size = bitmap.GetPixelSize();
+            let src = RECT {
+                right: size.width as _,
+                bottom: size.height as _,
+                ..Default::default()
+            };
+            let dest = RECT {
+                right: clip.left + src.right * step,
+                bottom: clip.top + src.bottom * step,
+                ..clip
+            };
+            target.PushAxisAlignedClip(&crate::toolbar::rect_f(clip), D2D1_ANTIALIAS_MODE_ALIASED);
+            crate::output::draw_bitmap(target, bitmap, dest, src);
+            target.PopAxisAlignedClip();
+        }
     }
 
     fn mosaic_brush(
@@ -726,17 +784,53 @@ impl MarkResources {
                 );
                 return;
             }
+            // Exact point equality also covers edits, undo and redo. Keep
+            // only a bounded number of paths on the current drawing target.
+            let mut paths = self.paths.borrow_mut();
+            if let Some(hit) = paths
+                .iter()
+                .find(|p| p.origin == origin && p.points == points)
+            {
+                target.DrawGeometry(&hit.geometry, brush, width, &self.round);
+                return;
+            }
             let path = self.factory.CreatePathGeometry().and_then(|path| {
                 let sink = path.Open()?;
                 sink.BeginFigure(vector(*first, origin), D2D1_FIGURE_BEGIN_HOLLOW);
-                let points: Vec<_> = rest.iter().map(|&point| vector(point, origin)).collect();
-                sink.AddLines(&points);
+                let mut batch = [Vector2::default(); 256];
+                for chunk in rest.chunks(batch.len()) {
+                    for (to, &from) in batch.iter_mut().zip(chunk) {
+                        *to = vector(from, origin);
+                    }
+                    sink.AddLines(&batch[..chunk.len()]);
+                }
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 sink.Close()?;
                 Ok(path)
             });
             if let Ok(path) = path {
                 target.DrawGeometry(&path, brush, width, &self.round);
+                if points.len() <= 4096 {
+                    // A growing draft replaces its previous prefix, avoiding
+                    // a cache full of slightly shorter copies of one stroke.
+                    let mut stored = if paths
+                        .back()
+                        .is_some_and(|p| p.origin == origin && points.starts_with(&p.points))
+                    {
+                        paths.pop_back().unwrap().points
+                    } else if paths.len() >= 16 {
+                        paths.pop_front().unwrap().points
+                    } else {
+                        Vec::new()
+                    };
+                    stored.clear();
+                    stored.extend_from_slice(points);
+                    paths.push_back(Path {
+                        points: stored,
+                        origin,
+                        geometry: path,
+                    });
+                }
             }
         }
     }
@@ -764,5 +858,69 @@ pub fn draw_marks<'a>(
     }
     unsafe {
         target.PopAxisAlignedClip();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mosaic_matches_partial_tiles_and_keeps_surroundings() -> windows::core::Result<()> {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        }
+        let _com = crate::ComApartment;
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 41,
+            bottom: 33,
+        };
+        let frame = Frame {
+            width: 41,
+            height: 33,
+            bounds,
+            pixels: (0..41 * 33)
+                .flat_map(|i| [(i % 41) as u8, (i / 41) as u8, 99, 255])
+                .collect(),
+        };
+        let region = RECT {
+            left: 2,
+            top: 3,
+            right: 40,
+            bottom: 31,
+        };
+        let mut mark = Mark::styled(
+            Tool::MosaicRect,
+            POINT { x: 35, y: 28 },
+            Style {
+                width: 14,
+                ..Default::default()
+            },
+        );
+        mark.extend(POINT { x: 5, y: 6 });
+        let result = crate::output::compose_on(&frame, region, &[mark], false)?;
+        for y in region.top..region.bottom {
+            for x in region.left..region.right {
+                let (sx, sy) = if (5..35).contains(&x) && (6..28).contains(&y) {
+                    let left = 5 + ((x - 5) / 14) * 14;
+                    let top = 6 + ((y - 6) / 14) * 14;
+                    (
+                        (left + (left + 14).min(35)) / 2,
+                        (top + (top + 14).min(28)) / 2,
+                    )
+                } else {
+                    (x, y)
+                };
+                let i = (((y - region.top) * 38 + x - region.left) * 4) as usize;
+                assert_eq!(
+                    &result.pixels[i..i + 4],
+                    &[sx as u8, sy as u8, 99, 255],
+                    "at {x},{y}"
+                );
+            }
+        }
+        Ok(())
     }
 }

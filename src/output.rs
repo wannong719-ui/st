@@ -116,14 +116,6 @@ pub fn open_image(owner: HWND) -> Result<Option<Frame>> {
     from_image(read_image(&path, None)?).map(Some)
 }
 
-pub(crate) fn open_plugin(owner: HWND) -> Result<Option<PathBuf>> {
-    open_path(
-        owner,
-        w!("导入本地扩展"),
-        w!("ST 扩展包 (*.stplugin)\0*.stplugin\0"),
-    )
-}
-
 fn open_path(owner: HWND, title: PCWSTR, filter: PCWSTR) -> Result<Option<PathBuf>> {
     let dialog = OPENFILENAMEW {
         hwndOwner: owner,
@@ -195,10 +187,33 @@ pub fn draw_bitmap(
 }
 
 pub fn load_bitmap(target: &ID2D1RenderTarget, frame: &Frame) -> Result<ID2D1Bitmap> {
-    let size = D2D_SIZE_U {
-        width: frame.width,
-        height: frame.height,
-    };
+    bitmap_from_rows(
+        target,
+        frame.width,
+        frame.height,
+        &frame.pixels,
+        frame.width,
+    )
+}
+
+fn bitmap_from_rows(
+    target: &ID2D1RenderTarget,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    stride: u32,
+) -> Result<ID2D1Bitmap> {
+    // The last row need not include the padding to the next source row.
+    let required = u64::from(height.saturating_sub(1)) * u64::from(stride) + u64::from(width);
+    if width == 0
+        || height == 0
+        || stride < width
+        || stride > u32::MAX / 4
+        || required > (pixels.len() / 4) as u64
+    {
+        return Err(Error::new(E_FAIL, "位图尺寸无效"));
+    }
+    let size = D2D_SIZE_U { width, height };
     let properties = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -207,19 +222,21 @@ pub fn load_bitmap(target: &ID2D1RenderTarget, frame: &Frame) -> Result<ID2D1Bit
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    unsafe {
-        target.CreateBitmap(
-            size,
-            Some(frame.pixels.as_ptr().cast()),
-            frame.width * 4,
-            &properties,
-        )
-    }
+    unsafe { target.CreateBitmap(size, Some(pixels.as_ptr().cast()), stride * 4, &properties) }
 }
 
-pub fn window_target(hwnd: HWND, width: u32, height: u32) -> Result<ID2D1HwndRenderTarget> {
+// Keep software targets independent of the short-lived capture factory.
+pub fn drawing_factory() -> Result<ID2D1Factory> {
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+}
+
+pub fn window_target(
+    factory: &ID2D1Factory,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> Result<ID2D1HwndRenderTarget> {
     unsafe {
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         factory.CreateHwndRenderTarget(
             &D2D1_RENDER_TARGET_PROPERTIES {
                 dpiX: 96.0,
@@ -239,7 +256,7 @@ pub fn surface_target(width: u32, height: u32) -> Result<(IWICBitmap, ID2D1Rende
     unsafe {
         let image_factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let factory = drawing_factory()?;
         let surface = image_factory.CreateBitmap(
             width,
             height,
@@ -300,12 +317,22 @@ pub fn compose_on(frame: &Frame, region: RECT, marks: &[Mark], transparent: bool
         unsafe {
             let (surface, target) = surface_target(width, height)?;
             let bitmap = (!transparent)
-                .then(|| load_bitmap(&target, frame))
+                .then(|| {
+                    let offset =
+                        (region.top as usize * frame.width as usize + region.left as usize) * 4;
+                    bitmap_from_rows(
+                        &target,
+                        width,
+                        height,
+                        frame.pixels.get(offset..).unwrap_or_default(),
+                        frame.width,
+                    )
+                })
                 .transpose()?;
             let resources = MarkResources::new(&target)?;
             target.BeginDraw();
             if let Some(bitmap) = bitmap {
-                draw_bitmap(&target, &bitmap, destination, region);
+                draw_bitmap(&target, &bitmap, destination, destination);
             } else {
                 target.Clear(Some(&D2D1_COLOR_F::default()));
             }
@@ -382,7 +409,16 @@ impl Format {
     }
 }
 
-pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) -> Result<bool> {
+pub struct SavedImage {
+    pub png: Option<Vec<u8>>,
+}
+
+pub struct Destination {
+    path: PathBuf,
+    format: Format,
+}
+
+pub fn choose_image(owner: HWND, default: Format, directory: &str) -> Result<Option<Destination>> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -402,7 +438,7 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
         ..Default::default()
     };
     let Some((mut path, index)) = choose_path(dialog, Some(&suggestion))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let explicit = path
         .extension()
@@ -418,11 +454,28 @@ pub fn save_image(owner: HWND, frame: &Frame, default: Format, directory: &str) 
         path.set_extension(output.extension());
     }
     if !confirm_overwrite(owner, &path)? {
-        return Ok(false);
+        return Ok(None);
     }
-    write_image(&path, &encode(frame, output)?)
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    Ok(true)
+    Ok(Some(Destination {
+        path,
+        format: output,
+    }))
+}
+
+impl Destination {
+    pub fn save(self, frame: &Frame) -> Result<SavedImage> {
+        let Destination {
+            path,
+            format: output,
+        } = self;
+        let start = std::time::Instant::now();
+        let bytes = encode(frame, output)?;
+        write_image(&path, &bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        crate::slow_stage("图片编码和保存", start);
+        Ok(SavedImage {
+            png: (output == Format::Png).then_some(bytes),
+        })
+    }
 }
 
 pub fn save_text(owner: HWND, text: &str) -> Result<bool> {
@@ -565,6 +618,34 @@ mod tests {
     use crate::annotation::{Style, Tool};
 
     #[test]
+    fn saving_an_invalid_frame_preserves_the_original_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("保存.png");
+        fs::write(&path, b"existing")?;
+        let dest = Destination {
+            path: path.clone(),
+            format: Format::Png,
+        };
+        let mut frame = Frame {
+            width: 1,
+            height: 1,
+            bounds: RECT::default(),
+            pixels: vec![],
+        };
+        assert!(dest.save(&frame).is_err());
+        assert_eq!(fs::read(&path)?, b"existing");
+        frame.pixels = vec![42, 22, 15, 255];
+        let dest = Destination {
+            path: path.clone(),
+            format: Format::Png,
+        };
+        let saved = dest.save(&frame)?;
+        assert_eq!(saved.png.unwrap(), fs::read(&path)?);
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn file_and_memory_decoders_agree_even_with_misleading_suffixes() -> Result<()> {
         use image::ImageFormat::*;
         let dir = tempfile::tempdir()?;
@@ -648,6 +729,74 @@ mod tests {
         assert_eq!(encode(&frame, Format::Jpeg)?, expected);
         frame.pixels.pop();
         assert!(png_bytes(&frame).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_targets_do_not_share_a_cached_factory() -> Result<()> {
+        let first = drawing_factory()?;
+        let second = drawing_factory()?;
+        assert_ne!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    fn marked_crop_uses_source_stride_and_desktop_origin() -> Result<()> {
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .ok()?;
+        }
+        let _apartment = crate::ComApartment;
+        let frame = Frame {
+            bounds: RECT {
+                left: -80,
+                top: -10,
+                right: 0,
+                bottom: 50,
+            },
+            width: 80,
+            height: 60,
+            pixels: (0..4800)
+                .flat_map(|n| [(n % 80) as u8, (n / 80) as u8, 81, 255])
+                .collect(),
+        };
+        let mut mark = Mark::styled(
+            Tool::Rectangle,
+            POINT { x: 35, y: 25 },
+            Style {
+                fill: true,
+                ..Style::default()
+            },
+        );
+        mark.extend(POINT { x: 45, y: 35 });
+        let region = RECT {
+            left: 23,
+            top: 12,
+            right: 80,
+            bottom: 60,
+        };
+        let marked = compose_on(&frame, region, std::slice::from_ref(&mark), false)?;
+        let full = compose_on(
+            &frame,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 80,
+                bottom: 60,
+            },
+            &[mark],
+            false,
+        )?;
+        let expected = compose_on(&full, region, &[], false)?;
+        assert_eq!(marked.bounds, expected.bounds);
+        assert_eq!(marked.pixels, expected.pixels);
+        assert_eq!(
+            &marked.pixels[marked.pixels.len() - 4..],
+            &[79, 59, 81, 255]
+        );
         Ok(())
     }
 

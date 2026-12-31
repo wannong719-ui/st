@@ -1,6 +1,6 @@
 # ST 插件与发布
 
-ST 主程序和官方插件独立发布。ST 1.0.0 沿用 0.8.0 的 **API v3**，要求清单明确声明 `capability`。主程序版本、插件版本和 `api_version` 分别管理，不能只改版本号来迁移旧插件。
+ST 主程序和官方插件独立发布。ST 1.1.0 沿用 0.8.0 的 **API v3**，要求清单明确声明 `capability`。主程序版本、插件版本和 `api_version` 分别管理，不能只改版本号来迁移旧插件。
 
 单独构建 ST 只需要本仓库。联调插件时，请把 `st` 与 [st-plugins](https://github.com/wannong719-ui/st-plugins) 的 v3 源码放在同一父目录。本文命令均从 `st` 根目录执行。
 
@@ -60,27 +60,13 @@ cargo test --locked -- --ignored --exact plugins::tests::old_signed_packages_nee
 
 ## API v3
 
-ST 支持官方签名插件和用户手动确认的本地扩展。开发版另支持显式指定调试清单。三种方式都使用 `plugin.exe --st-v3`，由静态清单确定调用方式。
+正式版和测试版只加载官方签名包。Debug 构建可通过 `--dev-plugins` 显式指定调试清单。这两种方式都使用 `plugin.exe --st-v3`，由静态清单确定调用方式。
 
-### 本地扩展
-
-请从 [API v3 开发指南](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3) 选择示例，按[清单规范](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/manifest.md)和[消息协议](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)开发。使用插件仓库中的 `examples/New-LocalPlugin.ps1` 打包，无需官方密钥。本地包要求普通权限、Windows x64 单 EXE，整包和程序各不超过 256 MiB。可选 `icon.png`。导入及升级时确认来源和风险，默认停用。程序可访问文件和网络，没有系统沙箱。第三方自行分发更新，保留 `st.*`、签名和官方目录给官方包。
-
-`capability` 选择功能。`image` 用于图片处理，`text` 用于处理选中文字，`ocr` 提供识别引擎，`textpick` 提供取词，`translate` 提供翻译，`watermark` 支持图层和提取，`interactive` 用于长截图和录屏。输入、输出和入口由[共享校验逻辑](../src/plugins/capability.rs)约束。启用、默认翻译、默认 OCR、快捷键和自动处理顺序由 ST 管理。
-
-在同级目录放置两个仓库后，可从 ST 根目录运行以下命令。只使用可信源码。
-
-```powershell
-./plugin-kit/Test-LocalExtensions.ps1
-./plugin-kit/Test-OpenExtensions.ps1
-./plugin-kit/Build-ExtensionKit.ps1
-```
-
-第一项验证三个基本示例、旧包处理、升级和卸载。第二项用五个独立 ID 测试识别、取词、翻译、交互和水印。识别和翻译使用固定回复，交互示例不采集屏幕。第三项生成包含文档、示例源码和本地打包工具的开发包。
+`capability` 选择功能。`image` 用于图片处理，`ocr` 提供识别引擎，`textpick` 提供取词，`translate` 提供翻译，`watermark` 支持图层和提取，`interactive` 用于长截图和录屏。输入、输出和入口由[协议校验逻辑](../src/plugins/capability.rs)约束。开发和测试请使用上面的本地调试流程。
 
 ### 屏幕选区会话
 
-`mode = "interactive"` 适用于声明此能力的官方和本地扩展。对应插件启用后，用户可在截图选区中点击工具栏、更多菜单或使用快捷键。ST 关闭截图层后发送物理像素坐标和插件设置，插件负责用户确认、采集提示、控制栏、编码、预览和保存。托盘可停止或取消。宿主不传帧，不接收文件路径。
+`mode = "interactive"` 适用于声明此能力的长截图和录屏扩展。对应插件启用后，用户可在截图选区中点击工具栏、更多菜单或使用快捷键。ST 关闭截图层后发送物理像素坐标和插件设置，插件负责用户确认、采集提示、控制栏、编码、预览和保存。托盘可停止或取消。宿主不传帧，不接收文件路径。
 
 同一时间只允许一个插件采集屏幕。收到有效的 `stopped` 后即可截图或启动下一次采集，已有预览可独立保存或丢弃。插件应在发送 `stopped` 前释放采集设备，为每次录制使用独立的临时文件，并解除预览窗口的防截屏和置顶。所有会话退出后才允许自动重启。
 
@@ -88,7 +74,7 @@ ST 支持官方签名插件和用户手动确认的本地扩展。开发版另�
 
 ### 单次请求
 
-`mode = "once"` 单次限时 20 秒，本地 OCR 引擎和官方高精度 OCR 为 60 秒。没有无参探测、旧参数重试或旧消息解析。
+`mode = "once"` 单次限时 20 秒，官方高精度 OCR 为 60 秒。没有无参探测、旧参数重试或旧消息解析。
 
 | 插件 ID | 请求类型 | 主程序接收的结果 |
 | --- | --- | --- |
@@ -105,7 +91,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 - 调试图片处理扩展时，在 `dev.toml` 声明 `output = "image"`，省略时默认为 `text`。支持 PNG 和 JPEG 结果，正文最多 64 MiB，按宿主图片解码限制校验。带设置的扩展可在预览中修改设置并用原图重新生成。可选的 `settings.variation` 指定支持「换一组」的选项，匹配时临时传入 `st_variation` 组号。ST v0.6.0 会拒绝包含图片结果的目录，因此图片插件要求 ST v0.6.1 或以上版本。
 - 图片预览复用同一套编辑器，草稿和导出结果分开保存。水印的排版、临时显示样式和隐藏图案提取由插件负责，主程序只向已授权的水印插件开放自动处理和图层操作。开启自动处理须经用户确认。详见 [v3 图片请求](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)。
 - 所有扩展共用同一套设置表单。按顺序在 `settings.json` 声明字段，ST 自动处理分组、开关并排、菜单、色块、点位网格和条件显示。`max_length`、`integer_range` 和 `require_one` 分别限制文本长度、整数范围和一组开关中至少开启一项。参考 `st-plugins/docs/v3/manifest.md` 和 `st-plugins/plugins/watermark/settings.json`，使用现有控件无需为插件编写新的设置窗口。
-- 本地图片处理插件可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
+- 调试图片处理插件时可以给 `text`、`toggle`、`choice` 字段声明 `"preview":true`，让用户在同一个图片窗口临时调整参数。预览重复使用原图，只有点击「设为默认」才保存当前可见的预览字段。未声明的扩展沿用原有流程。见 `st-plugins/examples/image-to-image/manifest.json`。
 - `settings.json` 是插件构建时的静态声明。签名打包时写入 `manifest.json` 的 `settings` 字段。打开设置页无需启动插件。只有用户主动测试连接、获取模型或执行功能时才调用相应程序。
 - 截图翻译先在本机完成 OCR，只把文字和翻译插件自身的配置交给选定的翻译扩展。用户选择的引擎不可用时使用 Windows OCR。识别失败回退由「图文识别」中的选项控制，翻译请求失败不会触发第二次翻译。
 
@@ -121,14 +107,13 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 | `st.qrcode.backup` | 通过验证的备份。首次安装时没有备份，旧协议包不能用于回退 |
 | `catalog-v3.dat` | 所有官方插件共用的签名目录缓存，刷新失败时保留上次有效内容 |
 | `settings\<来源>\<插件 ID>.dpapi` | Windows DPAPI 加密配置，按账户、渠道、来源和 ID 隔离。调试和官方包分别使用 `local` 和 `installed` |
-| `imported\` | 手动导入的扩展包和由当前 Windows 账户保护的授权记录。单独复制扩展包不会自动授权 |
-| `settings\imported\` | 本地扩展配置绑定插件 ID 和整包摘要，升级后需重新配置 |
+| `imported\`、`settings\imported\` | 旧版手动导入的文件。升级后保留，宿主不再加载 |
 
 启用、固定和排序偏好保存在 [settings.toml](../docs/guide.md#设置如何保存)。插件设置只传递当前清单声明并通过校验的字段。卸载会移除安装包和备份，保留插件设置。
 
 ### 升级与离线加载
 
-- 普通权限下的单次调用按 OCR 和其他能力分别复用最近一个已验证的临时 EXE。每次启动扩展都重新读取包快照。官方包复核清单签名，较大的包可按顺序比对覆盖全部字节的分段 SHA-256 摘要，最多并行计算 4 段。此优化仅用于进程内判断能否复用 EXE，发布包、清单和程序的校验规则不变。本地包仍比对整包摘要和用户授权。
+- 普通权限下的单次调用按 OCR 和其他能力分别复用最近一个已验证的临时 EXE。每次启动扩展都重新读取包快照。官方包复核清单签名，较大的包可按顺序比对覆盖全部字节的分段 SHA-256 摘要，最多并行计算 4 段。此优化仅用于进程内判断能否复用 EXE，发布包、清单和程序的校验规则不变。
 - 缓存文件与已校验的程序逐字节核对后保持只读锁。扩展不能依赖上一次调用的工作目录或进程，目录出现额外文件时将放弃复用。交互会话、开发模式和提权代理不使用该文件缓存。
 - 截图取词的 `layout` 请求可在用户返回时提前终止，扩展应允许进程在输出前退出。在同一截图内重新打开相同选区，宿主可以直接显示上次成功的文字与坐标，省去一次请求。开发模式下仍逐次请求，方便调试。扩展无需修改协议。
 - 在主仓库根目录将 `ST_CACHE_PACKAGE` 指向已签名的 PaddleOCR 包，运行 `cargo test --release --locked --bin st -- --ignored --exact plugins::programs::tests::signed_ocr_cache --nocapture`。测试使用 `performance/2026-12-25/source.png` 对比原流程、首次加载和重复调用，并验证修改或删除原包后缓存无法继续运行。
@@ -149,7 +134,7 @@ ST 将 4 字节小端无符号头长度、UTF-8 JSON 头和 `bytes` 指定的正
 - 主程序编译时嵌入 `plugin-kit/publisher.blob`，格式为 Windows CNG RSA 公钥。公钥可提交。私钥默认位于 `%LOCALAPPDATA%\ST-Publisher\plugin-rsa.dpapi`，仅当前 Windows 用户可通过 DPAPI 解密。不要提交、发布或传到 GitHub Actions。
 - **发布前请安排可恢复的离线密钥备份。** 单独复制 DPAPI 文件到另一台电脑通常无法解密。丢失密钥后需要发布内嵌新公钥的 ST，重新签署目录与插件。普通构建与安装无需私钥。
 - 独立发行方需要在自己的副本中另存原公钥后移开它，确认目标私钥文件不存在，再运行 `./plugin-kit/Build-Plugin.ps1 -InitializeKey` 创建新密钥并重建 ST。初始化命令不会覆盖任何已有密钥。独立发行还应修改分发仓库地址。
-- 官方下载必须验签。第三方本地包单独校验，无法借用官方 ID、授权或设置。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名和文件摘要无法限制文件访问和联网。
+- 官方下载必须验签。插件以普通用户身份独立运行，拥有该用户的系统访问权限。签名和文件摘要无法限制文件访问和联网。
 - ST 提权时以 UAC 配对的普通用户令牌核对桌面登录身份，使用普通权限读写插件目录。每次调用插件时，由 Windows 桌面启动一个普通权限的 ST 工作进程。主程序核对它的程序路径、登录标识、会话及权限后，才通过一次性本机管道传入插件包和任务数据。工作进程验证签名、清单和程序哈希，调用插件后退出。截图和配置不会写入命令行。无法确认普通用户身份时停止调用。未签名的本地开发模式仍要求 ST 以普通权限启动。
 
 ## 主程序发布

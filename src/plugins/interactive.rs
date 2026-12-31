@@ -175,10 +175,6 @@ impl Manager {
             });
         }
         let expected = self.installed.get(id).ok_or_else(|| error("插件未安装"))?;
-        if super::imports::key(id).is_some() {
-            let (command, _dir) = super::imports::command(expected)?;
-            return run(command, data, &mut |stopped| control.poll(stopped));
-        }
         let user = User::current()?;
         let bytes = user.files(|| {
             package::read(

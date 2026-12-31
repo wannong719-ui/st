@@ -10,7 +10,6 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HWND},
-        System::DataExchange::GetClipboardSequenceNumber,
         UI::WindowsAndMessaging::WM_APP,
     },
     core::{Error, Result},
@@ -175,6 +174,15 @@ impl Entry {
     }
 }
 
+// A worker may prepare encrypted bytes but only the host can publish a
+// record. Dropping a cancelled result automatically removes its temporary file.
+pub struct Prepared {
+    staged: tempfile::TempPath,
+    entry: Arc<Entry>,
+    sequence: u32,
+}
+
+#[derive(Clone)]
 pub struct History {
     directory: PathBuf,
     entries: Vec<Arc<Entry>>,
@@ -211,20 +219,25 @@ impl History {
         let mut history = Self {
             directory,
             entries,
-            sequence: unsafe { GetClipboardSequenceNumber() },
+            sequence: clipboard::sequence(),
         };
         history.prune(settings)?;
         Ok(history)
     }
 
-    pub fn capture(&mut self, owner: HWND, settings: &Settings) -> Result<bool> {
-        let sequence = unsafe { GetClipboardSequenceNumber() };
+    pub fn next_capture(&mut self, sequence: u32) -> Option<Self> {
         if sequence == self.sequence {
-            return Ok(false);
+            return None;
         }
         self.sequence = sequence;
-        if !clipboard::history_allowed(owner) {
-            return Ok(false);
+        Some(self.clone())
+    }
+
+    pub fn capture(self, settings: &Settings) -> Result<Option<Prepared>> {
+        // This thread reads only. Never associate it with another thread's window.
+        let owner = HWND::default();
+        if clipboard::sequence() != self.sequence || !clipboard::history_allowed(owner) {
+            return Ok(None);
         }
         let content = if let Some(files) = clipboard::read_files(owner)?
             && !files.is_empty()
@@ -241,19 +254,27 @@ impl History {
                 .filter(|text| !text.is_empty())
                 .map(Content::Text)
         };
-        if unsafe { GetClipboardSequenceNumber() } != sequence {
-            return Ok(false);
+        if clipboard::sequence() != self.sequence {
+            return Ok(None);
         }
-        let Some(content) = content else {
-            return Ok(false);
-        };
-        self.insert(content, settings)
+        match content {
+            None => Ok(None),
+            Some(content) => self.prepare(content, settings),
+        }
     }
 
+    #[cfg(test)]
     fn insert(&mut self, content: Content, settings: &Settings) -> Result<bool> {
+        let Some(prepared) = self.prepare(content, settings)? else {
+            return Ok(false);
+        };
+        self.commit(prepared, settings, self.sequence)
+    }
+
+    fn prepare(&self, content: Content, settings: &Settings) -> Result<Option<Prepared>> {
         let plain = content.data();
         if plain.len() > MAX_ITEM {
-            return Ok(false);
+            return Ok(None);
         }
         let digest = crate::signature::digest(&plain)?;
         // Only decrypt unindexed records whose DPAPI envelope could contain this payload.
@@ -263,13 +284,13 @@ impl History {
                     .load_summary()
                     .is_some_and(|summary| summary.digest == digest)
         }) {
-            return Ok(false);
+            return Ok(None);
         }
         let summary = Summary::new(content, digest, plain.len());
         let encrypted = protect(&plain, true)?;
         drop(plain);
         if encrypted.len() > budget(settings) {
-            return Ok(false);
+            return Ok(None);
         }
         let stamp = SystemTime::now();
         let name = format!(
@@ -281,16 +302,46 @@ impl History {
             std::process::id()
         );
         let path = self.directory.join(name);
-        output::write_image(&path, &encrypted).map_err(error)?;
-        self.entries.insert(
-            0,
-            Arc::new(Entry {
+        if self.entries.len() >= settings.history_limit
+            || self.entries.iter().map(|e| e.size).sum::<usize>() + encrypted.len()
+                > budget(settings)
+        {
+            for entry in &self.entries {
+                entry.load_summary();
+            }
+        }
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        file.write_all(&encrypted)?;
+        file.as_file().sync_all()?;
+        Ok(Some(Prepared {
+            staged: file.into_temp_path(),
+            sequence: self.sequence,
+            entry: Arc::new(Entry {
                 path,
                 stamp,
                 size: encrypted.len(),
                 summary: OnceLock::from(Some(summary)),
             }),
-        );
+        }))
+    }
+
+    pub fn publish(&mut self, prepared: Prepared, settings: &Settings) -> Result<bool> {
+        self.commit(prepared, settings, clipboard::sequence())
+    }
+
+    fn commit(&mut self, prepared: Prepared, settings: &Settings, current: u32) -> Result<bool> {
+        if prepared.sequence != self.sequence
+            || prepared.sequence != current
+            || prepared.entry.size > budget(settings)
+        {
+            return Ok(false);
+        }
+        prepared
+            .staged
+            .persist_noclobber(&prepared.entry.path)
+            .map_err(error)?;
+        self.entries.insert(0, prepared.entry);
         self.prune(settings)?;
         Ok(true)
     }
@@ -344,7 +395,9 @@ impl History {
         Ok(())
     }
 
-    pub fn clear(&mut self) -> Result<()> {
+    pub fn clear(&mut self, sequence: u32) -> Result<()> {
+        // Ignore pre-clear updates still queued behind the confirmation dialog.
+        self.sequence = sequence;
         for (path, _, _) in history_files(&self.directory)? {
             fs::remove_file(&path).map_err(error)?;
             self.entries.retain(|entry| entry.path != path);
@@ -403,6 +456,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clear_ignores_queued_updates_but_accepts_the_next_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = Settings::default();
+        let mut history = History::at(dir.path().to_owned(), &settings)?;
+        history.sequence = 41;
+        let previous = history
+            .prepare(Content::Text("old".into()), &settings)?
+            .unwrap();
+        history.clear(42)?;
+        assert!(history.next_capture(42).is_none());
+        assert!(!history.commit(previous, &settings, 42)?);
+        assert!(dir.path().read_dir()?.next().is_none());
+        let snapshot = history.next_capture(43).unwrap();
+        let fresh = snapshot
+            .prepare(Content::Text("new".into()), &settings)?
+            .unwrap();
+        assert!(history.commit(fresh, &settings, 43)?);
+        assert!(history.get(0)? == Content::Text("new".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_or_cancelled_clipboard_writes_leave_no_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = Settings::default();
+        let mut history = History::at(dir.path().to_owned(), &settings)?;
+        let write = history
+            .prepare(Content::Text("sample".into()), &settings)?
+            .unwrap();
+        assert!(history_files(dir.path())?.is_empty());
+        assert!(!history.commit(write, &settings, history.sequence.wrapping_add(1))?);
+        drop(history.prepare(Content::Text("cancel".into()), &settings)?);
+        assert!(dir.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn lazy_records_support_search_dedup_and_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let settings = Settings::default();
@@ -435,7 +525,7 @@ mod tests {
         fs::remove_file(&history.entries[0].path)?;
         assert!(history.get(0).is_err());
         history.delete(0)?;
-        history.clear()?;
+        history.clear(history.sequence)?;
         assert!(history.entries.is_empty());
         assert!(history_files(dir.path())?.is_empty());
         Ok(())
@@ -457,7 +547,7 @@ mod tests {
         assert!(history.get(0)? == valid);
         assert!(history.insert(Content::Text("updated".into()), &settings)?);
         assert_eq!(history.entries.len(), 1);
-        history.clear()?;
+        history.clear(history.sequence)?;
         assert!(history_files(dir.path())?.is_empty());
         Ok(())
     }

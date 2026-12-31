@@ -11,6 +11,7 @@ mod extension_keys;
 mod extensions;
 mod history;
 mod icon;
+mod image_jobs;
 mod magnifier;
 mod network;
 mod ocr;
@@ -63,6 +64,7 @@ use windows::{
 const HOST_CLASS: PCWSTR = channel::ID.host;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CAPTURE_READY: u32 = WM_APP + 2;
+const WM_CAPTURE_TIMEOUT: u32 = WM_APP + 28;
 const HOTKEY_SNIP: i32 = 1;
 const HOTKEY_PIN: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
@@ -104,6 +106,7 @@ const START_MODES: [&str; 6] = [
 ];
 const WM_OCR_READY: u32 = WM_APP + 11;
 const WM_PLUGIN_READY: u32 = WM_APP + 24;
+const WM_HISTORY_READY: u32 = WM_APP + 27;
 // WM_CLOSE remains compatible with older ST releases. This marker lets newer
 // hosts decline setup requests while a capture or edit is in progress.
 const SETUP_CLOSE: usize = 0x5354;
@@ -127,6 +130,8 @@ enum HostEvent {
     ShowExtensions,
     SettingsRequest(isize),
     BackupPins,
+    HistoryReady,
+    SaveImage(HWND, Arc<Frame>),
     PinOcr(isize),
     OcrReady,
     PluginReady,
@@ -144,13 +149,13 @@ enum HostEvent {
         window: isize,
     },
     TranslateOcr(ocr::TranslationRequest),
-    LocalText(String, String),
     ConfigurePlugin(String),
     ExtractImage(String, Arc<Frame>),
     RetryImage(ocr::PluginWindow, String, Arc<Frame>, u32),
     RetryTranslation(ocr::PluginWindow, Arc<Frame>),
     TrayMenu,
     CaptureReady,
+    CaptureTimeout(usize),
     SnipDone {
         action: usize,
         window: isize,
@@ -167,7 +172,7 @@ enum HostEvent {
 enum MenuCapture {
     Inactive,
     Armed,
-    Started(std::io::Result<Pending<CaptureScene>>),
+    Started(std::io::Result<capture::watch::Job>),
 }
 
 impl MenuCapture {
@@ -175,7 +180,7 @@ impl MenuCapture {
         MENU_CAPTURE.with_borrow(|state| matches!(state, Self::Started(_)))
     }
 
-    fn take_task() -> Option<std::io::Result<Pending<CaptureScene>>> {
+    fn take_task() -> Option<std::io::Result<capture::watch::Job>> {
         match MENU_CAPTURE.replace(Self::Inactive) {
             Self::Started(task) => Some(task),
             _ => None,
@@ -387,6 +392,7 @@ struct ComApartment;
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        overlay::clear_factory();
         popup::rounded::clear_cache();
         unsafe {
             CoUninitialize();
@@ -401,7 +407,7 @@ struct App {
     hotkey_registered: [bool; settings::HOTKEY_COUNT],
     extension_keys: extension_keys::Global,
     armed: Option<String>,
-    pending: Option<Pending<CaptureScene>>,
+    pending: Option<capture::watch::Job>,
     pending_ocr: Option<OcrJob>,
     plugins: plugins::Manager,
     pending_catalog: Option<Pending<plugins::Catalog>>,
@@ -421,12 +427,20 @@ struct App {
     options: Rc<RefCell<settings::Settings>>,
     settings_window: Option<settings::Window>,
 
+    images: image_jobs::Jobs,
     history: Option<history::History>,
+    history_write: Option<Pending<history::History>>,
+    pending_region: Option<(u64, RECT)>,
+    history_queue: VecDeque<history::Write>,
+    show_after_write: bool,
     history_window: Option<history::Window>,
     clipboard_history: Option<clipboard_history::History>,
+    clipboard_write: Option<Pending<Option<clipboard_history::Prepared>>>,
     clipboard_window: Option<clipboard_history::Window>,
     notice: RefCell<Option<popup::hint::Bubble>>,
     pin_backup_ready: bool,
+    pin_write: Option<Pending<()>>,
+    pin_backup_dirty: bool,
 }
 
 // Each background task publishes exactly one result. Several tasks share
@@ -460,7 +474,13 @@ impl<T: Send + 'static> Pending<T> {
                     *slot.lock().unwrap() = Some(output);
                     if let Some((host, msg, id)) = notify {
                         unsafe {
-                            let _ = PostMessageW(Some(HWND(host as _)), msg, WPARAM(0), LPARAM(id));
+                            let hwnd = HWND(host as _);
+                            if let Err(err) = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(id)) {
+                                // A full message queue must not leave the capture busy forever.
+                                // WM_TIMER is generated once the queue drains.
+                                SetTimer(Some(hwnd), msg as usize, 50, None);
+                                log_error("后台任务完成通知失败", &err);
+                            }
                         }
                     }
                 }
@@ -525,8 +545,13 @@ fn capture_scene(
     fullscreen: bool,
     previous: Option<RECT>,
 ) -> Result<CaptureScene> {
+    let started = std::time::Instant::now();
     let desktop = capture::capture_desktop(monitor)?;
+    slow_stage("截图采集", started);
+    let started = std::time::Instant::now();
+    capture::stage("窗口枚举")?;
     let regions = RegionSnapshot::collect(desktop.frame.bounds, &desktop.monitors);
+    slow_stage("窗口枚举", started);
     Ok(CaptureScene {
         frame: desktop.frame,
         regions,
@@ -540,12 +565,8 @@ fn spawn_capture(
     monitor: Option<POINT>,
     fullscreen: bool,
     previous: Option<RECT>,
-) -> std::io::Result<Pending<CaptureScene>> {
-    Pending::start(
-        "desktop-capture",
-        Some((hwnd, WM_CAPTURE_READY, 0)),
-        Box::new(move || capture_scene(monitor, fullscreen, previous)),
-    )
+) -> std::io::Result<capture::watch::Job> {
+    capture::watch::Job::start(hwnd, move || capture_scene(monitor, fullscreen, previous))
 }
 
 impl App {
@@ -622,10 +643,10 @@ impl App {
                     None
                 }
             };
-            if let Err(error) = AddClipboardFormatListener(hwnd) {
-                eprintln!("Cannot listen for clipboard changes: {error}");
-            }
             if options.clipboard_history {
+                if let Err(error) = AddClipboardFormatListener(hwnd) {
+                    eprintln!("Cannot listen for clipboard changes: {error}");
+                }
                 register_clipboard_hotkey(hwnd);
             }
             let clipboard_history = options
@@ -675,12 +696,20 @@ impl App {
                 options,
                 settings_window: None,
 
+                images: Default::default(),
                 history,
+                history_write: None,
+                pending_region: None,
+                history_queue: VecDeque::new(),
+                show_after_write: false,
                 history_window: None,
                 clipboard_history,
+                clipboard_write: None,
                 clipboard_window: None,
                 notice: RefCell::new(None),
                 pin_backup_ready: pins_restored.is_ok(),
+                pin_write: None,
+                pin_backup_dirty: false,
             })
         }
     }
@@ -754,9 +783,43 @@ impl App {
                         HostEvent::ShowExtensions => self.show_settings(settings::Page::Extensions),
                         HostEvent::SettingsRequest(id) => self.settings_request(id),
                         HostEvent::BackupPins => self.backup_pins(),
+                        HostEvent::SaveImage(owner, image) => {
+                            if let Err(err) =
+                                self.save_image(owner, image_jobs::Request::external(image))
+                            {
+                                report_error(Some(self.hwnd), "无法保存图片", &err);
+                            }
+                        }
+                        HostEvent::HistoryReady => {
+                            self.image_ready();
+                            self.clipboard_ready();
+                            if let Some(result) =
+                                self.pin_write.as_ref().and_then(Pending::take_result)
+                            {
+                                self.pin_write = None;
+                                if let Err(err) = result {
+                                    log_error("贴图备份失败", &err);
+                                }
+                                if std::mem::take(&mut self.pin_backup_dirty) {
+                                    self.backup_pins();
+                                }
+                            }
+                            if let Some(result) =
+                                self.history_write.as_ref().and_then(Pending::take_result)
+                            {
+                                self.history_write = None;
+                                self.history_written(result);
+                                self.advance_history();
+                                if self.history_write.is_none()
+                                    && std::mem::take(&mut self.show_after_write)
+                                {
+                                    self.open_history();
+                                }
+                            }
+                        }
                         HostEvent::PinOcr(id) => {
                             let hwnd = HWND(id as *mut _);
-                            if let Some(frame) = pin::with_frame(hwnd, Frame::clone) {
+                            if let Some(frame) = pin::with_frame(hwnd, Arc::clone) {
                                 self.start_ocr(frame);
                             }
                         }
@@ -782,17 +845,6 @@ impl App {
                             self.clipboard_command(action, window)
                         }
                         HostEvent::ExtractImage(id, frame) => self.extract_image(&id, frame),
-                        HostEvent::LocalText(id, text) => {
-                            let key = id.clone();
-                            if let Err(e) = self.run_plugin_window(
-                                &id,
-                                "正在处理文字…",
-                                None,
-                                move |m| m.run_text(&key, &text),
-                            ) {
-                                report_error(Some(self.hwnd), "无法运行文字扩展", &e);
-                            }
-                        }
                         HostEvent::ConfigurePlugin(id) => {
                             self.plugin_task(
                                 PluginActivity::Background,
@@ -819,6 +871,15 @@ impl App {
                             }
                         }
                         HostEvent::CaptureReady => self.capture_ready(),
+                        HostEvent::CaptureTimeout(id) => {
+                            if self
+                                .pending
+                                .as_ref()
+                                .is_some_and(|p| (id == 0 || p.id() == id) && p.expired())
+                            {
+                                self.capture_ready();
+                            }
+                        }
                         HostEvent::SnipDone { action, window } => self.snip_done(action, window),
                         HostEvent::RefreshTray { restore } => {
                             if self.options.borrow().appearance == settings::Appearance::System {
@@ -839,6 +900,7 @@ impl App {
                         }
                         HostEvent::ExitForSetup => {
                             if self.capture_busy()
+                                || self.images.saving()
                                 || self.pending_ocr.is_some()
                                 || self.pending_plugin.is_some()
                                 || self
@@ -850,7 +912,10 @@ impl App {
                             } else if pin::has_open_pins(self.hwnd)
                                 && (!self.options.borrow().restore_pins
                                     || !self.pin_backup_ready
-                                    || pin::backup_all(self.hwnd, true).is_err())
+                                    || self.pin_write.is_some()
+                                    || pin::snapshot(self.hwnd)
+                                        .and_then(pin::Snapshot::save)
+                                        .is_err())
                             {
                                 self.notify("当前贴图无法自动恢复，请先保存或关闭贴图。");
                             } else {
@@ -890,16 +955,12 @@ impl App {
         let Some(id) = self.extension_keys.resolve(slot) else {
             return;
         };
-        if !self.plugins.can_bind(&self.options.borrow(), &id, true)
-            || self.pending_plugin.is_some()
-        {
+        if !self.plugins.can_bind(&self.options.borrow(), &id) || self.pending_plugin.is_some() {
             return;
         }
         if let Some(overlay) = &self.overlay {
             overlay.activate_extension(&id);
-        } else if self.plugins.is(&id, plugins::Capability::Translate)
-            || self.plugins.is(&id, plugins::Capability::Text)
-        {
+        } else if self.plugins.is(&id, plugins::Capability::Translate) {
             self.translate_with(id);
         } else if self.pending.is_none() && !self.sessions.capturing() {
             self.start_capture();
@@ -931,7 +992,7 @@ impl App {
             let Some(previous) = self
                 .history
                 .as_ref()
-                .and_then(history::History::last_region)
+                .and_then(|h| h.last_region(self.pending_region))
             else {
                 self.notify("暂无可恢复的上次选区");
                 return;
@@ -955,7 +1016,7 @@ impl App {
         self.accept_capture(spawn_capture(self.hwnd, monitor, fullscreen, previous));
     }
 
-    fn accept_capture(&mut self, task: std::io::Result<Pending<CaptureScene>>) {
+    fn accept_capture(&mut self, task: std::io::Result<capture::watch::Job>) {
         match task {
             Ok(pending) => self.pending = Some(pending),
             Err(error) => report_error(
@@ -967,22 +1028,36 @@ impl App {
     }
 
     fn capture_ready(&mut self) {
-        let Some(pending) = self.pending.take() else {
+        let Some(job) = self.pending.as_ref() else {
             return;
         };
-        let result = pending.finish();
+        if job.expired() {
+            self.pending.take();
+            self.armed.take();
+            self.notify("截图超时，请重新截图");
+            return;
+        }
+        let Some(result) = job.task.take_result() else {
+            return;
+        };
+        let watch = self.pending.take().unwrap().into_watch();
         let armed = self.armed.take();
         match result.and_then(|scene| {
             // The frozen desktop already includes the history panel.
             self.history_window = None;
-            Overlay::show(
+            self.show_after_write = false;
+            let started = std::time::Instant::now();
+            let overlay = Overlay::show(
                 self.instance,
                 self.hwnd,
                 scene.frame,
                 scene.regions,
                 scene.fullscreen,
                 scene.previous,
-            )
+                watch,
+            );
+            slow_stage("截图窗口创建", started);
+            overlay
         }) {
             Ok(overlay) => {
                 self.configure_overlay(&overlay);
@@ -1132,7 +1207,9 @@ impl App {
             return;
         }
         let overlay = self.overlay.take().unwrap();
+        let started = std::time::Instant::now();
         let result = overlay.image().and_then(|image| {
+            slow_stage("选区合成", started);
             let Some(image) = image else {
                 return Ok(false);
             };
@@ -1143,7 +1220,7 @@ impl App {
                 if self.pending_plugin.is_some() {
                     return Err(Error::new(E_FAIL, "正在处理其他插件任务，请稍后再试"));
                 }
-                let original = Arc::new(image);
+                let original = image;
                 let source = original.clone();
                 let activity = PluginActivity::Row(effects[0].id.clone(), effects[0].activity);
                 let task = self
@@ -1192,46 +1269,48 @@ impl App {
         }
     }
 
-    // For automatic effects history keeps the clean capture. Without an
-    // effect the pin owns that frame, so borrow it after the move.
+    // Only a clean PNG can double as the history file. Automatic effects
+    // always leave the original capture in history.
     fn output_selection(
         &mut self,
         owner: HWND,
         action: usize,
-        image: Frame,
-        original: Option<&Frame>,
+        image: Arc<Frame>,
+        original: Option<Arc<Frame>>,
     ) -> Result<bool> {
         let source = match action {
             COPY_SELECTION => {
+                let started = std::time::Instant::now();
                 clipboard::copy_image(self.hwnd, &image)?;
+                slow_stage("写入剪贴板", started);
                 "复制"
             }
             SAVE_SELECTION => {
-                let options = self.options.borrow().clone();
-                if !output::save_image(owner, &image, options.format, &options.save_directory)? {
-                    return Ok(false);
-                }
-                "保存"
+                let request = image_jobs::Request::capture(image, original, &self.options.borrow());
+                return self.save_image(owner, request);
             }
             PIN_SELECTION => {
-                let pin = pin::show(self.instance, self.hwnd, image, false, self.options.clone())?;
-                if let Some(frame) = original {
-                    self.record_history(frame, "贴图");
-                } else {
-                    let _ = pin::with_frame(pin, |frame| self.record_history(frame, "贴图"));
-                }
-                return Ok(true);
+                pin::show(
+                    self.instance,
+                    self.hwnd,
+                    image.clone(),
+                    false,
+                    self.options.clone(),
+                )?;
+                "贴图"
             }
             _ => return Ok(false),
         };
-        self.record_history(original.unwrap_or(&image), source);
+        let record =
+            history::Record::capture(original.unwrap_or(image), source, &self.options.borrow());
+        self.record_history(record);
         Ok(true)
     }
 
     fn finish_auto_output(
         &mut self,
         action: usize,
-        original: &Frame,
+        original: Arc<Frame>,
         outcome: Result<plugins::Outcome>,
     ) {
         if action == 0 {
@@ -1248,7 +1327,7 @@ impl App {
             let plugins::Outcome::Image(_, image, _) = outcome? else {
                 return Err(Error::new(E_FAIL, "未收到处理后的图片"));
             };
-            self.output_selection(owner, action, image, Some(original))
+            self.output_selection(owner, action, Arc::new(image), Some(original))
         })();
         if !matches!(result, Ok(true)) {
             let _ = overlay.focus();
@@ -1290,22 +1369,102 @@ impl App {
         }
     }
 
-    fn record_history(&mut self, image: &Frame, source: &str) {
-        let options = self.options.borrow().clone();
-        if let Some(history) = &mut self.history
-            && let Err(error) = history.record(image, source, &options)
-        {
-            eprintln!("History write failed: {error}");
-            self.notify("截图已处理，历史记录保存失败");
+    fn record_history(&mut self, record: Box<history::Record>) {
+        if self.history.is_none() {
+            return;
         }
-        self.sync_settings();
+        let region = record.region();
+        let write = history::Write::Record(record);
+        // A saturated history disk must never prevent a copy, save or pin.
+        // Allow one unusually large multi-monitor capture to wait by itself.
+        if !self.history_queue.is_empty()
+            && (self.history_queue.len() >= 4
+                || self
+                    .history_queue
+                    .iter()
+                    .map(history::Write::bytes)
+                    .sum::<usize>()
+                    .saturating_add(write.bytes())
+                    > 64 * 1024 * 1024)
+        {
+            self.notify("截图已处理，历史写入繁忙，本次未加入历史");
+            return;
+        }
+        if self.pending_region.is_none_or(|prev| region.0 > prev.0) {
+            self.pending_region = Some(region);
+        }
+        self.history_queue.push_back(write);
+        self.advance_history();
+    }
+
+    fn delete_history(&mut self, id: Option<String>) {
+        if self.history.is_some() {
+            self.images.cancel_deleted(id.as_deref());
+            history::Write::queue_delete(&mut self.history_queue, id, self.pending_region);
+            self.advance_history();
+        }
+    }
+
+    // Only the active job may commit an index. Resolve deletes by ID on
+    // that job's snapshot, so a delayed click never deletes a different row.
+    fn advance_history(&mut self) {
+        while self.history_write.is_none() {
+            let Some(write) = self.history_queue.pop_front() else {
+                self.pending_region = None;
+                break;
+            };
+            let history = self.history.clone().unwrap();
+            match self.background_task(
+                "st-history",
+                WM_HISTORY_READY,
+                Box::new(move || write.apply(history)),
+            ) {
+                Ok(task) => self.history_write = Some(task),
+                Err(e) => self.history_written(Err(e.into())),
+            }
+        }
+    }
+
+    fn history_written(&mut self, result: Result<history::History>) {
+        match result {
+            Ok(history) => {
+                if let Some(window) = &self.settings_window {
+                    window.history_usage(history.usage());
+                }
+                if let Some(panel) = &self.history_window {
+                    panel.refresh(&history);
+                }
+                self.history = Some(history);
+            }
+            Err(error) => {
+                log_error("历史记录写入失败", &error);
+                self.notify("无法更新截图历史");
+            }
+        }
+    }
+
+    // Only shutdown waits for disk I/O. There is no permanent writer thread.
+    fn flush_history(&mut self) {
+        if let Some(task) = self.history_write.take() {
+            self.history_written(task.finish());
+        }
+        while let Some(write) = self.history_queue.pop_front() {
+            let result = write.apply(self.history.clone().unwrap());
+            self.history_written(result);
+        }
     }
 
     fn open_history(&mut self) {
+        if self.history_write.is_some() {
+            self.show_after_write = true;
+            return;
+        }
         if let Err(error) = self.show_history() {
             report_error(Some(self.hwnd), "截图历史操作失败", &error);
         }
-        self.sync_settings();
+        if let (Some(window), Some(history)) = (&self.settings_window, &self.history) {
+            window.history_usage(history.usage());
+        }
     }
 
     fn show_history(&mut self) -> Result<()> {
@@ -1350,8 +1509,7 @@ impl App {
         };
         if action == Action::Clear {
             if popup::dialog::clear_history(self.hwnd) {
-                history.delete(None)?;
-                self.sync_settings();
+                self.delete_history(None);
             }
             return Ok(());
         }
@@ -1360,27 +1518,11 @@ impl App {
             return Ok(());
         };
         if action == Action::Delete {
-            history.delete(Some(index))?;
-            if let Some(panel) = &self.history_window {
-                panel.refresh(history);
-            }
-            self.sync_settings();
+            self.delete_history(id.map(str::to_owned));
             return Ok(());
         }
-        let image = history.load(index)?;
-        match action {
-            Action::Copy => clipboard::copy_image(self.hwnd, &image),
-            Action::Pin => {
-                self.pin_image(image);
-                Ok(())
-            }
-            Action::Save => {
-                let options = self.options.borrow().clone();
-                output::save_image(self.hwnd, &image, options.format, &options.save_directory)
-                    .map(|_| ())
-            }
-            _ => Ok(()),
-        }
+        let source = history.clone();
+        self.load_image(source, index, id.unwrap().to_owned(), action)
     }
 
     fn show_clipboard(&mut self) {
@@ -1414,23 +1556,49 @@ impl App {
     }
 
     fn clipboard_changed(&mut self) {
-        let options = self.options.borrow();
-        if !options.clipboard_history {
+        if self.clipboard_write.is_some() || !self.options.borrow().clipboard_history {
             return;
         }
-        let Some(history) = &mut self.clipboard_history else {
+        let Some(snapshot) = self
+            .clipboard_history
+            .as_mut()
+            .and_then(|history| history.next_capture(clipboard::sequence()))
+        else {
             return;
         };
-        let result = history.capture(self.hwnd, &options);
-        match result {
-            Ok(true) => {
-                if let Some(window) = &mut self.clipboard_window {
-                    let _ = window.refresh(history);
-                }
-            }
-            Ok(false) => {}
-            Err(error) => eprintln!("Clipboard history capture failed: {error}"),
+        let options = self.options.borrow().clone();
+        match self.background_task(
+            "st-clipboard",
+            WM_HISTORY_READY,
+            Box::new(move || snapshot.capture(&options)),
+        ) {
+            Ok(task) => self.clipboard_write = Some(task),
+            Err(e) => eprintln!("Clipboard history worker failed: {e}"),
         }
+    }
+
+    fn clipboard_ready(&mut self) {
+        let Some(result) = self.clipboard_write.as_ref().and_then(Pending::take_result) else {
+            return;
+        };
+        self.clipboard_write = None;
+        if let Some(history) = self.clipboard_history.as_mut() {
+            let result = result.and_then(|item| match item {
+                Some(record) => history.publish(record, &self.options.borrow()),
+                None => Ok(false),
+            });
+            match result {
+                Ok(true) => {
+                    if let Some(window) = &mut self.clipboard_window {
+                        let _ = window.refresh(history);
+                    }
+                }
+                Err(e) => eprintln!("Clipboard history capture failed: {e}"),
+                _ => {}
+            }
+        }
+        // One reader at a time. Coalesce changes that arrived during encoding.
+        self.clipboard_changed();
     }
 
     fn clipboard_command(&mut self, action: usize, id: isize) {
@@ -1466,7 +1634,8 @@ impl App {
                     "清空",
                     true,
                 ) {
-                    history.clear()?;
+                    self.clipboard_write = None;
+                    history.clear(clipboard::sequence())?;
                 }
             } else if let Some(index) = window.selected() {
                 match action {
@@ -1497,7 +1666,7 @@ impl App {
         }
     }
 
-    fn start_ocr(&mut self, frame: Frame) {
+    fn start_ocr(&mut self, frame: impl Into<Arc<Frame>>) {
         if !self.options.borrow().extensions.ocr.enabled {
             return;
         }
@@ -1507,14 +1676,13 @@ impl App {
         }
         let manager = self.plugins.clone();
         let engine = manager.recognition(&self.options.borrow());
-        let frame = Arc::new(frame);
+        let frame = frame.into();
         let window = {
             let view = ocr::View::recognition(
                 self.options.borrow().appearance.light(),
                 frame.clone(),
-                manager.can_translate(&self.options.borrow()),
-            )
-            .with_text_extensions(&manager, &self.options.borrow());
+                manager.translator(&self.options.borrow()),
+            );
             match ocr::PluginWindow::open(
                 self.instance,
                 self.hwnd,
@@ -1544,10 +1712,14 @@ impl App {
     }
 
     fn ocr_ready(&mut self) {
-        let Some(OcrJob { task, window }) = self.pending_ocr.take() else {
+        let Some(result) = self
+            .pending_ocr
+            .as_ref()
+            .and_then(|job| job.task.take_result())
+        else {
             return;
         };
-        let result = task.finish();
+        let window = self.pending_ocr.take().unwrap().window;
         let display = match result {
             Ok(text) => window.text_result(&text),
             Err(err) => window.complete(&user_message(&err), false),
@@ -1557,11 +1729,26 @@ impl App {
         }
     }
 
-    fn backup_pins(&self) {
-        if self.pin_backup_ready
-            && let Err(error) = pin::backup_all(self.hwnd, self.options.borrow().restore_pins)
-        {
-            eprintln!("Pin backup failed: {error}");
+    fn backup_pins(&mut self) {
+        if !self.pin_backup_ready || !self.options.borrow().restore_pins {
+            return;
+        }
+        if self.pin_write.is_some() {
+            // Take one fresh snapshot on completion instead of polling a slow disk.
+            self.pin_backup_dirty = true;
+            return;
+        }
+        let task = pin::snapshot(self.hwnd).and_then(|snapshot| {
+            self.background_task(
+                "st-pins",
+                WM_HISTORY_READY,
+                Box::new(move || snapshot.save()),
+            )
+            .map_err(Error::from)
+        });
+        match task {
+            Ok(task) => self.pin_write = Some(task),
+            Err(err) => log_error("贴图备份失败", &err),
         }
     }
 
@@ -1673,7 +1860,7 @@ impl App {
                     self.pending_plugin = Some(PluginJob {
                         pick: None,
                         task,
-                        activity: PluginActivity::Row(provider.clone(), "翻译中…"),
+                        activity: PluginActivity::Row(provider, "翻译中…"),
                         comparison: Some(request),
                         editor_owner: None,
                     });
@@ -1706,22 +1893,7 @@ impl App {
                 self.plugin_task(
                     PluginActivity::Row(provider.clone(), "翻译中…"),
                     "正在翻译选中文字…",
-                    move |m| {
-                        if m.is(&provider, plugins::Capability::Text) {
-                            request
-                                .translate(false, |text, _| {
-                                    let plugins::Outcome::Text(_, result) =
-                                        m.run_text(&provider, text)?
-                                    else {
-                                        return Err(Error::new(E_FAIL, "扩展未返回文字"));
-                                    };
-                                    Ok(result)
-                                })
-                                .map(plugins::Outcome::Selection)
-                        } else {
-                            m.translate_selection(&provider, request)
-                        }
-                    },
+                    move |m| m.translate_selection(&provider, request),
                 );
                 if self.pending_plugin.is_some() {
                     self.selection_progress = Some(progress);
@@ -1743,7 +1915,7 @@ impl App {
         }
     }
 
-    fn run_plugin(&mut self, id: String, frame: Frame) -> Result<()> {
+    fn run_plugin(&mut self, id: String, frame: Arc<Frame>) -> Result<()> {
         if self.plugins.outputs_image(&id)
             && self.plugins.configurable(&id)
             && self.plugins.enabled(&id, &self.options.borrow())
@@ -1765,7 +1937,6 @@ impl App {
         };
         let plugin_id = id.clone();
         let engine = self.plugins.recognition(&self.options.borrow());
-        let frame = Arc::new(frame);
         self.run_plugin_window(&plugin_id, progress, Some(frame.clone()), move |manager| {
             manager.run(&id, &frame, engine)
         })
@@ -1976,7 +2147,7 @@ impl App {
         };
         let pending = self.pending_plugin.take().unwrap();
         if let Some((action, original)) = self.auto_output.take() {
-            self.finish_auto_output(action, &original, outcome);
+            self.finish_auto_output(action, original, outcome);
             self.sync_settings();
             return;
         }
@@ -2018,22 +2189,7 @@ impl App {
             .or_else(|| self.settings_window.as_ref().map(settings::Window::hwnd))
             .unwrap_or(self.hwnd);
         match outcome {
-            Ok(plugins::Outcome::Import(candidate)) => {
-                if let Some(panel) = &self.settings_window
-                    && panel.showing_extensions()
-                    && !panel.editing_plugin()
-                    && candidate.confirm(panel.hwnd())
-                {
-                    self.plugin_task(
-                        PluginActivity::Background,
-                        "正在导入本地扩展…",
-                        move |m| m.import(candidate),
-                    );
-                    return;
-                }
-            }
             Ok(plugins::Outcome::Updated(manager, msg)) => {
-                let imported = manager.new_local_id(&self.plugins).map(str::to_owned);
                 let activation = manager.install_settings(&self.plugins, &self.options.borrow());
                 self.plugin_status = msg;
                 if let Some(settings) = activation
@@ -2043,12 +2199,6 @@ impl App {
                     report_error(Some(owner), "未能保存插件设置", &err);
                 }
                 self.update_plugins(manager);
-                if let Some(id) = imported
-                    && let Some(panel) = &self.settings_window
-                {
-                    self.sync_settings();
-                    panel.show_imported(&id);
-                }
             }
             Ok(plugins::Outcome::Translation { .. }) => {
                 // Comparison jobs are consumed by their originating window above.
@@ -2236,6 +2386,8 @@ impl App {
         };
         let pins = pin::has_open_pins(self.hwnd);
         let wait = if self.capture_busy()
+            || self.images.saving()
+            || self.pin_write.is_some()
             || self.pending_ocr.is_some()
             || self.pending_plugin.is_some()
             || self.plugin_updates.busy()
@@ -2259,7 +2411,7 @@ impl App {
         }
         let install = || -> Result<updates::Installed> {
             if pins {
-                pin::backup_all(self.hwnd, true)?;
+                pin::snapshot(self.hwnd)?.save()?;
             }
             updates::resume()?
                 .ok_or_else(|| Error::new(E_FAIL, "没有可用的更新文件，请重新检查更新"))
@@ -2280,6 +2432,51 @@ impl App {
         }
     }
 
+    fn restart_from_settings(&self, for_update: bool) {
+        let Some(window) = &self.settings_window else {
+            return;
+        };
+        let hwnd = window.hwnd();
+        if self.capture_busy()
+            || self.images.saving()
+            || self.pending_ocr.is_some()
+            || self.pending_plugin.is_some()
+            || self.plugin_updates.busy()
+            || ocr::has_results()
+            || window.editing_plugin()
+            || window.updating_app()
+        {
+            self.notify("请先结束当前任务并关闭识别或翻译窗口，再重新启动 ST");
+        } else {
+            if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
+                && pin::has_open_pins(self.hwnd)
+                && !popup::dialog::confirm(
+                    hwnd,
+                    "重新启动 ST？",
+                    "当前贴图无法自动恢复，重启后这些贴图将关闭。",
+                    "继续重启",
+                    true,
+                )
+            {
+                return;
+            }
+            let result = if admin::elevated() {
+                admin::restart_normal(for_update)
+            } else if for_update {
+                return;
+            } else {
+                admin::restart(hwnd, 6)
+            };
+            match result {
+                Ok(true) => {
+                    HOST_EVENTS.with_borrow_mut(|events| events.push_front(HostEvent::Quit))
+                }
+                Ok(false) => {}
+                Err(err) => report_error(Some(hwnd), "无法切换运行权限", &err),
+            }
+        }
+    }
+
     fn settings_request(&mut self, id: isize) {
         use settings::Request;
         let Some(window) = &self.settings_window else {
@@ -2292,19 +2489,10 @@ impl App {
         let Some(change) = window.next_request() else {
             return;
         };
-        let reset = change == Request::Defaults;
-        let input = matches!(
-            change,
-            Request::Directory(_)
-                | Request::Limit(..)
-                | Request::Hotkey(..)
-                | Request::Toggle(4 | 3)
-        );
         window.input_feedback(None);
-        let result = match change {
+        match change {
             Request::UpdateNotice(reason) => {
                 self.notify(reason);
-                return;
             }
             Request::Close => {
                 if window.updating_app() {
@@ -2315,37 +2503,9 @@ impl App {
                 } else {
                     self.settings_window = None;
                 }
-                return;
             }
             Request::RefreshCatalog => {
                 self.refresh_catalog();
-                return;
-            }
-            Request::ImportLocal => {
-                if !window.showing_extensions()
-                    || window.editing_plugin()
-                    || self.pending_plugin.is_some()
-                {
-                    return;
-                }
-                if admin::elevated() {
-                    popup::dialog::error(
-                        Some(hwnd),
-                        "导入本地扩展",
-                        "请在「常规」中以普通用户身份重启 ST 后导入。",
-                    );
-                    return;
-                }
-                match output::open_plugin(hwnd) {
-                    Ok(Some(path)) => self.plugin_task(
-                        PluginActivity::Background,
-                        "正在校验本地扩展…",
-                        move |m| m.prepare_import(path),
-                    ),
-                    Ok(None) => {}
-                    Err(e) => report_error(Some(hwnd), "打开扩展包失败", &e),
-                }
-                return;
             }
             Request::UpdateAll(category) => {
                 if self.can_update_plugins() {
@@ -2356,7 +2516,6 @@ impl App {
                         report_error(Some(hwnd), "无法显示更新列表", &e);
                     }
                 }
-                return;
             }
             Request::UpdatesConfirmed(list) => {
                 if self.can_update_plugins()
@@ -2368,7 +2527,6 @@ impl App {
                     self.plugin_status = "更新列表已变化，请重新确认".into();
                 }
                 self.sync_settings();
-                return;
             }
             Request::Plugin(plugins::Command::Download(id)) => {
                 if let Some(prompt) = self.plugins.download_prompt(&id) {
@@ -2379,7 +2537,6 @@ impl App {
                     self.plugin_status = "扩展目录已变化，请重新选择扩展".into();
                     self.sync_settings();
                 }
-                return;
             }
             Request::DownloadConfirmed(prompt) => {
                 if self.plugins.download_prompt(&prompt.id).as_ref() != Some(&prompt) {
@@ -2398,7 +2555,6 @@ impl App {
                     &status,
                     move |m| m.execute(plugins::Command::Download(prompt.id)),
                 );
-                return;
             }
             Request::Plugin(cmd) => {
                 let (activity, status) = match &cmd {
@@ -2415,11 +2571,9 @@ impl App {
                     plugins::Command::Download(_) => unreachable!(),
                 };
                 self.plugin_task(activity, status, move |m| m.execute(cmd));
-                return;
             }
             Request::PluginSettings(id) => {
                 self.open_plugin_settings(id);
-                return;
             }
             Request::CheckPlugin(action) => {
                 if let Some((id, values, field)) = window.plugin_values(action) {
@@ -2433,7 +2587,6 @@ impl App {
                         move |m| m.check_settings(&id, action, values, field),
                     );
                 }
-                return;
             }
             Request::ExtractImage(id) => {
                 if self.plugins.enabled(&id, &self.options.borrow()) {
@@ -2443,7 +2596,6 @@ impl App {
                         Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
                     }
                 }
-                return;
             }
             Request::PluginImage(id) => {
                 if !self.plugins.is(&id, plugins::Capability::Textpick)
@@ -2456,56 +2608,32 @@ impl App {
                 }
                 match output::open_image(hwnd) {
                     Ok(Some(frame)) => {
-                        if let Err(e) = self.run_plugin(id, frame) {
+                        if let Err(e) = self.run_plugin(id, frame.into()) {
                             report_error(Some(hwnd), "无法运行插件", &e);
                         }
                     }
                     Err(e) => report_error(Some(hwnd), "打开图片失败", &e),
                     Ok(None) => {}
                 }
-                return;
             }
             Request::RestartAdmin | Request::RestartForUpdate => {
-                if self.capture_busy()
-                    || self.pending_ocr.is_some()
-                    || self.pending_plugin.is_some()
-                    || self.plugin_updates.busy()
-                    || ocr::has_results()
-                    || window.editing_plugin()
-                    || window.updating_app()
-                {
-                    self.notify("请先结束当前任务并关闭识别或翻译窗口，再重新启动 ST");
-                } else {
-                    if (!self.options.borrow().restore_pins || !self.pin_backup_ready)
-                        && pin::has_open_pins(self.hwnd)
-                        && !popup::dialog::confirm(
-                            hwnd,
-                            "重新启动 ST？",
-                            "当前贴图无法自动恢复，重启后这些贴图将关闭。",
-                            "继续重启",
-                            true,
-                        )
-                    {
-                        return;
-                    }
-                    let result = if admin::elevated() {
-                        admin::restart_normal(change == Request::RestartForUpdate)
-                    } else if change == Request::RestartForUpdate {
-                        return;
-                    } else {
-                        admin::restart(hwnd, 6)
-                    };
-                    match result {
-                        Ok(true) => {
-                            HOST_EVENTS.with_borrow_mut(|events| events.push_front(HostEvent::Quit))
-                        }
-                        Ok(false) => {}
-                        Err(err) => report_error(Some(hwnd), "无法切换运行权限", &err),
-                    }
-                }
-                return;
+                self.restart_from_settings(change == Request::RestartForUpdate);
             }
-            Request::ClearHistory => self.history.as_mut().map_or(Ok(()), |h| h.delete(None)),
+            Request::ClearHistory => {
+                self.delete_history(None);
+            }
+            change => self.save_setting(hwnd, change),
+        }
+    }
+
+    fn save_setting(&mut self, hwnd: HWND, change: settings::Request) {
+        use settings::Request;
+        let reset = change == Request::Defaults;
+        let input = matches!(
+            change,
+            Request::Directory(_) | Request::Limit(..) | Request::Hotkey(..) | Request::Toggle(4)
+        );
+        let result = match change {
             Request::AutoStart(enabled) => startup::set(enabled),
             change => {
                 let mut updated = self.options.borrow().clone();
@@ -2595,6 +2723,9 @@ impl App {
                 }
             }
             self.extension_keys.sync(self.hwnd, &globals, true)?;
+            if rebind_clipboard && new.clipboard_history {
+                unsafe { AddClipboardFormatListener(self.hwnd)? };
+            }
             new.write()
         })();
         if let Err(error) = result {
@@ -2625,6 +2756,11 @@ impl App {
                     old_registered[i]
                 }
             });
+            if rebind_clipboard && new.clipboard_history {
+                unsafe {
+                    let _ = RemoveClipboardFormatListener(self.hwnd);
+                }
+            }
             if rebind_clipboard && old_clipboard {
                 register_clipboard_hotkey(self.hwnd);
             }
@@ -2637,7 +2773,11 @@ impl App {
                 register_clipboard_hotkey(self.hwnd);
                 self.clipboard_history = opened_history;
             } else {
+                unsafe {
+                    let _ = RemoveClipboardFormatListener(self.hwnd);
+                }
                 self.clipboard_window = None;
+                self.clipboard_write = None;
                 self.clipboard_history = None;
             }
         }
@@ -2673,6 +2813,9 @@ impl App {
             overlay.clear_pick_cache();
         }
         self.plugins.invalidate_programs(&old, &new);
+        if old.history_enabled && !new.history_enabled {
+            self.images.disable_history();
+        }
         self.options.replace(new);
         if schedule {
             self.schedule_plugin_updates();
@@ -2720,6 +2863,10 @@ impl App {
     }
 
     fn confirm_exit(&self) -> bool {
+        if self.images.saving() {
+            self.notify("图片正在保存，请稍后退出");
+            return false;
+        }
         let count = self.sessions.len();
         count == 0
             || popup::dialog::confirm(
@@ -2798,20 +2945,30 @@ impl Drop for App {
             let _ = worker.join();
         }
         self.sessions.shutdown();
+        self.finish_save();
+        self.flush_history();
         if self.plugin_updates.installing
             && let Some(task) = self.pending_plugin.take()
         {
             let _ = task.task.worker.join();
         }
-        self.backup_pins();
+        if let Some(write) = self.pin_write.take() {
+            let _ = write.finish();
+        }
+        if self.pin_backup_ready
+            && self.options.borrow().restore_pins
+            && let Err(err) = pin::snapshot(self.hwnd).and_then(pin::Snapshot::save)
+        {
+            log_error("退出时贴图备份失败", &err);
+        }
         self.overlay = None;
         self.history_window = None;
         self.clipboard_window = None;
         self.settings_window = None;
 
-        if let Some(pending) = self.pending.take() {
-            let _ = pending.worker.join();
-        }
+        // Detach a stalled driver on shutdown. Pending only publishes to a live receiver.
+        self.pending.take();
+        capture::clear_devices();
         if let Some(pending) = self.pending_ocr.take() {
             let _ = pending.task.worker.join();
         }
@@ -2848,7 +3005,26 @@ unsafe extern "system" fn host_proc(
             SetTimer(Some(hwnd), PIN_BACKUP_TIMER, 250, None);
             return LRESULT(0);
         }
+        let message = if message == WM_TIMER
+            && matches!(
+                wparam.0 as u32,
+                WM_CAPTURE_READY
+                    | WM_CAPTURE_TIMEOUT
+                    | WM_OCR_READY
+                    | WM_PLUGIN_READY
+                    | WM_HISTORY_READY
+            ) {
+            let _ = KillTimer(Some(hwnd), wparam.0);
+            wparam.0 as u32
+        } else {
+            message
+        };
         let event = match message {
+            WM_TIMER if wparam.0 == overlay::FACTORY_TIMER => {
+                let _ = KillTimer(Some(hwnd), overlay::FACTORY_TIMER);
+                overlay::clear_factory();
+                return LRESULT(0);
+            }
             WM_TIMER if wparam.0 == plugin_updates::TIMER => {
                 let _ = KillTimer(Some(hwnd), plugin_updates::TIMER);
                 HostEvent::CheckPluginUpdates
@@ -2858,6 +3034,7 @@ unsafe extern "system" fn host_proc(
                 HostEvent::BackupPins
             }
             pin::WM_PIN_OCR => HostEvent::PinOcr(lparam.0),
+            WM_HISTORY_READY => HostEvent::HistoryReady,
             WM_OCR_READY => HostEvent::OcrReady,
             WM_PLUGIN_READY => HostEvent::PluginReady,
             WM_CLIPBOARDUPDATE => HostEvent::ClipboardChanged,
@@ -2902,9 +3079,22 @@ unsafe extern "system" fn host_proc(
             },
             WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => HostEvent::StartCapture,
             WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => HostEvent::TrayMenu,
+            WM_CAPTURE_TIMEOUT => {
+                let id = if wparam.0 == WM_CAPTURE_TIMEOUT as usize {
+                    0
+                } else {
+                    wparam.0
+                };
+                if MENU_CAPTURE
+                    .with_borrow(|m| matches!(m,MenuCapture::Started(Ok(job)) if job.expired()))
+                {
+                    let _ = EndMenu();
+                }
+                HostEvent::CaptureTimeout(id)
+            }
             WM_CAPTURE_READY => {
                 // Keep the popup on screen through both pixel and window capture.
-                if MenuCapture::started() {
+                if MENU_CAPTURE.with_borrow(|m|matches!(m,MenuCapture::Started(Ok(job)) if lparam.0==0 || job.id()==lparam.0 as usize)) {
                     let _ = EndMenu();
                 }
                 HostEvent::CaptureReady
@@ -2915,6 +3105,12 @@ unsafe extern "system" fn host_proc(
             },
             WM_CLOSE if wparam.0 == SETUP_CLOSE => HostEvent::ExitForSetup,
             WM_CLOSE => HostEvent::Quit,
+            WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
+                let _ = KillTimer(Some(hwnd), overlay::FACTORY_TIMER);
+                overlay::clear_factory();
+                capture::clear_devices();
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED => HostEvent::RefreshTray { restore: false },
             _ if message >= 0xc000 && message == RegisterWindowMessageW(w!("TaskbarCreated")) => {
                 HostEvent::RefreshTray { restore: true }
@@ -2928,8 +3124,25 @@ unsafe extern "system" fn host_proc(
     }
 }
 
+// Log only slow operations. Never include pixels, paths or clipboard contents.
+fn slow_stage(stage: &'static str, start: std::time::Instant) {
+    let ms = start.elapsed().as_millis();
+    if ms >= 250 && !cfg!(test) {
+        let _ = spawn_task(
+            "st-timing",
+            Box::new(move || {
+                diagnostic(&format!("{stage} {ms} ms"));
+            }),
+        );
+    }
+}
+
 fn log_error(title: &str, error: &Error) {
     eprintln!("{title}: {error}");
+    diagnostic(&format!("{title} {}", error.code()));
+}
+
+fn diagnostic(message: &str) {
     // Keep diagnostic codes out of dialogs, and sensitive content out of the log.
     let Ok(dir) = data::local() else {
         return;
@@ -2947,12 +3160,7 @@ fn log_error(title: &str, error: &Error) {
         .open(path)
     {
         use std::io::Write;
-        let _ = writeln!(
-            log,
-            "{:?} {title} {}",
-            std::time::SystemTime::now(),
-            error.code()
-        );
+        let _ = writeln!(log, "{:?} {message}", std::time::SystemTime::now());
     }
 }
 
@@ -3168,7 +3376,7 @@ mod tray_tests {
             let Some(Ok(task)) = MenuCapture::take_task() else {
                 panic!("menu did not hand off the capture");
             };
-            let scene = task.finish()?;
+            let scene = task.task.finish()?;
             // A focus change can dismiss the popup during capture. Mirror
             // App::run by dispatching any completion still in the host queue.
             let mut msg = MSG::default();

@@ -136,7 +136,7 @@ pub struct Bindings {
     pub global: String,
 }
 impl Settings {
-    pub(crate) fn replace_extension(&mut self, old: &str, new: Option<&str>) {
+    pub(crate) fn remove_extension(&mut self, old: &str) {
         if self.ocr_engine.id() == Some(old) {
             self.ocr_engine = OcrEngine::Windows;
         }
@@ -145,11 +145,22 @@ impl Settings {
             self.translator = Some(String::new());
         }
         self.automatic.retain(|id| id != old);
-        if let Some(keys) = self.bindings.remove(old)
-            && let Some(id) = new
-        {
-            self.bindings.insert(id.into(), keys);
+        self.bindings.remove(old);
+    }
+    // Hand-imported packages used author.name@digest. Leave their files intact,
+    // but never run a stale processing step or forward text to a new provider.
+    fn retire_imports(&mut self) {
+        let imported = |id: &str| id.contains('@');
+        if self.ocr_engine.id().is_some_and(imported) {
+            self.ocr_engine = OcrEngine::Windows;
         }
+        if self.translator.as_deref().is_some_and(imported) {
+            self.translator = Some(String::new());
+        }
+        self.automatic.retain(|id| !imported(id));
+        self.toolbar_order.retain(|id| !imported(id));
+        self.plugins.retain(|id, _| !imported(id));
+        self.bindings.retain(|id, _| !imported(id));
     }
     pub fn binding(&self, id: &str) -> Bindings {
         self.bindings.get(id).cloned().unwrap_or_else(|| Bindings {
@@ -257,6 +268,7 @@ impl Settings {
         {
             settings.history_hotkey.clear();
         }
+        settings.retire_imports();
         settings.validate()?;
         Ok(settings)
     }
@@ -388,6 +400,38 @@ pub use window::{Page, PluginActivity, Request, WM_SETTINGS_REQUEST, Window};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_retires_imports_without_reassigning_providers_or_hotkeys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        let id = format!("demo.old@{}", "a".repeat(64));
+        let mut old = Settings {
+            ocr_engine: OcrEngine::plugin(&id),
+            translator: Some(id.clone()),
+            automatic: vec![id.clone(), "st.watermark".into()],
+            toolbar_order: vec!["ocr".into(), id.clone(), "st.scroll".into()],
+            ..Settings::default()
+        };
+        old.plugins.insert(id.clone(), Default::default());
+        old.plugins.insert("st.scroll".into(), Default::default());
+        old.bind(&id, false, "F6".into());
+        old.bind("st.textpick", false, String::new());
+        old.write_path(&path)?;
+        let original = fs::read(&path)?;
+        let current = Settings::read_path(&path)?;
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(current.ocr_engine, OcrEngine::Windows);
+        assert_eq!(current.translator.as_deref(), Some(""));
+        assert_eq!(current.automatic, ["st.watermark"]);
+        assert_eq!(current.toolbar_order, ["ocr", "st.scroll"]);
+        assert!(!current.plugins.contains_key(&id) && !current.bindings.contains_key(&id));
+        assert!(current.plugins.contains_key("st.scroll"));
+        assert!(current.binding("st.textpick").capture.is_empty());
+        current.write_path(&path)?;
+        assert_eq!(Settings::read_path(&path)?, current);
+        Ok(())
+    }
 
     #[test]
     fn channel_defaults_match_the_registered_shortcuts() -> Result<()> {

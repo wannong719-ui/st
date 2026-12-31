@@ -89,7 +89,10 @@ pub(super) fn compatible(m: &Manifest) -> bool {
     m.min_st_version <= semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
 
+const INCOMPATIBLE: &str = "插件与当前 ST 版本、系统架构或插件协议不兼容";
+
 pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
+    use super::Capability;
     validate_info(
         &manifest.id,
         &manifest.name,
@@ -106,19 +109,6 @@ pub(super) fn validate_manifest(manifest: &Manifest) -> Result<()> {
     {
         return Err(error(INCOMPATIBLE));
     }
-    validate_contract(manifest, INCOMPATIBLE)?;
-    Ok(())
-}
-
-const INCOMPATIBLE: &str = "插件与当前 ST 版本、系统架构或插件协议不兼容";
-
-// Both sources implement the same protocol. Identity and installation policy
-// are validated separately, before an extension is made available.
-pub(super) fn validate_contract(
-    manifest: &Manifest,
-    message: &str,
-) -> Result<Option<super::configuration::Schema>> {
-    use super::Capability;
     if !valid_digest(&manifest.executable_sha256)
         || !manifest.version.pre.is_empty()
         || !manifest.version.build.is_empty()
@@ -139,7 +129,7 @@ pub(super) fn validate_contract(
         || (manifest.capability == Capability::Translate && manifest.settings.is_none())
         || (manifest.capability == Capability::Ocr && manifest.settings.is_some())
     {
-        return Err(error(message));
+        return Err(error(INCOMPATIBLE));
     }
     if let Some(value) = &manifest.settings {
         let schema = super::configuration::Schema::parse(
@@ -147,9 +137,8 @@ pub(super) fn validate_contract(
             manifest.output == "image",
         )?;
         manifest.capability.schema(&schema)?;
-        return Ok(Some(schema));
     }
-    Ok(None)
+    Ok(())
 }
 
 // Old packages supply signed identity and preferences only. Never load their code.

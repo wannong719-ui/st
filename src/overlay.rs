@@ -52,6 +52,58 @@ pub const TEXT_PICK: usize = 10;
 pub const TRANSLATE_PICKED: usize = 11;
 const OVERLAY_CLASS: windows::core::PCWSTR = w!("StSnipOverlay");
 const CARET_TIMER: usize = 1;
+pub const FACTORY_TIMER: usize = 3;
+const FACTORY_IDLE_MS: u32 = 3000;
+
+// Only the UI thread may reuse this single-threaded factory. The target and
+// desktop bitmap are always destroyed with the window, even in a burst.
+thread_local! {
+    static CAPTURE_FACTORY: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) };
+}
+
+pub fn clear_factory() {
+    drop(CAPTURE_FACTORY.take());
+}
+
+fn enough_memory(available: u64, frame_bytes: u64) -> bool {
+    // Reserve headroom for transient D2D surfaces and a second capture.
+    available >= (512 * 1024 * 1024).max(frame_bytes.saturating_mul(8))
+}
+
+fn cache_allowed(frame: &Frame) -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok()
+        && enough_memory(
+            status.ullAvailPhys.min(status.ullAvailPageFile),
+            frame.pixels.len() as u64,
+        )
+}
+
+fn capture_target(host: HWND, hwnd: HWND, frame: &Frame) -> Result<ID2D1RenderTarget> {
+    let create =
+        |factory: &ID2D1Factory| output::window_target(factory, hwnd, frame.width, frame.height);
+    if host.is_invalid() || !cache_allowed(frame) {
+        clear_factory();
+        return create(&output::drawing_factory()?).map(Into::into);
+    }
+    if let Some(factory) = CAPTURE_FACTORY.take() {
+        unsafe {
+            let _ = KillTimer(Some(host), FACTORY_TIMER);
+        }
+        if let Ok(target) = create(&factory) {
+            CAPTURE_FACTORY.set(Some(factory));
+            return Ok(target.into());
+        }
+    }
+    let factory = output::drawing_factory()?;
+    let target = create(&factory)?;
+    CAPTURE_FACTORY.set(Some(factory));
+    Ok(target.into())
+}
 const WM_CONTROLS_READY: u32 = WM_APP + 22;
 
 enum ScanState {
@@ -70,9 +122,10 @@ struct OverlayState {
     host: HWND,
     eyedropper: Option<HCURSOR>,
     mosaic_cursors: crate::icon::MosaicCursors,
-    frame: Frame,
+    frame: std::sync::Arc<Frame>,
     regions: RegionSnapshot,
     scan: RefCell<ScanState>,
+    first_paint: std::cell::Cell<Option<crate::capture::watch::Watch>>,
     selection: RefCell<Selection>,
     editor: RefCell<Editor>,
     ime: ime::Anchor,
@@ -113,6 +166,7 @@ impl Overlay {
         regions: RegionSnapshot,
         fullscreen: bool,
         previous: Option<RECT>,
+        watch: crate::capture::watch::Watch,
     ) -> Result<Self> {
         let overlay = Self::create(instance, host, frame, regions, None)?;
         unsafe {
@@ -144,6 +198,8 @@ impl Overlay {
                 selection.active = 0;
                 selection.mode = SelectionMode::Locked(region);
             }
+            watch.painting();
+            overlay.state.as_ref().first_paint.set(Some(watch));
             let _ = ShowWindow(overlay.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(overlay.hwnd);
             let _ = SetFocus(Some(overlay.hwnd));
@@ -309,7 +365,8 @@ impl Overlay {
             )?;
             // Detach before the first focus event, while the overlay is still hidden.
             set_ime(hwnd, false);
-            let (renderer, layer) = match Renderer::new(hwnd, &frame, presentation.is_some()) {
+            let (renderer, layer) = match Renderer::new(host, hwnd, &frame, presentation.is_some())
+            {
                 Ok(renderer) => renderer,
                 Err(error) => {
                     let _ = DestroyWindow(hwnd);
@@ -330,9 +387,10 @@ impl Overlay {
                 host,
                 eyedropper: crate::icon::eyedropper(instance).ok(),
                 mosaic_cursors: Default::default(),
-                frame,
+                frame: frame.into(),
                 regions,
                 scan: RefCell::new(ScanState::Waiting),
+                first_paint: Default::default(),
                 selection: RefCell::new(selection),
                 editor: RefCell::new(editor),
                 ime: ime::Anchor::default(),
@@ -400,19 +458,23 @@ impl Overlay {
         })
     }
 
-    pub fn image(&self) -> Result<Option<Frame>> {
+    pub fn image(&self) -> Result<Option<std::sync::Arc<Frame>>> {
         // The state remains allocated until this Overlay is dropped on the UI thread.
         let state = unsafe { self.state.as_ref() };
         let selected = state.selection.borrow().selected();
         let editor = state.editor.borrow();
         selected
             .map(|region| {
+                if editor.marks.is_empty() && region.bounds == state.regions.fullscreen().bounds {
+                    return Ok(state.frame.clone());
+                }
                 output::compose_on(
                     &state.frame,
                     region.bounds,
                     &editor.marks,
                     state.presentation == Some(true),
                 )
+                .map(Into::into)
             })
             .transpose()
     }
@@ -1857,8 +1919,16 @@ fn manual_region(start: POINT, end: POINT) -> Option<Region> {
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
-            self.state.as_ref().stop_control_scan();
-            self.state.as_ref().ime.update(self.hwnd, None);
+            let state = self.state.as_ref();
+            state.stop_control_scan();
+            state.ime.update(self.hwnd, None);
+            if state.presentation.is_none()
+                && !state.host.is_invalid()
+                && CAPTURE_FACTORY.with_borrow(Option::is_some)
+                && SetTimer(Some(state.host), FACTORY_TIMER, FACTORY_IDLE_MS, None) == 0
+            {
+                clear_factory();
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             drop(Box::from_raw(self.state.as_ptr()));
@@ -1958,9 +2028,13 @@ unsafe extern "system" fn window_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut paint);
+                let started = std::time::Instant::now();
                 let result = overlay.render();
                 let _ = EndPaint(hwnd, &paint);
+                drop(overlay.first_paint.take());
+                crate::slow_stage("截图绘制", started);
                 if let Err(error) = result {
+                    clear_factory();
                     eprintln!("Overlay draw failed: {error}");
                     overlay.finish(0);
                 } else {
@@ -2124,6 +2198,40 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+// Four disjoint strips avoid blending twice at the corners and redrawing
+// the selected pixels. Selection coordinates are relative to the frame.
+fn shade_regions(canvas: RECT, selected: Option<RECT>) -> impl Iterator<Item = RECT> {
+    let r = selected.unwrap_or_default();
+    let left = r.left.clamp(0, canvas.right);
+    let right = r.right.clamp(left, canvas.right);
+    let top = r.top.clamp(0, canvas.bottom);
+    let bottom = r.bottom.clamp(top, canvas.bottom);
+    [
+        RECT {
+            bottom: top,
+            ..canvas
+        },
+        RECT {
+            top: bottom,
+            ..canvas
+        },
+        RECT {
+            top,
+            bottom,
+            right: left,
+            ..canvas
+        },
+        RECT {
+            top,
+            bottom,
+            left: right,
+            ..canvas
+        },
+    ]
+    .into_iter()
+    .filter(|r| r.left < r.right && r.top < r.bottom)
+}
+
 struct Renderer {
     target: ID2D1RenderTarget,
     bitmap: ID2D1Bitmap,
@@ -2139,13 +2247,16 @@ struct Renderer {
 
 impl Renderer {
     fn new(
+        host: HWND,
         hwnd: HWND,
         frame: &Frame,
         layered: bool,
     ) -> Result<(Self, Option<crate::pin::Surface>)> {
         if !layered {
-            let target = output::window_target(hwnd, frame.width, frame.height)?.into();
-            return Self::from_target(target, frame).map(|renderer| (renderer, None));
+            let target = capture_target(host, hwnd, frame)?;
+            return Self::from_target(target, frame)
+                .inspect_err(|_| clear_factory())
+                .map(|renderer| (renderer, None));
         }
         let size = SIZE {
             cx: frame.width as i32,
@@ -2153,7 +2264,7 @@ impl Renderer {
         };
         let layer = crate::pin::Surface::new(size)?;
         unsafe {
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory = crate::output::drawing_factory()?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2320,16 +2431,15 @@ impl Renderer {
             } else {
                 output::draw_bitmap(target, &self.bitmap, canvas, canvas);
                 if presentation.is_none() {
-                    target.FillRectangle(&toolbar::rect_f(canvas), &self.shade);
+                    for area in shade_regions(canvas, selected.map(|r| r.bounds)) {
+                        target.FillRectangle(&toolbar::rect_f(area), &self.shade);
+                    }
                 }
             }
         }
 
         let mut toolbar_area = None;
         if let Some(Region { bounds, kind }) = selected {
-            if presentation.is_none() {
-                output::draw_bitmap(target, &self.bitmap, bounds, bounds);
-            }
             if !editor.marks.is_empty() || editor.draft.is_some() {
                 let replacement = editor.draft.as_ref().and_then(|draft| draft.replacement);
                 let marks = editor
@@ -2662,6 +2772,54 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn cache_releases_under_memory_pressure() {
+        let mib = 1024 * 1024;
+        assert!(!enough_memory(400 * mib, 32 * mib));
+        assert!(!enough_memory(640 * mib, 128 * mib));
+        assert!(enough_memory(1024 * mib, 32 * mib));
+    }
+
+    #[test]
+    fn shade_excludes_selection_and_covers_every_other_pixel_once() {
+        let canvas = RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 5,
+        };
+        for selected in [
+            None,
+            Some(canvas),
+            Some(RECT {
+                left: 2,
+                top: 1,
+                right: 6,
+                bottom: 4,
+            }),
+            Some(RECT {
+                left: -2,
+                top: 2,
+                right: 3,
+                bottom: 6,
+            }),
+            Some(RECT {
+                left: 7,
+                top: 4,
+                ..canvas
+            }),
+        ] {
+            for y in 0..canvas.bottom {
+                for x in 0..canvas.right {
+                    let inside =
+                        |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+                    let count = shade_regions(canvas, selected).filter(inside).count();
+                    assert_eq!(count, usize::from(!selected.as_ref().is_some_and(inside)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3541,7 +3699,6 @@ mod tests {
             ]
             .map(|(id, name)| crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture(id),
-                bitmap: None,
                 key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: name.into(),
@@ -3576,13 +3733,16 @@ mod tests {
                 None,
                 actions,
             )?;
-            let mut preview = state.frame.clone();
+            let mut preview = (*state.frame).clone();
             unsafe {
                 surface.CopyPixels(std::ptr::null(), preview.width * 4, &mut preview.pixels)?
             };
             let i = ((y as usize) * 680 + x as usize) * 4;
             assert_eq!(&preview.pixels[i..i + 4], &[90, 88, 248, 255]);
-            assert_eq!(overlay.image()?.unwrap().pixels, state.frame.pixels);
+            assert!(std::sync::Arc::ptr_eq(
+                &overlay.image()?.unwrap(),
+                &state.frame
+            ));
             if let Some(dir) = std::env::var_os("ST_MORE_PREVIEW") {
                 std::fs::write(
                     std::path::PathBuf::from(dir).join(format!("more-{name}.png")),
@@ -3607,7 +3767,6 @@ mod tests {
         let plugins = ["st.recording", "st.watermark"]
             .map(|id| crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture(id),
-                bitmap: None,
                 key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: id.into(),
@@ -3729,7 +3888,6 @@ mod tests {
                 &Default::default(),
                 vec![crate::plugins::Shortcut {
                     capability: crate::plugins::Capability::fixture(id),
-                    bitmap: None,
                     key: crate::settings::Settings::default().binding(id).capture,
                     icon: crate::plugins::Icon::Extension,
                     id: id.into(),
@@ -3777,7 +3935,6 @@ mod tests {
             &Default::default(),
             vec![crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture("st.textpick"),
-                bitmap: None,
                 key: crate::settings::Settings::default()
                     .binding("st.textpick")
                     .capture,
@@ -3910,7 +4067,6 @@ mod tests {
             ["st.qrcode", "st.translate", "st.textpick"]
                 .map(|id| crate::plugins::Shortcut {
                     capability: crate::plugins::Capability::fixture(id),
-                    bitmap: None,
                     key: crate::settings::Settings::default().binding(id).capture,
                     icon: crate::plugins::Profile::fixture(id).icon,
                     id: id.into(),
@@ -4182,7 +4338,7 @@ mod tests {
         assert!(state.move_to(POINT { x: 120, y: 100 }));
         let image = overlay.image()?.unwrap();
         assert_eq!(image.bounds, screen);
-        assert!(image.pixels == state.frame.pixels);
+        assert!(std::sync::Arc::ptr_eq(&image, &state.frame));
         assert!(state.selection.borrow_mut().lock());
 
         send_mouse(&overlay, WM_LBUTTONDOWN, 120, 100);

@@ -27,7 +27,7 @@
 
 ## 下载安装
 
-ST 使用 Rust 和 Windows 原生 API 开发，支持 Windows x64。安装包约 **1.5 MiB**，OCR 模型按需下载。
+ST 使用 Rust 和 Windows 原生 API 开发，支持 Windows x64。安装包约 **1.3 MiB**，OCR 模型按需下载。
 
 | 你想做什么 | 安装方式 |
 | --- | --- |
@@ -37,7 +37,7 @@ ST 使用 Rust 和 Windows 原生 API 开发，支持 Windows x64。安装包约
 
 首次安装的默认目录为 `%LOCALAPPDATA%\Programs\ST`。运行后可在系统托盘找到 ST。[安装、卸载与文件校验](docs/guide.md#安装与卸载)
 
-> **升级到 v1.0.0**　从 v0.8.0 升级可继续使用现有扩展和设置。从 v0.7.x 或更早版本升级，请先[更新旧版扩展](docs/guide.md#升级到-st-100)。
+> **升级到 v1.1.0**　已安装的兼容官方扩展和设置可继续使用。以前手动导入的第三方扩展停止加载，原文件保留。[了解升级后的变化](docs/guide.md#升级与扩展兼容性)
 
 ## 截图取词
 
@@ -77,15 +77,15 @@ Windows OCR 和官方 PaddleOCR 都在本机识别。三档 PaddleOCR 可独立�
 
 在「设置 → 扩展管理」安装[官方扩展](https://github.com/wannong719-ui/st-plugins)。长截图、屏幕录制、二维码识别、AI 翻译和水印均可单独安装。
 
-**也可以使用第三方扩展替代官方扩展。** 以普通用户身份运行 ST，打开「扩展管理 → 右上角 ⋯ → 导入本地扩展…」，选择 `.stplugin` 文件。确认导入后，带「本地」标签的扩展默认停用。
+正式版和测试版只加载通过官方签名校验的扩展。已安装的兼容扩展在离线时也能加载。
 
-- 在「设置 → 快捷键 → 管理扩展快捷键」中编辑或移交按键，例如把 `F6` 交给新的取词扩展。
+- 在「设置 → 快捷键 → 管理扩展快捷键」中编辑或移交快捷键。
 - 在「图文识别」选择默认引擎，在翻译扩展的「⋯」菜单选择「设为默认翻译」。
-- 可为可信的图片扩展开启自动处理，调整复制、保存或贴图前的处理顺序。
+- 可为图片扩展开启自动处理，调整复制、保存或贴图前的处理顺序。
 
-> 只导入可信来源的扩展。第三方扩展以普通用户权限运行，没有系统沙箱，可能访问文件、剪贴板和网络。官方 AI 翻译会将待翻译的文字发送到你配置的服务。
+> 扩展以普通用户权限运行，可以访问文件、剪贴板和网络。AI 翻译会将待翻译的文字发送到你配置的服务。
 
-[查看扩展管理界面](preview/plugins.png) · [导入与更新本地扩展](docs/guide.md#导入本地扩展) · [开发自己的扩展](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3)
+[查看扩展管理界面](preview/plugins.png) · [更新与回退](docs/guide.md#更新回退与权限)
 
 ## 常用快捷键
 
@@ -107,7 +107,7 @@ Windows OCR 和官方 PaddleOCR 都在本机识别。三档 PaddleOCR 可独立�
 
 - [使用指南](docs/guide.md) · [设置和本地数据](docs/guide.md#本地数据) · [检查更新](docs/guide.md#关于与检查更新)
 - [从源码构建 ST](docs/build.md) · [调试与发布](plugin-kit/README.md)
-- [扩展开发指南](https://github.com/wannong719-ui/st-plugins/tree/main/docs/v3) · [API v3 能力表](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/manifest.md#输入与入口) · [八个示例](https://github.com/wannong719-ui/st-plugins/tree/main/examples)
+- [参与官方扩展开发](https://github.com/wannong719-ui/st-plugins#本地调试) · [API v3 消息协议](https://github.com/wannong719-ui/st-plugins/blob/main/docs/v3/protocol.md)
 
 <details>
 <summary>手动编辑 settings.toml 的 Windows 路径示例</summary>

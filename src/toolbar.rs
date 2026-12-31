@@ -227,11 +227,6 @@ impl Actions {
     fn draw_icon(&self, icon: &Icon, action: Action) {
         if let Action::Plugin(i) = action {
             let plugin = &self.plugins[i];
-            if let Some(bytes) = &plugin.bitmap
-                && custom_icon(icon.target, bytes, icon.x, icon.y, 22. * icon.scale, 1.)
-            {
-                return;
-            }
             if plugin.id == "st.scroll" {
                 icon.scroll(color(9, 207, 133));
                 return;
@@ -622,54 +617,6 @@ pub const fn color(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     }
 }
 
-pub(crate) fn custom_icon(
-    target: &ID2D1RenderTarget,
-    bytes: &[u8],
-    x: f32,
-    y: f32,
-    size: f32,
-    opacity: f32,
-) -> bool {
-    if bytes.len() != 32 * 32 * 4 {
-        return false;
-    }
-    unsafe {
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.,
-            dpiY: 96.,
-        };
-        let Ok(bitmap) = target.CreateBitmap(
-            D2D_SIZE_U {
-                width: 32,
-                height: 32,
-            },
-            Some(bytes.as_ptr().cast()),
-            128,
-            &props,
-        ) else {
-            return false;
-        };
-        let d = size / 2.;
-        target.DrawBitmap(
-            &bitmap,
-            Some(&D2D_RECT_F {
-                left: x - d,
-                top: y - d,
-                right: x + d,
-                bottom: y + d,
-            }),
-            opacity,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            None,
-        );
-    }
-    true
-}
-
 pub(crate) struct Icon<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
@@ -966,7 +913,6 @@ mod tests {
         let mut plugins = ["st.qrcode", "st.textpick", "st.translate", "st.new"]
             .map(|id| crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture(id),
-                bitmap: None,
                 key: crate::settings::Settings::default().binding(id).capture,
                 id: id.into(),
                 name: id.into(),
@@ -1001,7 +947,6 @@ mod tests {
         let tools = vec![
             crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture("st.a"),
-                bitmap: None,
                 key: crate::settings::Settings::default().binding("st.a").capture,
                 icon: crate::plugins::Profile::fixture("st.a").icon,
                 id: "st.a".into(),
@@ -1010,7 +955,6 @@ mod tests {
             },
             crate::plugins::Shortcut {
                 capability: crate::plugins::Capability::fixture("st.translate"),
-                bitmap: None,
                 key: crate::settings::Settings::default()
                     .binding("st.translate")
                     .capture,

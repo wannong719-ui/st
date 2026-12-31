@@ -314,28 +314,55 @@ fn image_dib(frame: &Frame) -> Result<HGLOBAL> {
     }
 }
 
+pub fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 pub fn copy_image(owner: HWND, frame: &Frame) -> Result<()> {
+    copy_image_if_current(owner, frame, None).map(|_| ())
+}
+
+fn still_current(expected: Option<u32>, current: impl FnOnce() -> u32) -> bool {
+    expected.is_none_or(|before| before == current())
+}
+
+pub fn copy_image_if_current(owner: HWND, frame: &Frame, expected: Option<u32>) -> Result<bool> {
+    if !still_current(expected, sequence) {
+        return Ok(false);
+    }
     let memory = image_dib(frame)?;
     unsafe {
         let result = open_clipboard(owner).and_then(|_| {
-            let written = EmptyClipboard()
-                .and_then(|_| SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(memory.0))));
+            // DIB conversion and OpenClipboard retries can race another copy.
+            // Recheck under the clipboard lock, before destroying any data.
+            let written = if still_current(expected, sequence) {
+                EmptyClipboard()
+                    .and_then(|_| SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(memory.0))))
+                    .map(|_| true)
+            } else {
+                Ok(false)
+            };
             let _ = CloseClipboard();
             written
         });
-        match result {
-            Ok(_) => Ok(()), // Clipboard owns the memory after SetClipboardData succeeds.
-            Err(error) => {
-                let _ = GlobalFree(Some(memory));
-                Err(error)
-            }
+        if !matches!(result, Ok(true)) {
+            let _ = GlobalFree(Some(memory));
         }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_copy_yields_to_a_newer_clipboard_even_during_conversion() {
+        let mut sequence = [42, 43].into_iter();
+        assert!(still_current(Some(42), || sequence.next().unwrap()));
+        assert!(!still_current(Some(42), || sequence.next().unwrap()));
+        assert!(still_current(None, || unreachable!()));
+    }
 
     #[test]
     fn decodes_padded_bottom_up_dib_rows() -> Result<()> {
