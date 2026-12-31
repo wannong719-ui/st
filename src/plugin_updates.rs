@@ -24,15 +24,26 @@ enum Download {
 
 impl Download {
     fn stage(bytes: Vec<u8>) -> Result<Self> {
+        Self::stage_with(bytes, |data| {
+            plugins::as_normal_user(|| Self::write_temp(data))
+        })
+    }
+
+    fn stage_with(
+        bytes: Vec<u8>,
+        write: impl FnOnce(&[u8]) -> Result<std::fs::File>,
+    ) -> Result<Self> {
         if bytes.len() <= 2 * 1024 * 1024 {
             return Ok(Self::Small(bytes));
         }
-        plugins::as_normal_user(|| {
-            let mut file = tempfile::tempfile()?;
-            file.write_all(&bytes)?;
-            file.rewind()?;
-            Ok(Self::Staged(file, bytes.len()))
-        })
+        Ok(Self::Staged(write(&bytes)?, bytes.len()))
+    }
+
+    fn write_temp(bytes: &[u8]) -> Result<std::fs::File> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        file.rewind()?;
+        Ok(file)
     }
 
     fn bytes(self) -> Result<Vec<u8>> {
@@ -360,9 +371,23 @@ mod tests {
     #[test]
     fn large_downloads_wait_on_disk_and_roundtrip() -> Result<()> {
         let bytes = vec![73; 2 * 1024 * 1024 + 1];
-        let download = Download::stage(bytes.clone())?;
+        // A headless runner may lack a desktop token. Exercise the same
+        // file operations with synthetic bytes under the test process identity.
+        let download = Download::stage_with(bytes.clone(), Download::write_temp)?;
         assert!(matches!(download, Download::Staged(..)));
         assert_eq!(download.bytes()?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn staging_keeps_small_downloads_in_memory_and_propagates_errors() -> Result<()> {
+        let limit = 2 * 1024 * 1024;
+        let small = Download::stage(vec![0; limit])?;
+        assert!(matches!(small, Download::Small(..)));
+        let denied = Download::stage_with(vec![0; limit + 1], |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+        });
+        assert!(denied.is_err());
         Ok(())
     }
 
